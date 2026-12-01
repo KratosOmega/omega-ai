@@ -43,8 +43,8 @@ table() {
   if [ -n "${RUN_ALL_TABLE:-}" ]; then cat "$RUN_ALL_TABLE"; return; fi
   cat <<'EOF'
 # suite                      shards  floor
-overnight_lanes_test         8       1529
-overnight_test               4       1611
+overnight_lanes_test         8       1704
+overnight_test               4       1834
 gate_lanes_test              1       226
 isolate_test                 1       131
 toolkit_test                 1       351
