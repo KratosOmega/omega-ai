@@ -2029,13 +2029,13 @@ test_overnight_origin_written() {
   run_start; unset STUDIO_RUN_ORIGIN
   assert_eq 0 "$RS_STATUS" "the run ends normally"
   assert_contains "$REGL" '^origin=multica:0b5f-12ab$' "origin= written and kept in runs/last"
-  assert_eq "root start run pid started origin spec ended" "$(reg_keys "$REGL")" "origin= follows started=, then a single-plan run's spec= (#42), ended= is last"
+  assert_eq "root start run pid started origin spec session_minutes lanes ended" "$(reg_keys "$REGL")" "origin= follows started=, then a single-plan run's spec= (#42), then #115's session_minutes= and lanes=; ended= is last"
   assert_not_contains "$RS_ERR" 'STUDIO_RUN_ORIGIN ignored' "a valid value draws no warning"
 }
 test_overnight_origin_absent_without_variable() {
   fixture orn; done_scenario; rm -f "$REGL"; unset STUDIO_RUN_ORIGIN
   run_start
-  assert_eq "root start run pid started spec ended" "$(reg_keys "$REGL")" "without the variable there is no origin= line"
+  assert_eq "root start run pid started spec session_minutes lanes ended" "$(reg_keys "$REGL")" "without the variable there is no origin= line"
   STUDIO_RUN_ORIGIN=""; export STUDIO_RUN_ORIGIN
   fixture ore; done_scenario; rm -f "$REGL"; run_start; unset STUDIO_RUN_ORIGIN
   assert_not_contains "$REGL" '^origin=' "an empty variable writes no line"

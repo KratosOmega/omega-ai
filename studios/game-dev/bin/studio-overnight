@@ -1849,8 +1849,9 @@ unit_reap() {
 
 # ---- The user-level run registry: status from any directory ----
 # REGISTRY holds one file per live run (<run dir name>-<pid>: root=,
-# start=, run=, pid=, started=, session_minutes= lines; then origin= when given
-# and, for a single-plan run, spec=, #42; lanes= once the run knows it, #115), written when the run takes its lock
+# start=, run=, pid=, started= lines; then origin= when given and, for a
+# single-plan run, spec=, #42; then session_minutes=, and lanes= once the run
+# knows it, #115), written when the run takes its lock
 # and moved to REGISTRY/last (with ended=) when it unlocks. Paths are
 # STATE_ROOT as studio-state prints it, so a project reached through a
 # symlink (GameDev -> GameDev.nosync) is one project.
@@ -1888,10 +1889,11 @@ reg_write() {
     [ -f "$_rw" ] && [ "$(reg_get root "$_rw")" = "$STATE_ROOT" ] && ! reg_live "$_rw" && rm -f "$_rw"
   done
   REG_ENTRY="$REGISTRY/$(basename "$RUN_DIR")-$$"
-  { printf 'root=%s\nstart=%s\nrun=%s\npid=%s\nstarted=%s\nsession_minutes=%s\n' "$STATE_ROOT" "$START_DIR" "$RUN_DIR" "$$" \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${SESSION_MINUTES:-90}"
+  { printf 'root=%s\nstart=%s\nrun=%s\npid=%s\nstarted=%s\n' "$STATE_ROOT" "$START_DIR" "$RUN_DIR" "$$" \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     [ -z "${RUN_ORIGIN:-}" ] || printf 'origin=%s\n' "$RUN_ORIGIN"
-    [ -z "${RUN_SPEC:-}" ] || printf 'spec=%s\n' "$RUN_SPEC"; } > "$REG_ENTRY" 2>/dev/null || REG_ENTRY=""
+    [ -z "${RUN_SPEC:-}" ] || printf 'spec=%s\n' "$RUN_SPEC"
+    printf 'session_minutes=%s\n' "${SESSION_MINUTES:-90}"; } > "$REG_ENTRY" 2>/dev/null || REG_ENTRY=""
 }
 # reg_end — this run's entry becomes REGISTRY/last (the newest ended run).
 reg_end() {
@@ -2084,8 +2086,8 @@ row() {
   fi
   say "${CUR_ID:+$CUR_ID }$2 · ended: $3 · exit $UNIT_EXIT · $UNIT_MIN min${UNIT_REAPED:+ · a left-behind gate was ended}$_rw_g"
   _ue=""; [ "${UNIT_COST_SRC:-result}" != estimate ] || _ue=1
-  _rw_e=""; [ "$_rw_w" -eq 0 ] || _rw_e="gate_wait_s:=$_rw_w"
-  run_event unit_ended "story=${CUR_ID:--}" "unit=$UNIT_TAG" "label=$2" "outcome=$3" "usd:=$UNIT_COST" ${_ue:+"usd_est:=true"} ${_rw_e:+"$_rw_e"}
+  _rw_e=""; [ "$_rw_w" -eq 0 ] || _rw_e=1
+  run_event unit_ended "story=${CUR_ID:--}" "unit=$UNIT_TAG" "label=$2" "outcome=$3" "usd:=$UNIT_COST" ${_ue:+"usd_est:=true"} ${_rw_e:+"gate_wait_s:=$_rw_w"}
 }
 # unit_outcome — a unit that changed nothing: `timed out` when the session
 # cap ended it (UNIT_TIMED_OUT); `stalled` when the idle watchdog ended it

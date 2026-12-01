@@ -36,6 +36,10 @@ Story #27 defines it; #28 (the Multica bridge) builds on it. Spec:
   A single-plan entry also holds `spec=<spec>` (the run's spec, #42 AC38),
   after `origin=`; manifest runs and runs started before #42 have none.
 
+  Then `session_minutes=<N>` and, once the run knows its lane count,
+  `lanes=<N>` (#115; `start` names other live runs with both). Entries
+  written before #115 have neither.
+
   The run dir's basename is the run's name. Every verb's `--run <run>` takes
   it. Inside the run's project, `--run` also takes the run's slug
   (`<slug|run dir basename>`). Outside a project, the channel verbs and
