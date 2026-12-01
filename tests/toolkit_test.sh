@@ -1412,6 +1412,7 @@ TESTS_REAL_CLOCK="test_gate_no_overlap test_gate_waiting_message test_gate_poll_
 # exclusive-scan: test_run_passes_scene_and_windowed in (c, d) failed under load, passed alone (I-4): the stub must start inside a one second --seconds cap
 # exclusive-scan: test_run_terminates_a_long_process in (a, d) asserts the engine is gone inside a 10 s ceiling, with a one second --seconds window
 # exclusive-scan: test_run_traps_signals_to_avoid_orphaning_the_child out (b) only greps run.sh for its trap text; no signal is sent
+# exclusive-scan: test_test_delegate_refusal_and_cap_line out (d) the 1 s run cap must fire before an 8 s sleep ends: load only delays the stop, so the code under test never has to beat it
 # exclusive-scan: test_run_imports_when_dot_godot_is_absent in (d) shares the run window the stub must beat: each of its runs must start and print inside the one second --seconds cap
 # exclusive-scan: test_gate_waiting_message out (b) the first gate's lock file is awaited as an event, so the three second hold is no window; real clock
 # exclusive-scan: test_gate_no_overlap out (d) checks only the order of three 2 s holds, never an upper bound; real clock
