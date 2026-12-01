@@ -418,4 +418,15 @@ test_autopilot_multica_handoff() {
   TESTS_RUN=$((TESTS_RUN + 1))
   if [ -n "$_a" ] && [ -n "$_b" ] && [ "$_a" -lt "$_b" ]; then _pass "no ExitWorktree appears before step 5 (#108)"
   else _fail "no ExitWorktree appears before step 5 (#108) ($_a, $_b)"; fi
+  # #110: a design worktree that holds the story branch: seeded half-done on it,
+  # and the dry run refuses a not-started story whose Branch a worktree holds.
+  assert_contains "$S" 'Before `set branch -`, check `git worktree list --porcelain`' "a not-started seed checks the worktrees first (#110)"
+  assert_contains "$S" 'checked out in a worktree other than the run worktree' "a design worktree holding the branch is caught (#110)"
+  assert_contains "$S" 'seed it by the half-done path below with that Branch' "and seeded half-done on that Branch (#110)"
+  assert_contains "$S" 'no not-started story whose Branch a worktree has checked out' "the readiness checklist names the preflight's check (#110)"
+  _a="$(grep -n -F -m1 -- 'check `git worktree list --porcelain`' "$S" | cut -d: -f1)"
+  _b="$(grep -n -F -m1 -- '`set stage plan`, `set branch -`' "$S" | cut -d: -f1)"
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if [ -n "$_a" ] && [ -n "$_b" ] && [ "$_a" -le "$_b" ]; then _pass "the worktree check comes before set branch - (#110)"
+  else _fail "the worktree check comes before set branch - (#110) ($_a, $_b)"; fi
 }

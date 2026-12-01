@@ -79,6 +79,21 @@ row_field() {
 # story_state ID ARGS… — studio-state ARGS for story ID, from START_DIR.
 story_state() { _ss_id="$1"; shift; ( cd "$START_DIR" && STUDIO_STORY="$_ss_id" sh "$STATE_BIN" "$@" ); }
 
+# mf_wt_holder BRANCH — the path of the first live worktree (listed, not
+# prunable, its directory present) with refs/heads/BRANCH checked out; nothing
+# when none (#110).
+mf_wt_holder() {
+  git -C "$START_DIR" worktree list --porcelain 2>/dev/null | MWH_REF="refs/heads/$1" awk '
+    function flush() { if (hit && !prunable) print path; hit = 0; prunable = 0; path = "" }
+    /^worktree / { flush(); path = substr($0, 10); next }
+    $0 == "branch " ENVIRON["MWH_REF"] { hit = 1; next }
+    /^prunable( |$)/ { prunable = 1; next }
+    END { flush() }
+  ' | while IFS= read -r _mwh_p; do
+    [ -d "$_mwh_p" ] && { printf '%s\n' "$_mwh_p"; break; }
+  done
+}
+
 # git_version_ok — git is 2.38 or newer (merge-tree --write-tree).
 git_version_ok() {
   git --version 2>/dev/null | sed -n 's/^git version \([0-9]*\)\.\([0-9]*\).*/\1 \2/p' \
@@ -294,6 +309,15 @@ EOF_MC
               } | grep -q '^- [0-9-]* shipped ' \
                 || refuse "$_id: stage idle with no shipped line: nothing approved to run" ;;
         *) refuse "$_id: stage $_stg: nothing approved to run" ;;
+      esac
+      # #110: seeded as not started (branch -) while a worktree (a design
+      # worktree, typically) has the row's Branch checked out: the lane's
+      # `studio-state worktree` exits 1 and its `git worktree add` is refused.
+      case "$(printf '%s\n' "$_show" | sed -n 's/^branch: //p' | head -n 1)" in
+        ''|-) case "$_mck_br" in ''|-) ;; *)
+                _mck_h="$(mf_wt_holder "$_mck_br")"
+                [ -z "$_mck_h" ] || refuse "$_id: branch $_mck_br is checked out in $_mck_h, but the story is seeded as not started (branch -): its lane cannot enter it — once that worktree is clean and pushed, git worktree remove $_mck_h; or re-seed the story as half-done on $_mck_br (/omega:autopilot step 3)" ;;
+              esac ;;
       esac
     fi
     if [ -n "$(git -C "$START_DIR" status --porcelain -- ".studio/ledger/$_id.md" 2>/dev/null)" ]; then
