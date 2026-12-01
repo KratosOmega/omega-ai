@@ -4739,8 +4739,11 @@ test_lanes_detach_with_other_run_live() {
   lanes_fixture det integration A:-
   lanes_add_run alpha integration S1:-
   printf 'hang\n' > "$SCEN/S1"; bg_lanes alpha "$RW" start "$RMF"
-  _i=0; while [ ! -f "$P/.studio/runs/alpha/lock" ] && [ "$_i" -lt 600 ]; do sleep 0.1; _i=$((_i + 1)); done
+  # A hang guard, not a speed bound: under load alpha's lock (with its pid line) can take
+  # longer than a minute to appear, and an empty pid failed three later assertions.
+  wait_for "grep -q '^pid=[0-9]' '$P/.studio/runs/alpha/lock' 2>/dev/null" 180
   _ap="$(sed -n 's/^pid=//p' "$P/.studio/runs/alpha/lock")"
+  assert_eq 1 "$([ -n "$_ap" ] && echo 1 || echo 0)" "alpha's lock names its runner"
   printf 'hang\n' > "$SCEN/A"
   run_lanes start --detach "$MFP"
   assert_eq 0 "$LS_STATUS" "detach succeeds with another run live (waits on its own lock and status --run)"
