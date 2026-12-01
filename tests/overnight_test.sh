@@ -3679,7 +3679,7 @@ test_overnight_idle_exemption_anchored() {
     _id="$(printf '%s' "$_row" | sed 's/.*"id":"toolu_\([EN][0-9]*\)".*/\1/')"
     assert_eq "$_want" "$(sh "$RUNNER" activity --open-gate "$TMP/og.jsonl")" "row $_id: $( [ -n "$_want" ] && echo exempt || echo 'not exempt')"
   done < "$F"
-  assert_eq 20 "$_n" "every fixture row ran"
+  assert_eq 27 "$_n" "every fixture row ran"
   grep '"toolu_E6"' "$F" | { printf '%s\n' '{"type":"system","subtype":"init"}'; cat; } > "$TMP/og-nl.jsonl"
   assert_eq 1 "$(sh "$RUNNER" activity --open "$TMP/og-nl.jsonl" | grep -c .)" "a multi-line command still lists as one flattened line"
 }
@@ -3838,8 +3838,9 @@ wd_pid_gone() {
   ! kill -0 "${1:-999999}" 2>/dev/null
 }
 # wd_reparent_case NAME CONFIG — a hung unit with a 30 s cap and a 1 s poll; the runner
-# (the watchdog's parent) is SIGKILLed and not reaped yet (a zombie parent). The watchdog
-# leaves on its next poll, never reaches its deadline, and signals nothing.
+# (the watchdog's parent) is SIGKILLed and not reaped yet (a zombie parent). While the
+# session's process group lives the orphaned watchdog stays (its cap must still hold);
+# once the group is gone it leaves on its next poll, never reaching its deadline.
 wd_reparent_case() {
   fixture "$1" "$2"; scenario "hang"; wd_hook_on 0
   STUDIO_OVERNIGHT_SESSION_SECONDS=30; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
@@ -3849,20 +3850,37 @@ wd_reparent_case() {
   _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"
   assert_eq "$RPID" "$(awk '$1 == "start" { print $3; exit }' "$CALLS/wd.log" 2>/dev/null)" "$1: the watchdog's birth parent is the runner"
   kill -9 "$RPID"
-  assert_status 0 "$1: the reparented watchdog exits on its next poll" -- wd_pid_gone "$_w"
-  assert_not_contains "$CALLS/wd.log" "^deadline" "$1: it never reached its deadline"
+  sleep 3   # three polls: a watchdog that left on parent loss alone is gone by now
+  assert_status 0 "$1: with its session group alive, the orphaned watchdog stays" -- kill -0 "${_w:-999999}"
   _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
-  assert_status 0 "$1: it signalled nothing (the session still runs)" -- kill -0 "${_s:-999999}"
-  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null; bg_status
+  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null
+  assert_status 0 "$1: once the group is gone it exits on its next poll" -- wd_pid_gone "$_w"
+  assert_not_contains "$CALLS/wd.log" "^deadline" "$1: it never reached its deadline"
+  bg_status
 }
 test_overnight_watchdog_exits_when_reparented() {
   wd_reparent_case wdrep '{ "overnight": { "retries": 0 } }'
 }
-# With the idle check off the watchdog still naps at most one poll, so it still sees its parent go.
+# With the idle check off the watchdog still naps at most one poll, so it still sees its group go.
 test_overnight_watchdog_idle_off_still_polls() {
   wd_reparent_case wdoff '{ "overnight": { "retries": 0, "idle_minutes": 0 } }'
 }
-# The parent dies at the deadline itself: the check just before the TERM sends nothing.
+# Review fix: a runner SIGKILLed mid-unit leaves its session capped. The orphaned
+# watchdog still ends the live group at the deadline, then exits.
+test_overnight_watchdog_orphan_keeps_cap() {
+  fixture wdcap '{ "overnight": { "retries": 0 } }'; scenario "hang"; wd_hook_on 0
+  STUDIO_OVERNIGHT_SESSION_SECONDS=6; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS; wd_hook_off
+  wait_for "$CALLS/wd.log"; wait_for "$CALLS/1.pid"
+  _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"; _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
+  kill -9 "$RPID"
+  assert_status 0 "the orphaned watchdog still ends the session at its cap" -- wd_pid_gone "$_s"
+  assert_contains "$CALLS/wd.log" "^deadline " "it reached its deadline"
+  assert_status 0 "then it exits" -- wd_pid_gone "$_w"
+  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null; bg_status
+}
+# The parent dies at the deadline itself: the group still lives, so the cap still ends it.
 test_overnight_watchdog_rechecks_before_kill() {
   fixture wdrck '{ "overnight": { "retries": 0 } }'; scenario "hang"; wd_hook_on 1
   STUDIO_OVERNIGHT_SESSION_SECONDS=3; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
@@ -3871,9 +3889,9 @@ test_overnight_watchdog_rechecks_before_kill() {
   _i=0; while ! grep -q '^deadline' "$CALLS/wd.log" 2>/dev/null && [ "$_i" -lt 300 ]; do sleep 0.2; _i=$((_i + 1)); done
   assert_contains "$CALLS/wd.log" "^deadline " "the watchdog reached its deadline"
   _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"
-  assert_status 0 "and exited" -- wd_pid_gone "$_w"
   _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
-  assert_status 0 "the parent died at the deadline, so no TERM was sent" -- kill -0 "${_s:-999999}"
+  assert_status 0 "the parent died at the deadline, but its session group lived: the cap still ends it" -- wd_pid_gone "$_s"
+  assert_status 0 "and the watchdog exits" -- wd_pid_gone "$_w"
   kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null; bg_status
 }
 # A regression pin: the teardown ends the watchdog's pending nap (its sleep child too).
@@ -3998,6 +4016,7 @@ FAKE
 # exclusive-scan: test_overnight_unit_caps out (static) reads the caps the stub recorded from its environment; no clock
 # exclusive-scan: test_overnight_open_calls out (d) a false hit: "--seconds 5" is text in a fixture log line; activity only parses the log
 # exclusive-scan: test_overnight_watchdog_rechecks_before_kill out (d) the 3 s cap only has to arrive: the hook kills the parent at the deadline however late, and each wait after it is an event wait with a 60 s guard
+# exclusive-scan: test_overnight_watchdog_orphan_keeps_cap out (d) the 6 s cap only has to arrive after the runner is killed; every wait is an event wait with a 60 s guard
 # exclusive-scan: test_overnight_watchdog_ps_failure_keeps_cap out (d) the 3 s cap only has to fire on a hung session; a late cap gives the same timed out
 # exclusive-scan: test_overnight_idle_dead_gate_registration in (d) the same idle 3 s / poll 1 s window as test_overnight_idle_spares_gate_call: the stub must emit and register before it closes
 TESTS_EXCLUSIVE="test_overnight_hold_on_feature_stop test_overnight_stop_held_by_operator test_overnight_overhead test_overnight_timeout test_overnight_inhibitor test_overnight_claim_without_run_dir test_inbox_lock_busy test_overnight_sighup_while_held test_overnight_sigterm test_overnight_sigint test_overnight_stop_beats_resume test_overnight_resume_wins_at_deadline \
@@ -4030,7 +4049,7 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_open_calls test_overnight_idle_exemption_anchored test_overnight_denied_scan test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
   test_overnight_idle_dead_gate_registration \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \
-  test_overnight_watchdog_exits_when_reparented test_overnight_watchdog_idle_off_still_polls test_overnight_watchdog_rechecks_before_kill \
+  test_overnight_watchdog_exits_when_reparented test_overnight_watchdog_idle_off_still_polls test_overnight_watchdog_orphan_keeps_cap test_overnight_watchdog_rechecks_before_kill \
   test_overnight_teardown_ends_nap test_overnight_watchdog_ps_failure_keeps_cap \
   test_overnight_report_done test_overnight_report_not_done test_overnight_preflight_env_warns_not_blocks test_preflight_runner_behind_warns \
   test_overnight_report_anchors test_overnight_report_blocks test_overnight_report_gate_block test_overnight_resume_quote test_overnight_label_t1 \

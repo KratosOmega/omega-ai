@@ -1481,6 +1481,26 @@ test_lanes_end_sessions_spaced_path() {
   ) 2>/dev/null )"   # stderr: only the shell's own "Terminated" job notices
   assert_eq "done" "$_sp_out" "sessions and watchdogs end on a spaced path, named lane first, then every lane"
 }
+# Review fix: lanes/K/wpid may name a pid since reused by another program. Its
+# own TERM is as before, but the children of a pid that is no studio-overnight
+# watchdog are never TERMed (pkill -P).
+test_lanes_end_sessions_reused_wpid() {
+  _rw_out="$( (
+    SELF_DIR="$BIN"; GRACE=1; RUN_DIR="$TMP/rw/r"
+    . "$BIN/overnight-lanes.sh"
+    mkdir -p "$RUN_DIR/lanes/1"
+    # It survives the TERM (a handler, so its child keeps the default) and stays the parent of its child.
+    ( trap ':' TERM; "$TMP/bin/msleep" 304 & echo "$!" > "$TMP/rw-child"; while :; do wait; sleep 1; done ) & _w=$!
+    wait_for '[ -s "$TMP/rw-child" ]' 10; _k="$(cat "$TMP/rw-child")"
+    printf '%s\n' "$_w" > "$RUN_DIR/lanes/1/wpid"
+    lanes_end_sessions 1
+    sleep 1
+    pid_live "$_k" || echo "child of a reused wpid was TERMed"
+    kill -9 "$_w" "$_k" 2>/dev/null
+    echo done
+  ) 2>/dev/null )"
+  assert_eq "done" "$_rw_out" "a wpid naming no studio-overnight watchdog: its children are left alone"
+}
 test_lanes_sigint() {
   LANES_CONFIG='{"overnight": {"max_lanes": 2}}'; export LANES_CONFIG
   lanes_fixture sigint integration A:- B:- D:-
@@ -2640,9 +2660,10 @@ test_lanes_direct_merge_timeout_term_ignored() {
   kill -9 "${_mp:-999999}" "${_sp:-999999}" 2>/dev/null
 }
 # #63 item 1: merge_wait's watchdog polls its lane. The runner is stopped, so the
-# killed lane stays an unreaped zombie (kill -0 still succeeds on it): the
-# watchdog sees it was reparented, exits on its own and removes the wpid that
-# names it, before any sweep could.
+# killed lane stays an unreaped zombie (kill -0 still succeeds on it). While the
+# merge command's group lives the orphaned watchdog stays (its cap must hold);
+# once the group is gone it exits on its own and removes the wpid that names it,
+# before any sweep could.
 test_lanes_merge_wait_watchdog_reparent() {
   LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
   lanes_fixture mwrep direct A:-
@@ -2656,8 +2677,12 @@ test_lanes_merge_wait_watchdog_reparent() {
   assert_eq "${_lp:-none}" "$(ps -o ppid= -p "${_w:-999999}" 2>/dev/null | tr -d ' ')" "the merge watchdog is the lane's child"
   kill -STOP "$RPID"
   kill -9 "${_lp:-999999}"
+  sleep 3   # three polls: a watchdog that left on the lane loss alone is gone by now
+  assert_status 0 "with the merge group alive, the orphaned merge watchdog stays" -- pid_alive "${_w:-999999}"
+  _mg="$(ps -o pgid= -p "$(cat "$CALLS/merge.pid" 2>/dev/null)" 2>/dev/null | tr -d ' ')"
+  kill -9 -"${_mg:-999999}" 2>/dev/null
   wait_for '! pid_alive "${_w:-999999}"' 60
-  assert_status 1 "the merge watchdog of a dead lane exits on its own" -- pid_alive "${_w:-999999}"
+  assert_status 1 "once the group is gone, the merge watchdog of a dead lane exits on its own" -- pid_alive "${_w:-999999}"
   assert_missing "$R/lanes/${_k:-0}/wpid" "and removes the wpid that names it"
   kill -CONT "$RPID"
   wait_pid_or_fail "$RPID" 120 "the run ends after the lane's death"
@@ -6068,7 +6093,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_two_independent_to_landed test_lanes_max_lanes_one_serializes test_lanes_models_and_env \
   test_lanes_story_stop_isolated test_lanes_budget test_lanes_budget_sums_all_lanes test_lanes_overhead \
   test_lanes_docs_revision test_lanes_waiting_chain_starts_after_deps test_lanes_skip_on_stopped_dep \
-  test_lanes_lane_kill9 test_lanes_watchdog_writes_own_wpid test_lanes_end_sessions_spaced_path test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
+  test_lanes_lane_kill9 test_lanes_watchdog_writes_own_wpid test_lanes_end_sessions_spaced_path test_lanes_end_sessions_reused_wpid test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
   test_lanes_land_clean_integration test_lanes_land_clean_direct test_lanes_land_conflict_one_repair \
   test_lanes_land_second_conflict_stops test_lanes_land_repair_no_progress test_lanes_direct_refused_then_repaired test_lanes_direct_merged_never_repairs test_lanes_direct_merge_timeout test_lanes_direct_merge_runs_in_story_checkout test_lanes_direct_merge_program_changed_by_story test_lanes_land_program_resolution \
   test_lanes_land_once_explicit_branch test_lanes_land_idempotent \
