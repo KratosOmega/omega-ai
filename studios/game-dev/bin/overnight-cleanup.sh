@@ -85,7 +85,8 @@ cl_state_add() { [ "$CL_DRY" = 1 ] || printf '%s\n' "$1" >> "$CL_D/cleanup.state
 # newest report dir of the slug whose rows are all the record's; CL_T/rundirs
 # lists every such dir, the runs of this record), CL_MODE,
 # CL_TARGET, CL_DOCS, CL_DEF (origin/HEAD), CL_BASE (direct: the Target;
-# integration: the default branch, the final PR's base). 1 with CL_WHY.
+# integration: the final PR's base, the manifest's `Final base:` when it names
+# one (#81), else the default branch). 1 with CL_WHY.
 cl_load() {
   CL_ROOT="$1"; CL_D="$1/.studio/runs/$2"; CL_CONFIG="$1/.studio/config.json"
   CL_SLUG="$(printf '%s\n' "$2" | sed 's/\.[0-9]\{8\}T[0-9]\{6\}Z$//')"
@@ -110,7 +111,7 @@ EOF
   [ -n "$CL_TARGET" ] || { CL_WHY="the manifest names no Target"; return 1; }
   case "$CL_MODE" in
     direct) CL_BASE="$CL_TARGET" ;;
-    integration) CL_BASE="$CL_DEF" ;;
+    integration) CL_BASE="$(runs_mf_header "$CL_RUN/manifest.md" 'Final base')"; [ -n "$CL_BASE" ] || CL_BASE="$CL_DEF" ;;
     *) CL_WHY="the manifest's Mode is neither direct nor integration"; return 1 ;;
   esac
 }
@@ -288,7 +289,7 @@ cl_record() {
 # them): progress/<slug> (direct) or the Target (integration, unless it is the
 # default branch), then run/<slug> (run).
 cl_owned() {
-  cut -f2 "$CL_T/rows" | awk -v d="$CL_DEF" -v t="$CL_TARGET" '$1 != "-" && $1 != "" && $1 != d && $1 != t && !s[$1]++ { print "story\t" $1 }'
+  cut -f2 "$CL_T/rows" | awk -v d="$CL_DEF" -v t="$CL_TARGET" -v b="$CL_BASE" '$1 != "-" && $1 != "" && $1 != d && $1 != t && $1 != b && !s[$1]++ { print "story\t" $1 }'
   [ "$CL_ARCH" = 0 ] || return 0
   if [ "$CL_MODE" = direct ]; then printf 'progress\tprogress/%s\n' "$CL_SLUG"
   elif [ "$CL_TARGET" != "$CL_DEF" ]; then printf 'final\t%s\n' "$CL_TARGET"; fi
@@ -445,7 +446,7 @@ cl_ticket_shared() {
 }
 # cl_jira_body KEY — the comment: each of this run's rows with KEY, its PR and merge sha.
 cl_jira_body() {
-  if [ "$CL_MODE" = integration ]; then printf 'Merged into %s through the final PR %s of overnight run %s:\n' "$CL_DEF" "$CL_FURL" "$CL_SLUG"
+  if [ "$CL_MODE" = integration ]; then printf 'Merged into %s through the final PR %s of overnight run %s:\n' "$CL_BASE" "$CL_FURL" "$CL_SLUG"
   else printf 'Merged into %s by overnight run %s:\n' "$CL_TARGET" "$CL_SLUG"; fi
   awk -F'\t' -v k="$1" '$3 == k' "$CL_T/rows" | while IFS="$CL_TAB" read -r _jb_id _jb_b _ _jb_s _jb_tg _jb_u; do
     if [ "$_jb_u" = - ] && [ "$_jb_b" != - ] && [ "$CL_MODE" = direct ] && cl_merged_pr "$_jb_b" "$_jb_tg"; then _jb_u="$PR_URL"; fi
