@@ -14,6 +14,15 @@ approval page in `artifacts/`.
 
 ## Log
 
+### 2026-11-30 — A default-branch run reviews its own commits (#14)
+
+- Problem: on the consent path (a run in place on `main`), the base is the noted branch, `main`, so `git merge-base main HEAD` is HEAD. §4a's production-bug test, §5's verify-prior-fixes list and the final review package were all empty, and the review skill's scope had the same gap. Design: `specs/2026-10-21-backlog-sweep.md` §9 (on `integration/backlog-2026-10-21`); plan `plans/2026-11-30-sweep-s6-execute.md`.
+- Change (execute skill, §0 (c)): in place on the default branch, the run captures `git rev-parse HEAD` before its ledger commit and writes `base-commit <sha>` next to `base <noted branch>` (one per run; the last wins). A resume without the line rebuilds it from the first `T<n> complete` range, else the adopt sync's in-progress range, else HEAD. "The base" defines `<merge-base>` as that sha (else `git merge-base <base> HEAD`), checks it is an ancestor of HEAD, and stops rather than review an empty range; §4a and §5 use it. Lanes and runs on a feature branch never write or read the line.
+- Change (review skill): the scope and the verify-prior-fixes list start at the same `<merge-base>`.
+- Tests: `test_execute_default_branch_records_base_commit`, `test_execute_resume_rebuilds_base_commit`, `test_execute_merge_base_uses_base_commit`, `test_review_scope_uses_base_commit`, and `test_no_reader_matches_base_commit` (no `bin/` or `hooks/` pattern can read a `base-commit` line by accident).
+- Also (#6): Plan 2's Task 16 says the doctor counts 11 skills, and its Step 3 is checked; #6 stays open for the interactive smoke test.
+- Open acceptance (operator, with #6): one pressure scenario on the slim fixture checked out on `main`; its final-review brief lists a non-empty range.
+
 ### 2026-11-30 — A run can land its final PR in a feature branch (`Final base:`, #81); the direct `--detach` refusal is documented (#73)
 
 - Incident (phoenix, bashful-bat-bite, 2026-10-21): the run had to land in `KAN-1650-bashful-bat-tuners`, but an integration run's final PR always went into the default branch. The PR was retargeted by hand, and the operator merged it, because the classifier denies a raw commit-tree push merge. Design: `specs/2026-10-21-backlog-sweep.md` §4.2-4.3 (on `integration/backlog-2026-10-21`); plan `plans/2026-11-30-sweep-s1-runner.md`, which refreshes the S1 plan and drops #82 (fixed by #98/#104).
