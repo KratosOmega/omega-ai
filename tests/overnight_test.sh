@@ -2003,7 +2003,7 @@ test_overnight_deny_rules_outside_git() {
   mkdir -p "$TMP/plain"
   dr "$TMP/plain"
   assert_eq 0 "$DR_STATUS" "outside git and outside a studio project: exit 0"
-  assert_eq 2 "$(grep -c . "$TMP/dr.err")" "two notes"
+  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "one note ({default_branch}; no rule depends on merge_command since #113)"
   TESTS_RUN=$((TESTS_RUN + 1))
   if [ -e "$TMP/plain/.studio" ]; then _fail "deny-rules writes nothing"; else _pass "deny-rules writes nothing"; fi
 }
