@@ -1105,6 +1105,10 @@ gets a `RUNNER NOTE`). The subagent applies it and records nothing. When it
 returns, your next tool call shows the message under `already delivered to a
 subagent (<agent id>)`: follow and record it by its scope as above, and do not
 redo what the subagent's report says it applied.
+With several subagents running at once, whichever makes the next tool call
+claims the message, even a read-only reviewer or an Explore helper that cannot
+act on it. It is still shown to you when that subagent returns, so apply it
+yourself, or in your next brief, when the subagent that took it could not.
 
 **Recording point.** Record only at your unit kind's point. An earlier line
 is overwritten, or makes a merge abort:

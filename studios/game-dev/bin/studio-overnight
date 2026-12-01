@@ -1329,7 +1329,9 @@ notify_operator() {
 # k >= n; every task once `shipped`) is retired, not checked. Unit messages
 # and the runner's notes (scope note, or `from: runner`) are never recorded,
 # so never requeued. One with no match goes back to
-# pending with requeues + 1 and a message_requeued event. Then each pending
+# pending with requeues + 1 and a message_requeued event; one a subagent
+# claimed that the main session was never shown (inbox/<story>/relay/<tag>/
+# still holds its marker, #116) goes back with its requeues unchanged. Then each pending
 # task message whose task is done (spec §5: not delivered) moves aside into
 # delivered/retired/ (its id stays taken; said shows it retired). REQ_LIMIT
 # is the first id whose requeues reach RETRIES + 1, when holds are on and the
@@ -1365,7 +1367,10 @@ requeue_check() {
     _rq_n="$(msg_get requeues "$_rq_f")"
     case "$_rq_n" in ''|*[!0-9]*) _rq_n=0 ;; esac      # a corrupt header counts as 0
     _rq_n="${_rq_n#"${_rq_n%%[!0]*}"}"                 # no leading zeros (08 is not octal-safe)
-    _rq_n=$(( ${_rq_n:-0} + 1 ))
+    # #116: a message a subagent claimed that the main session was never shown
+    # (its relay marker is still there) goes back as it was: no requeue counted.
+    _rq_sub=0; [ ! -f "$_rq_ib/relay/$UNIT_TAG/${_rq_f##*/}" ] || _rq_sub=1
+    [ "$_rq_sub" = 1 ] || _rq_n=$(( ${_rq_n:-0} + 1 ))
     _rq_t="$_rq_ib/.rq.$$"
     if sed "1,/^--\$/s/^requeues: .*/requeues: $_rq_n/" "$_rq_f" > "$_rq_t" && mv -f "$_rq_t" "$_rq_ib/${_rq_f##*/}"; then
       rm -f "$_rq_f"
@@ -1373,7 +1378,7 @@ requeue_check() {
       rm -f "$_rq_t"; continue
     fi
     run_event message_requeued "story=$_rq_s" "id:=$_rq_id" "unit=$UNIT_TAG" "requeues:=$_rq_n"
-    if [ -z "$REQ_LIMIT" ] && [ "$_rq_n" -ge $((RETRIES + 1)) ] && [ "$HOLD_ON" = 1 ] && [ "$_rq_fd" != "$START_DIR" ]; then
+    if [ "$_rq_sub" = 0 ] && [ -z "$REQ_LIMIT" ] && [ "$_rq_n" -ge $((RETRIES + 1)) ] && [ "$HOLD_ON" = 1 ] && [ "$_rq_fd" != "$START_DIR" ]; then
       REQ_LIMIT="$_rq_id"
     fi
   done
@@ -1384,6 +1389,7 @@ requeue_check() {
     [ "${_rq_tk#T}" -le "$_rq_k" ] 2>/dev/null || continue
     mkdir -p "$_rq_ib/delivered/retired" 2>/dev/null && mv -f "$_rq_f" "$_rq_ib/delivered/retired/" 2>/dev/null || true
   done
+  rm -rf "$_rq_ib/relay/$UNIT_TAG"   # the unit is over: its relay markers are spent
   inbox_unlock "$_rq_ib"
 }
 # rq_tasks_done — requeue_check's _rq_k, the story's tasks done, read once

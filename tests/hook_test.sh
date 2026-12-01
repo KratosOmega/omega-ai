@@ -720,6 +720,8 @@ test_inbox_subagent_leaves_notes() {
   assert_contains "$TMP/ib.ctx" '^RUNNER NOTE (previous attempt of T3)$' "the main session gets the note"
   assert_contains "$TMP/ib.ctx" 'already delivered to a subagent (a1)' "and the relayed message"
   assert_file "$IS/delivered/tagA/1.msg" "the note is claimed by the main session"
+  assert_eq "note first" "$(awk '/^RUNNER NOTE/ && !n { n = NR } /already delivered to a subagent/ && !a { a = NR } END { print (n && a && n < a) ? "note first" : n " " a }' "$TMP/ib.ctx")" "the runner note comes before the relayed directive"
+  assert_eq 1 "$(grep -c '^If a message conflicts with the approved plan' "$TMP/ib.ctx")" "and the block keeps its conflict rule"
 }
 # Review Focus 3: relayed and newly claimed messages in one block, relayed first.
 test_inbox_relay_and_claim_one_block() {

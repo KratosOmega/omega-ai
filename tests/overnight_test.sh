@@ -129,6 +129,9 @@ for act in "$@"; do
     "exit "*)     code="${act#exit }" ;;
     inbox)        printf '{"session_id":"s","hook_event_name":"SessionStart","source":"startup"}' \
                     | sh "$STUB_PLUGIN/hooks/operator-inbox.sh" > "$CALLS/$n.inbox" ;;
+    # subinbox: the operator-inbox hook as a subagent's tool call (#116).
+    subinbox)     printf '{"session_id":"s","agent_id":"a1","hook_event_name":"PostToolUse","tool_name":"Bash"}' \
+                    | sh "$STUB_PLUGIN/hooks/operator-inbox.sh" > "$CALLS/$n.subinbox" ;;
     "say "*)      sh "$STUB_RUNNER" say - -- "${act#say }" > /dev/null 2>&1 ;;
     # saytask T<n> TEXT: a task-scoped directive (say --task T<n>).
     "saytask "*)  _stk="${act#saytask }"; sh "$STUB_RUNNER" say - --task "${_stk%% *}" -- "${_stk#* }" > /dev/null 2>&1 ;;
@@ -3139,6 +3142,21 @@ test_overnight_requeue_minimal_path() {
   assert_contains "$(last_run_dir)/events.jsonl" '"event":"message_requeued"' "and the requeue check"
   assert_contains "$(last_run_dir)/report.md" "^- 1 (story, requeues 1): use the bus$" "and the report"
 }
+# #116 review fix: a message a subagent claimed but the main session never saw (the
+# unit ended first) goes back to pending as it was: the relay does not count as a
+# requeue, and its marker goes.
+test_overnight_subagent_claim_not_a_requeue() {
+  fixture sanr
+  scenario "stage execute; branch feat; task 1/2; wtledger T1 complete a..b; say use the bus; subinbox" \
+           "inbox; task 2/2; wtledger T2 complete b..c" "wtledger final review done" \
+           "wtledger shipped https://x/pull/2; stage idle; task -"
+  run_start; R="$(last_run_dir)"
+  assert_contains "$CALLS/1.subinbox" 'delivered to you as a subagent' "the subagent claimed the message"
+  assert_contains "$CALLS/2.inbox" '^\[1, story\] use the bus$' "it went back to pending and reached the next unit's main session"
+  assert_eq '"requeues":0' "$(grep '"event":"message_requeued"' "$R/events.jsonl" | head -n 1 | grep -o '"requeues":[0-9]*')" "the first return to pending kept requeues 0"
+  assert_contains "$R/report.md" "^- 1 (story, requeues 1): use the bus$" "only the main session's miss counts"
+  assert_eq 0 "$(find "$R/inbox" -path '*/relay/*' -type f 2>/dev/null | wc -l | tr -d ' ')" "no relay marker is left"
+}
 test_overnight_orphaned_holds_after_isolation() {
   fixture oho; holds_on 2
   scenario "$ISO1" "cost 1" "cost 1; orphan"
@@ -4130,7 +4148,7 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_hold_last_unit_done_finishes \
   test_overnight_run_stop_while_held \
   test_overnight_hold_minutes_zero_ends_at_once \
-  test_overnight_requeue_minimal_path \
+  test_overnight_requeue_minimal_path test_overnight_subagent_claim_not_a_requeue \
   test_overnight_orphaned_holds_after_isolation \
   test_overnight_stop_held_by_operator \
   test_overnight_stop_pending_never_holds \

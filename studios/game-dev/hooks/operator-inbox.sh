@@ -227,23 +227,24 @@ record_how() {
     "    feature checkout — single-quoted, and commit it with your next ledger" \
     "    commit (push only what you would push anyway):"
 }
-# block HEAD LIST [sub|notail] — LIST's runner notes first (each under its
-# own heading, never recorded), then its operator messages under HEAD.
-# sub: a subagent's block (apply the message, record nothing); notail: no
-# closing conflict rule (another block follows with it).
+# block HEAD LIST [sub|notes|ops] — LIST's runner notes first (each under its
+# own heading, never recorded), then its operator messages under HEAD, then the
+# conflict rule. sub: a subagent's block (apply the messages, record nothing);
+# notes: only the notes; ops: only the operator messages (no rule).
 block() {
-  HEAD="$1"; SHOW="$2"; OPS=0
+  HEAD="$1"; SHOW="$2"; MODE="${3:-}"; OPS=0
   for m in $SHOW; do
     f="$DL/$m"
     if [ "$(msg_get scope "$f")" != note ]; then OPS=1; continue; fi
+    [ "$MODE" != ops ] || continue
     printf 'RUNNER NOTE (previous attempt of %s)\n' "$(msg_get task "$f")"
     printf '%s\n' "$(msg_body "$f")"
     printf '%s\n' "  → From the overnight runner, not the user: where the last unit left this" \
       "    task. Pick up from it; do not record it."
   done
-  [ "$OPS" = 1 ] || return 0
+  [ "$MODE" != notes ] && [ "$OPS" = 1 ] || return 0
   printf '%s\n' "$HEAD"
-  if [ "${3:-}" = sub ]; then
+  if [ "$MODE" = sub ]; then
     for m in $SHOW; do
       f="$DL/$m"; id="${m%.msg}"
       case "$(msg_get scope "$f")" in
@@ -282,7 +283,10 @@ block() {
         printf '    studio-state ledger %s\n' "$(sq "Directive $tg retired")" ;;
     esac
   done
-  [ "${3:-}" != notail ] || return 0
+  [ "$MODE" != ops ] || return 0
+  conflict_rule
+}
+conflict_rule() {
   printf '%s\n' "If a message conflicts with the approved plan or spec, follow it for how you" \
     'work; for what you build, record a `Stop:` with the conflict instead.'
 }
@@ -290,11 +294,15 @@ block() {
 if [ "$AGENT" = 1 ]; then
   BLOCKOUT="$(block "$HEAD" "$SHOW" sub)"
 else
-  _rb=""; _cb=""
-  [ -z "$(printf '%s' "$SHOW" | tr -d ' \n')" ] || _cb="$(block "$HEAD" "$SHOW")"
-  [ -z "$RELAY" ] || _rb="$(block "OPERATOR MESSAGES — already delivered to a subagent ($RWHO) of this unit, which applied them; from the user, for story $S (overnight run). Follow and record them as below." "$RELAY" "${_cb:+notail}")"
-  BLOCKOUT="$_rb${_rb:+${_cb:+
-}}$_cb"
+  # The runner notes first, then the messages a subagent took, then the ones
+  # claimed here; the conflict rule once, when any operator message is shown.
+  _nb="$(block "$HEAD" "$SHOW" notes)"; _rb=""; _tb=""
+  [ -z "$RELAY" ] || _rb="$(block "OPERATOR MESSAGES — already delivered to a subagent ($RWHO) of this unit, which applied them; from the user, for story $S (overnight run). Follow and record them as below." "$RELAY" ops)"
+  _cb="$(block "$HEAD" "$SHOW" ops)"
+  [ -z "$_rb$_cb" ] || _tb="$(conflict_rule)"
+  BLOCKOUT=""
+  for _bp in "$_nb" "$_rb" "$_cb" "$_tb"; do [ -z "$_bp" ] || BLOCKOUT="${BLOCKOUT:+$BLOCKOUT
+}$_bp"; done
 fi
 }
 inbox_part
