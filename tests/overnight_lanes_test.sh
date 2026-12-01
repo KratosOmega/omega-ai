@@ -2447,6 +2447,47 @@ test_lanes_final_base_conflict_repair() {
   assert_status 0 "the repaired head descends from origin/feat/x" -- git -C "$P" merge-base --is-ancestor origin/feat/x origin/integration/demo
   assert_contains "$P/.studio/runs/demo/final" " green feat/x$" "green, and the record names the base"
 }
+# #81: RECORD/final names a non-default base; a resume reads it back.
+test_lanes_final_base_resume_unchanged_is_done() {
+  lanes_fixture fbres integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  use_gate "echo gate >> '$CALLS/final-gates'"
+  run_lanes start "$MFP"
+  assert_contains "$P/.studio/runs/demo/final" "^[0-9a-f]* https://gh.test/pr/1 green feat/x$" "a 4-field record names the base"
+  rm -f "$P/.studio/runs/demo/done"; next_second
+  run_lanes start "$MFP"
+  use_gate true
+  assert_eq 0 "$LS_STATUS" "the resume is done: the color reads green"
+  assert_eq 1 "$(final_gates)" "no second gate"
+  assert_eq 1 "$(grep -c '^pr create ' "$GH/calls")" "no second PR"
+}
+test_lanes_final_base_changed_on_resume_refused() {
+  lanes_fixture fbchg integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  run_lanes start "$MFP"
+  rm -f "$P/.studio/runs/demo/done"
+  sed -i.bak '/^Final base:/d' "$P/$MFP"; rm -f "$P/$MFP.bak"
+  ( cd "$P" && git commit -qam "manifest: no Final base" && git push -q origin run/demo ) >/dev/null 2>&1
+  next_second
+  run_lanes start "$MFP"
+  assert_eq 1 "$LS_STATUS" "a changed base with its PR open: not done"
+  assert_contains "$(last_lanes_dir)/report.md" "^Final note: .*final base changed since the last final step (feat/x → main) — close PR https://gh.test/pr/1 or restore the field" "says why and the fix"
+  assert_eq 1 "$(grep -c '^pr create ' "$GH/calls")" "no second PR"
+  assert_contains "$P/.studio/runs/demo/final" " feat/x$" "the record keeps the old base"
+}
+test_lanes_final_base_changed_after_close_proceeds() {
+  lanes_fixture fbcls integration A:-
+  run_lanes start "$MFP"
+  assert_contains "$P/.studio/runs/demo/final" " green$" "a 3-field record into main"
+  rm -f "$P/.studio/runs/demo/done"
+  printf 'state=CLOSED\n' >> "$GH/pr-1"
+  base_branch feat/x; mf_set_base feat/x
+  next_second
+  run_lanes start "$MFP"
+  assert_eq 0 "$LS_STATUS" "the old PR is closed: the run goes on"
+  assert_eq 1 "$(grep -c '^pr create --draft --base feat/x ' "$GH/calls")" "a new PR into the new base"
+  assert_contains "$P/.studio/runs/demo/final" "https://gh.test/pr/2 green feat/x$" "the record names the new PR and base"
+}
 test_lanes_final_resume_edits_pr() {
   lanes_fixture finedit integration A:-
   use_gate "echo gate >> '$CALLS/final-gates'"
@@ -5989,6 +6030,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_final_step_once test_lanes_final_gate_reads_run_config test_lanes_merge_gate_gets_start_dir test_lanes_final_red_after_repair \
   test_lanes_final_repair_turns_green test_lanes_final_conflict test_lanes_final_resume_edits_pr \
   test_lanes_final_base_opens_pr_into_it test_lanes_final_base_sync_uses_base test_lanes_final_base_conflict_repair \
+  test_lanes_final_base_resume_unchanged_is_done test_lanes_final_base_changed_on_resume_refused test_lanes_final_base_changed_after_close_proceeds \
   test_lanes_final_skipped_on_stop_or_nothing_landed test_lanes_final_stop_before_setup test_lanes_final_gate_default test_lanes_direct_progress_landing \
   test_lanes_final_dirty_unit_is_red test_lanes_final_unit_stop_pointer_invisible test_lanes_final_budget test_lanes_final_conflict_then_red test_lanes_final_gate_interrupted_not_recorded \
   test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored \
