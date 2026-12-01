@@ -1011,7 +1011,7 @@ test_skill_bootstrap_stage_line() {
 # godot_guard INPUT_JSON — run the Godot guard on a Bash call; asserts exit 0; stdout in $TMP/ap.out.
 godot_guard() {
   ptu_in Bash "$1" > "$TMP/gg.in"; _gst=0
-  ( unset STUDIO_UNIT_TAG; sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
+  ( cd "$TMP" && unset STUDIO_UNIT_TAG STUDIO_START_DIR && sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
   assert_eq 0 "$_gst" "the Godot guard exits 0"
 }
 # gg_c JSON_CMD SEGMENT — JSON_CMD is refused (c); its retry is SEGMENT and
@@ -1020,7 +1020,7 @@ gg_c() {
   godot_guard "{\"command\":\"$1\"}"
   assert_denied "refused (c): $1"
   assert_contains "$TMP/ap.out" 'refused an unwrapped Godot script/import run' "the c sentence ($1)"
-  assert_contains "$TMP/ap.out" "Run it as: studio-gate godot -- $2\\\\n" "the retry is the segment ($1)"
+  assert_contains "$TMP/ap.out" "Run it as: studio-gate godot -- $2 (keep any cd/env before it)\\\\n" "the retry is the segment ($1)"
 }
 # json_ok FILE — FILE's one line is valid deny JSON: jq when present; else the
 # exact deny shape whose reason is a well-formed JSON string, in valid UTF-8.
@@ -1081,7 +1081,7 @@ test_godot_guard_refuses_script_import() {
   gg_c 'cd x && A=1 timeout 60 godot4 --headless --script=res://y.gd' 'godot4 --headless --script=res://y.gd'
   # The :890 command: c first, then a, then the use line.
   godot_guard '{"command":"Godot --headless --import . ; Godot --headless --path . -gtest=res://a.gd"}'
-  assert_contains "$TMP/ap.out" 'Run it as: studio-gate godot -- Godot --headless --import .\\ngame-dev: refused a raw headless Godot command' "c, then a"
+  assert_contains "$TMP/ap.out" 'Run it as: studio-gate godot -- Godot --headless --import . (keep any cd/env before it)\\ngame-dev: refused a raw headless Godot command' "c, then a"
   assert_contains "$TMP/ap.out" 'never exits\.\\nRun a test file with studio-test --file' "then the use line"
   # b before c.
   godot_guard '{"command":"Godot -s addons/gut/gut_cmdln.gd; Godot --import ."}'
@@ -1089,7 +1089,7 @@ test_godot_guard_refuses_script_import() {
   # Two c segments: one sentence, naming the first.
   godot_guard '{"command":"Godot --headless --import . && Godot --headless -s a.gd"}'
   assert_eq 1 "$(grep -o 'Run it as:' "$TMP/ap.out" | grep -c .)" "one c sentence for two c segments"
-  assert_contains "$TMP/ap.out" 'studio-gate godot -- Godot --headless --import .\\n' "naming the first"
+  assert_contains "$TMP/ap.out" 'studio-gate godot -- Godot --headless --import . (keep any cd/env before it)\\n' "naming the first"
 }
 # #66 R1 + Review Focus 1: >& <& &> &>> are redirections; a plain & still separates.
 test_godot_guard_redirections() {
@@ -1117,7 +1117,7 @@ test_godot_guard_message_is_valid_json() {
     assert_denied "cut at byte 400 on $t"
     TESTS_RUN=$((TESTS_RUN + 1))
     if json_ok "$TMP/ap.out"; then _pass "valid JSON (cut on $t)"; else _fail "valid JSON (cut on $t)"; fi
-    assert_contains "$TMP/ap.out" '…\\nRun a test file' "the cut ends in … ($t)"
+    assert_contains "$TMP/ap.out" '… (keep any cd/env before it)\\nRun a test file' "the cut ends in … ($t)"
   done
 }
 # #66 R1: no detector file → allow (fail open).
@@ -1206,6 +1206,24 @@ test_godot_guard_never_blocks_on_bad_input() {
     assert_allowed "and no decision ($raw)"
   done
 }
+DET_AWK="$STUDIO_DIR/bin/godot-cmd.awk"
+# #67: the hook reads all of stdin before any exit (no SIGPIPE to Claude Code's writer).
+test_guard_reads_stdin_without_detector() {
+  mkdir -p "$TMP/nodet2/hooks"; cp "$GODOT_GUARD" "$TMP/nodet2/hooks/godot-guard.sh"
+  awk 'BEGIN { printf "{\"tool_input\":{\"command\":\""; for (i = 0; i < 20000; i++) printf "echo abcdefgh; "; print "\"}}" }' > "$TMP/big.in"
+  { cat "$TMP/big.in"; echo "$?" > "$TMP/big.st"; } | sh "$TMP/nodet2/hooks/godot-guard.sh" > "$TMP/ap.out" 2>&1
+  assert_eq 0 "$(cat "$TMP/big.st")" "a 300 KB payload is read whole before the no-detector exit (no SIGPIPE)"
+  assert_allowed "and the call is allowed"
+}
+_ue() { printf '%s' "$1" | LC_ALL=C awk -v mode=json -f "$DET_AWK"; }
+# #67: \b \f and \u00XX (ASCII) decode; other \u stay literal.
+test_guard_unesc_bf_u() {
+  assert_eq "$(printf '1\tc\tgodot -s a.gd')" "$(_ue '{"command":"\u0067odot -s a.gd"}')" "\\u00XX decodes to its byte"
+  assert_eq "$(printf '1\tc\tGodot -s a\010b\014c')" "$(_ue '{"command":"Godot -s a\bb\fc"}')" "\\b and \\f decode to BS and FF"
+  assert_eq "$(printf '1\tc\tGodot -s \\u4e2d\\u0000')" "$(_ue '{"command":"Godot -s \u4e2d\u0000"}')" "a non-ASCII or NUL \\u stays literal"
+  godot_guard '{"command":"Godot -s \u0022a b.gd\u0022"}'; assert_denied "a \\u0022 quote is a quote"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "valid JSON"; else _fail "valid JSON"; fi
+}
 # ---- #113: verdict m — a unit running the merge script (never naming it) ----
 # mg_proj NAME VALUE — a git repo "$TMP/mg NAME" whose .studio/config.json sets
 # merge_command to VALUE (JSON text); sets MQ (physical path).
@@ -1260,13 +1278,13 @@ test_guard_merge_shell_forms() {
   mg_proj s "$MG_VAL"
   mg_guard "$MQ" 'bash -o pipefail .github/scripts/merge.sh 1' u1; assert_m_denied "-o takes its word"
   mg_guard "$MQ" 'bash -- .github/scripts/merge.sh 1' u1; assert_m_denied "-- ends the options"
-  for c in "sh -c '.github/scripts/merge.sh 1'" "bash -lc 'echo x'" 'bash -n -x .github/scripts/merge.sh' 'bash -xn .github/scripts/merge.sh' \
+  for c in "bash -lc 'echo x'" 'bash -n -x .github/scripts/merge.sh' 'bash -xn .github/scripts/merge.sh' \
            'source ./other.sh'; do
     mg_guard "$MQ" "$c" u1; assert_allowed "not m: $c"
   done
   mg_guard "$MQ" 'Godot --import . ; .github/scripts/merge.sh 1' u1
   assert_denied "Godot c and m in one call"
-  assert_contains "$TMP/ap.out" 'Run it as: studio-gate godot -- Godot --import \.\\ngame-dev: refused running the project' "c first, then m"
+  assert_contains "$TMP/ap.out" 'Run it as: studio-gate godot -- Godot --import \. (keep any cd/env before it)\\ngame-dev: refused running the project' "c first, then m"
   assert_contains "$TMP/ap.out" 'Run a test file' "the use line follows when a Godot verdict is there"
   TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "c+m: valid JSON"; else _fail "c+m: valid JSON"; fi
 }
@@ -1338,6 +1356,166 @@ test_guard_merge_paths_and_interpreters() {
       mg_guard "$MQ" "$c" u1; assert_allowed "merge_command '$v' guards nothing: $c"
     done
   done
+}
+# ---- #60: verdict g — a bare run of the project's gate_command script ----
+# gs_proj NAME VALUE — a git repo "$TMP/gs NAME" whose .studio/config.json sets gate_command; sets GQ (physical).
+gs_proj() { GQ="$TMP/gs $1"; mkdir -p "$GQ/.studio" "$GQ/.github/scripts"; ( cd "$GQ" && git init -q ) >/dev/null 2>&1
+  printf '{\n  "gate_command": "%s"\n}\n' "$2" > "$GQ/.studio/config.json"; GQ="$(cd "$GQ" && pwd -P)"; }
+# gs_guard DIR JSON_CMD [START_DIR] — the guard with cwd DIR (and STUDIO_START_DIR), outside a unit; exit 0 asserted; stdout $TMP/ap.out.
+gs_guard() { ptu_in Bash "{\"command\":\"$2\"}" > "$TMP/gg.in"; _gst=0
+  ( cd "$1" || exit 9; unset STUDIO_UNIT_TAG STUDIO_START_DIR; [ -z "${3:-}" ] || { STUDIO_START_DIR="$3"; export STUDIO_START_DIR; }; sh "$GODOT_GUARD" ) \
+    < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
+  assert_eq 0 "$_gst" "the Godot guard exits 0"; }
+# assert_g_denied MSG [SEGMENT_BRE] — a g deny naming the alternatives (and the retry segment), valid JSON, quiet stderr.
+assert_g_denied() { assert_denied "$1"
+  assert_contains "$TMP/ap.out" "refused a direct run of the project's gate script" "$1: the g sentence"
+  assert_contains "$TMP/ap.out" 'studio-test --file' "$1: names studio-test --file"
+  assert_contains "$TMP/ap.out" 'studio-gate <who> -- ' "$1: names studio-gate"
+  [ -z "${2:-}" ] || assert_contains "$TMP/ap.out" "studio-gate <who> -- $2 (keep any cd/env before it)\." "$1: the retry is the segment"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "$1: valid JSON"; else _fail "$1: valid JSON"; fi
+  assert_eq "" "$(cat "$TMP/ap.err")" "$1: nothing on stderr"; }
+test_guard_gate_script_denied() {
+  gs_proj d .github/scripts/run-tests.sh
+  gs_guard "$GQ" '.github/scripts/run-tests.sh > /tmp/g.log 2>&1; echo $?'
+  assert_g_denied "redirected bare run" '\.github/scripts/run-tests\.sh > /tmp/g\.log 2>&1'
+  assert_contains "$TMP/ap.out" 'gate script `.github/scripts/run-tests.sh` (gate_command)' "it names the script"
+  gs_guard "$GQ" 'sh .github/scripts/run-tests.sh'; assert_g_denied "sh G" 'sh \.github/scripts/run-tests\.sh'
+  # Review fix: matching is on the path tail; from the script's own dir the bare name fails open.
+  for c in './run-tests.sh' 'bash run-tests.sh' '. run-tests.sh'; do
+    gs_guard "$GQ/.github/scripts" "$c"; assert_allowed "from the script's dir: $c (fail open)"
+  done
+  for c in 'bash .github/scripts/run-tests.sh' '. .github/scripts/run-tests.sh'; do
+    gs_guard "$GQ" "$c"; assert_g_denied "from the root: $c"
+  done
+  gs_guard "$GQ" 'cd x && env A=1 timeout 60 .github/scripts/run-tests.sh | tail -5'
+  assert_g_denied "wrappers dropped, the pipe outside" '\.github/scripts/run-tests\.sh'
+  gs_guard "$GQ" 'Godot --import . ; .github/scripts/run-tests.sh'
+  assert_contains "$TMP/ap.out" '(keep any cd/env before it)\\ngame-dev: refused a direct run' "c, then g"
+  gs_guard "$GQ" '.github/scripts/run-tests.sh; Godot --path .'
+  assert_contains "$TMP/ap.out" 'while it runs\..*\\ngame-dev: refused a raw headless' "g, then a"
+}
+test_guard_gate_script_allowed() {
+  gs_proj a .github/scripts/run-tests.sh
+  for c in 'studio-gate t -- .github/scripts/run-tests.sh' 'studio-setup gate' 'studio-test' \
+           'cat .github/scripts/run-tests.sh' 'grep x .github/scripts/run-tests.sh' 'bash -n .github/scripts/run-tests.sh' \
+           'vim .github/scripts/run-tests.sh' 'echo run-tests.sh' 'ls .github/scripts' 'git add .github/scripts/run-tests.sh'; do
+    gs_guard "$GQ" "$c"; assert_allowed "allowed: $c"
+  done
+}
+test_guard_gate_command_sources() {
+  gs_proj top scripts/top.sh; _top="$GQ"; gs_proj start scripts/start.sh; _start="$GQ"
+  gs_guard "$_top" 'scripts/top.sh'; assert_g_denied "(1) the tree's gate_command"
+  gs_guard "$_top" 'scripts/start.sh' "$_start"; assert_allowed "the tree wins over STUDIO_START_DIR"
+  mkdir -p "$TMP/gs plain"; ( cd "$TMP/gs plain" && git init -q ) >/dev/null 2>&1
+  gs_guard "$TMP/gs plain" 'scripts/start.sh' "$_start"; assert_g_denied "(2) a configless tree reads STUDIO_START_DIR's"
+  gs_proj main scripts/main.sh
+  ( cd "$GQ" && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m i && git worktree add -q --detach "$TMP/gs wt" ) >/dev/null 2>&1
+  gs_guard "$TMP/gs wt" 'scripts/main.sh'; assert_g_denied "(3) a linked worktree without one reads the main worktree's"
+  gs_proj empty ''; gs_guard "$GQ" 'scripts/start.sh' "$_start"; assert_g_denied "an empty value falls through to START"
+  for v in 'npm test' 'make check' 'studio-test'; do
+    gs_proj plainv "$v"
+    for c in 'npm test' 'npm run x' 'make check' 'studio-test'; do gs_guard "$GQ" "$c"; assert_allowed "gate_command '$v' guards nothing: $c"; done
+  done
+  gs_proj mini x; printf '{"engine":"godot4","gate_command":"sh -x ./ci.sh"}\n' > "$GQ/.studio/config.json"
+  gs_guard "$GQ" './ci.sh'; assert_g_denied "minified config, sh-wrapped value: the script"
+  gs_guard "$GQ" 'sh -x ./ci.sh'; assert_g_denied "and its sh form"
+}
+test_guard_gate_fail_open() {
+  gs_proj ro .github/scripts/run-tests.sh; chmod 000 "$GQ/.studio/config.json"
+  gs_guard "$GQ" '.github/scripts/run-tests.sh'; assert_allowed "an unreadable config: allowed"
+  assert_eq "" "$(cat "$TMP/ap.err")" "quietly"; chmod 644 "$GQ/.studio/config.json"
+  mkdir -p "$TMP/gs nogit/.studio"; cp "$GQ/.studio/config.json" "$TMP/gs nogit/.studio/"
+  gs_guard "$TMP/gs nogit" '.github/scripts/run-tests.sh'; assert_allowed "outside git with no START: nothing read"
+  mkdir -p "$TMP/gs-path"; for t in awk sed cat dirname head; do ln -sf "$(command -v "$t")" "$TMP/gs-path/$t"; done
+  ptu_in Bash '{"command":".github/scripts/run-tests.sh"}' > "$TMP/gg.in"
+  ( cd "$GQ" && unset STUDIO_UNIT_TAG STUDIO_START_DIR && PATH="$TMP/gs-path" "$(command -v sh)" "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_g_denied "no git on PATH: the config is still found (the hook runs no git)"
+  ptu_in Bash '{"command":"Godot --headless --import ."}' > "$TMP/gg.in"
+  ( cd "$GQ" && unset STUDIO_UNIT_TAG STUDIO_START_DIR && PATH="$TMP/gs-path" "$(command -v sh)" "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_denied "the Godot verdicts still work without git"
+  gs_proj ev ''; gs_guard "$GQ" '.github/scripts/run-tests.sh'; assert_allowed "an empty gate_command: allowed"
+}
+test_guard_gate_unsafe_value() {   # Review Focus 1
+  gs_proj u1 './x$y.sh'; gs_guard "$GQ" './x$y.sh'; assert_allowed "a \$ in the script: unguarded"
+  gs_guard "$GQ" 'Godot --import . ; ./x$y.sh'; assert_denied "a Godot call beside it is refused"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "valid JSON beside \$"; else _fail "valid JSON beside \$"; fi
+  gs_proj u2 './a\\b.sh'; gs_guard "$GQ" 'Godot --import .'; assert_denied "a backslash value leaves the Godot verdicts"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "valid JSON beside a backslash"; else _fail "valid JSON beside a backslash"; fi
+  assert_not_contains "$TMP/ap.out" 'gate script' "and is unguarded"
+  gs_proj u3 "'./q.sh'"; gs_guard "$GQ" './q.sh'; assert_g_denied "quotes removed"
+}
+# ---- #63 item 3: sh -c, "$(…)" and backticks are followed (json only, depth 3) ----
+_wrap() { printf "sh -c '%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+_jstr() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+test_guard_sh_c_recursion() {
+  gg_c 'sh -c \"godot -s a.gd\"' 'godot -s a.gd'
+  gg_c "bash -lc 'godot --import'" 'godot --import'
+  gg_c "sh -c \\\"sh -c 'godot -s x'\\\"" 'godot -s x'
+  godot_guard "{\"command\":\"studio-gate x -- sh -c 'godot -s a.gd'\"}"; assert_allowed "a shell under studio-gate is the gate's"
+  _d3="$(_wrap "$(_wrap "$(_wrap 'godot -s x')")")"; _d4="$(_wrap "$_d3")"
+  godot_guard "{\"command\":\"$(_jstr "$_d3")\"}"; assert_denied "depth 3 is followed"
+  assert_contains "$TMP/ap.out" 'studio-gate godot -- godot -s x (keep' "the retry is the innermost segment"
+  godot_guard "{\"command\":\"$(_jstr "$_d4")\"}"; assert_allowed "depth 4 is ignored (fail open)"
+  gs_proj rc .github/scripts/run-tests.sh
+  gs_guard "$GQ" 'sh -c \".github/scripts/run-tests.sh > /tmp/x 2>&1\"'; assert_g_denied "G inside sh -c" '\.github/scripts/run-tests\.sh > /tmp/x 2>&1'
+  gs_guard "$GQ" 'echo \"$(.github/scripts/run-tests.sh)\"'; assert_g_denied "G inside \"\$(…)\""
+}
+test_guard_quoted_subst_and_backticks() {
+  gg_c 'echo \"$(godot -s a.gd)\"' 'godot -s a.gd'
+  gg_c 'echo `godot -s a.gd`' 'godot -s a.gd'
+  gg_c 'x=\"`godot --import`\"' 'godot --import'
+  gg_c 'x=$(godot -s a.gd)' 'godot -s a.gd'
+  godot_guard '{"command":"echo \"$(cd x && (godot -s \"a b.gd\"))\"; ls"}'; assert_denied "nested parens and quotes in \"\$(…)\""
+  for c in 'echo \"$(echo \")\")\"; Godot --version' 'echo \"$((godot))\"' "echo '\$(godot -s a.gd)' '\`godot -s a.gd\`'" \
+           'echo \"$(godot -s a.gd' 'echo `godot -s a.gd'; do
+    godot_guard "{\"command\":\"$c\"}"; assert_allowed "allowed: $c"; done
+}
+test_guard_shell_options() {   # Review Focus 2
+  gg_c 'bash --norc -c \"godot -s a.gd\"' 'godot -s a.gd'
+  gg_c 'sh -e -x -c \"godot --import\"' 'godot --import'
+  gs_proj so .github/scripts/run-tests.sh
+  for c in 'bash -o pipefail .github/scripts/run-tests.sh' 'sh -eo pipefail .github/scripts/run-tests.sh' 'bash --norc .github/scripts/run-tests.sh' '/bin/sh -- .github/scripts/run-tests.sh'; do
+    gs_guard "$GQ" "$c"; assert_g_denied "g: $c"; done
+  gs_guard "$GQ" 'sh -n -x .github/scripts/run-tests.sh'; assert_allowed "a syntax check is not a run"
+  mg_proj rc ".github/scripts/merge.sh <pr>"
+  mg_guard "$MQ" "sh -c '.github/scripts/merge.sh 1'" u1; assert_m_denied "the merge script inside sh -c, in a unit"
+}
+test_guard_md_mode_unchanged() {
+  printf '```sh\nsh -c "godot -s a.gd"\necho "$(godot -s a.gd)" `godot --import`\n.github/scripts/run-tests.sh\n```\nRun `bash -lc '"'"'godot --import'"'"'` here.\n' > "$TMP/mdu.md"
+  assert_eq "" "$(LC_ALL=C awk -v mode=md -v gs=.github/scripts/run-tests.sh -f "$DET_AWK" "$TMP/mdu.md")" "md rows: no nesting, no g"
+  LC_ALL=C awk -v mode=md -v out=rewrite -v gs=x.sh -f "$DET_AWK" "$TMP/mdu.md" > "$TMP/mdu.out"
+  TESTS_RUN=$((TESTS_RUN + 1)); if cmp -s "$TMP/mdu.md" "$TMP/mdu.out"; then _pass "md rewrite byte-identical"; else _fail "md rewrite byte-identical"; fi
+}
+# ---- Review fixes (#125): heredoc bodies in "$(…)" stay opaque under the recursion; g by path tail ----
+_q="'"
+test_guard_gate_heredoc_bodies() {
+  gs_proj hb .github/scripts/run-tests.sh
+  printf '{\n  "gate_command": ".github/scripts/run-tests.sh",\n  "merge_command": ".github/scripts/merge.sh <pr>"\n}\n' > "$GQ/.studio/config.json"
+  _pr="gh pr create --title x --body \\\"\$(cat <<${_q}EOF${_q}\\n## Summary\\n- it${_q}s faster: \`godot --headless --path .\` no longer used\\nEOF\\n)\\\""
+  _cm="git commit -m \\\"\$(cat <<${_q}EOF${_q}\\nfix: the gate doesn${_q}t hang\\n\\n\`.github/scripts/run-tests.sh\` no longer waits.\\n\`.github/scripts/merge.sh 1\` neither.\\nEOF\\n)\\\""
+  _oq="git commit -m \\\"\$(cat <<${_q}EOF${_q}\\nfix: say \\\"hi\\n.github/scripts/merge.sh is the runner job.\\n.github/scripts/run-tests.sh too\\nEOF\\n)\\\""
+  for c in "$_pr" "$_cm" "$_oq" "echo \\\"\$(cat <<EOF\\n\`godot -s a.gd\`" "echo \\\"\$(cat <<-${_q}X${_q}\\n\\t\`.github/scripts/run-tests.sh\`\\n\\tX\\n)\\\""; do
+    gs_guard "$GQ" "$c"; assert_allowed "a heredoc body is text, in every session: $c"
+    mg_guard "$GQ" "$c" u1; assert_allowed "and in a unit: $c"
+  done
+  gs_guard "$GQ" "x=\\\"\$(cat <<${_q}EOF${_q}\\nit${_q}s\\nEOF\\n)\\\"; .github/scripts/run-tests.sh"; assert_g_denied "a run after the heredoc \"\$(…)\" is still g"
+  gs_guard "$GQ" "echo \\\"\$(cat <<EOF\\nx\\nEOF\\ngodot -s a.gd)\\\""; assert_denied "a command after the heredoc, inside the \"\$(…)\", is followed"
+}
+test_guard_gate_paths_and_interpreters() {
+  gs_proj ph .github/scripts/run-tests.sh
+  for c in 'web-tools/run-tests.sh' 'cd web-tools && ./run-tests.sh' 'command -v .github/scripts/run-tests.sh' 'run-tests.sh'; do
+    gs_guard "$GQ" "$c"; assert_allowed "not the configured path: $c"
+  done
+  gs_guard "$GQ" "\\\"\$PWD/.github/scripts/run-tests.sh\\\""; assert_g_denied "a path ending in the configured one"
+  for v in 'script/test' '.venv/bin/python -m pytest' '/usr/bin/make check' 'npm test' 'uv run pytest'; do
+    gs_proj odd "$v"
+    for c in 'test -f foo' "python -c ${_q}print(1)${_q}" 'make build' 'npm run x' 'uv run pytest' 'script/test'; do
+      gs_guard "$GQ" "$c"; assert_allowed "gate_command '$v' guards nothing: $c"
+    done
+  done
+  gs_proj py '.venv/bin/python tools/gate.py'
+  gs_guard "$GQ" 'python3 tools/gate.py -x'; assert_g_denied "a .py script after an interpreter is guarded"
+  gs_guard "$GQ" 'python tools/check.py'; assert_allowed "another script is not"
 }
 
 WT_GUARD="$STUDIO_DIR/hooks/worktree-guard.sh"
@@ -1506,7 +1684,10 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_worktree_guard_registered test_worktree_guard_denies_bare_calls_in_story test_worktree_guard_names_the_story_worktree test_worktree_guard_off_outside_stories test_godot_guard_registered test_godot_guard_denies_headless_boot test_godot_guard_denies_hand_built_gut \
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
+  test_guard_reads_stdin_without_detector test_guard_unesc_bf_u \
   test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters \
+  test_guard_gate_script_denied test_guard_gate_script_allowed test_guard_gate_command_sources test_guard_gate_fail_open test_guard_gate_unsafe_value \
+  test_guard_sh_c_recursion test_guard_quoted_subst_and_backticks test_guard_shell_options test_guard_md_mode_unchanged test_guard_gate_heredoc_bodies test_guard_gate_paths_and_interpreters \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \
