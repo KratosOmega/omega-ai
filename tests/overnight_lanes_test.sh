@@ -59,7 +59,7 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 # - A line is a `;`-separated list of actions, run in order. `auto` runs
 #   last unless the line names a terminal action (stop, noop, hang, exit,
 #   repair, fakerepair, gaterepair, syncrepair, checkpoint, progress); naming `auto`
-#   itself changes nothing. Post actions (push_target, push_main, dirty,
+#   itself changes nothing. Post actions (push_target, push_main, push_ref, dirty,
 #   localcommit, rmwt) run after auto or the terminal action, in order.
 # - Actions:
 #   auto            one well-behaved unit, as execute §0/§8 would: §0 adds
@@ -119,7 +119,8 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   cwdcfg          modifier: copies the cwd's .studio/config.json to
 #                   $CALLS/<n>.cfg (`none` when it has none)
 #   mergemain       terminal (final repair): in the cwd, merge origin/main
-#                   with -X theirs (resolving the final step's conflict)
+#                   (origin/$STUDIO_FINAL_BASE when set, #81) with -X theirs
+#                   (resolving the final step's conflict)
 #   fixgate         terminal (final repair): commits the file `fixed` in the
 #                   cwd (a gate that tests for it turns green)
 #   dirtyfix        terminal (final unit): writes the file `fixed` in the cwd
@@ -154,6 +155,7 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   push_target <f> post: commits <f> (content: the branch name) to
 #                   origin/<Target> through a temp clone
 #   push_main <f>   post: the same on origin/main
+#   push_ref <b> <f> post: the same on origin/<b> (#81's Final base)
 #   mark <path>     post: writes <path> (a flag another unit can waitfor)
 #   waitafter <path> post: as waitfor, after auto (the unit's work is pushed)
 #   dirty <f>       post: an untracked <f> in the story worktree
@@ -377,7 +379,7 @@ for act in "$@"; do
                         && git commit -q --allow-empty -m "fix(sync): resolve $_ref" \
                         && st ledger "Synced: merged $_ref" \
                         && git add -A && git commit -q -m "docs(ledger): synced" && sg push -q origin HEAD ) >> "$CALLS/$n.log" 2>&1 ;;
-    "push_target "*|"push_main "*|"dirty "*|"mark "*|"waitafter "*|localcommit|rmwt) post="$post${post:+;}$act" ;;
+    "push_target "*|"push_main "*|"push_ref "*|"dirty "*|"mark "*|"waitafter "*|localcommit|rmwt) post="$post${post:+;}$act" ;;
     "mergehook "*)    _hd="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)/hooks"; mkdir -p "$_hd"
                       if [ "${act#mergehook }" = on ]; then printf '#!/bin/sh\nexit 1\n' > "$_hd/pre-merge-commit"; chmod +x "$_hd/pre-merge-commit"
                       else rm -f "$_hd/pre-merge-commit"; fi ;;
@@ -396,7 +398,7 @@ for act in "$@"; do
                       printf -- '- %s: demo progress\n' "$(date +%Y-%m-%d)" >> docs/game-dev/PROGRESS.md
                       git add docs/game-dev/PROGRESS.md && git commit -qm "docs(progress): demo" ;;
     cwdcfg)           cat .studio/config.json > "$CALLS/$n.cfg" 2>/dev/null || echo none > "$CALLS/$n.cfg" ;;
-    mergemain)        terminal=1; git merge -q --no-edit -X theirs origin/main >&2 ;;
+    mergemain)        terminal=1; git merge -q --no-edit -X theirs "origin/${STUDIO_FINAL_BASE:-main}" >&2 ;;
     fixgate)          terminal=1; : > fixed; git add fixed && git commit -qm "fix: the gate" ;;
     dirtyfix)         terminal=1; : > fixed ;;
     breakrow)         terminal=1; mkdir -p "$(dirname "$STUDIO_RUN")/final/units.tsv" ;;
@@ -433,6 +435,7 @@ for act in "$@"; do
   case "$act" in
     "push_target "*)  push_to "$TARGET" "${act#push_target }" ;;
     "push_main "*)    push_to main "${act#push_main }" ;;
+    "push_ref "*)     _pr="${act#push_ref }"; push_to "${_pr%% *}" "${_pr#* }" ;;
     "dirty "*)        w="$(story_wt)"; : > "$w/${act#dirty }" ;;
     "mark "*)         echo 1 > "${act#mark }" ;;
     "waitafter "*)    _wf="$(printf '%s' "${act#waitafter }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
@@ -998,6 +1001,81 @@ test_lanes_manifest_header_refusals() {
   run_lanes start --dry-run docs/runs/none.md
   assert_eq 2 "$LS_STATUS" "a missing manifest is refused"
   assert_contains "$LS_ERR" "no manifest at docs/runs/none.md" "names the path"
+}
+
+# ---- #81: the manifest's optional `Final base:` header ----
+# base_branch NAME — origin/NAME cut from origin/integration/demo plus one commit (base.txt); integration fixtures only.
+base_branch() {
+  _bb="$(mktemp -d "${TMPDIR:-/tmp}/lanes-base.XXXXXX")" && [ -d "$_bb" ] \
+    || { echo "base_branch: cannot create temp dir under ${TMPDIR:-/tmp}" >&2; return 1; }
+  ( git clone -q "$(git -C "$P" remote get-url origin)" "$_bb/c" \
+    && cd "$_bb/c" && git checkout -q -b "$1" origin/integration/demo && printf '%s\n' "$1" > base.txt \
+    && git add base.txt && git commit -qm "$1: base.txt" && git push -q origin "$1" ) >/dev/null 2>&1
+  _bbrc=$?; rm -rf "$_bb"; return $_bbrc
+}
+# mf_set_base VALUE — `Final base: VALUE` after Target: in $P/$MFP, committed and pushed on run/demo.
+mf_set_base() {
+  awk -v v="$1" '{ print } /^Target:/ { print "Final base: " v }' "$P/$MFP" > "$P/$MFP.new" && mv "$P/$MFP.new" "$P/$MFP"
+  ( cd "$P" && git commit -qam "manifest: Final base" && git push -q origin run/demo ) >/dev/null 2>&1
+}
+# No field: today's argv, report line, record and status (A1).
+test_lanes_final_base_absent_identical() {
+  lanes_fixture fbabs integration A:-
+  run_lanes start "$MFP"
+  assert_eq 0 "$LS_STATUS" "the run is done"
+  assert_eq 1 "$(grep -c '^pr list --head integration/demo --base main --state open --json number,url$' "$GH/calls")" "the PR lookup is into main"
+  assert_eq 1 "$(grep -c '^pr create --draft --base main --head integration/demo --title demo: the demo goal --body-file ' "$GH/calls")" "the draft PR is into main"
+  assert_contains "$(last_lanes_dir)/report.md" "^Final PR: https://gh.test/pr/1 (green)$" "the report line has no base"
+  assert_contains "$P/.studio/runs/demo/final" "^[0-9a-f]* https://gh.test/pr/1 green$" "a 3-field final record"
+  assert_eq 0 "$(cat "$CALLS"/*.fullenv 2>/dev/null | grep -c '^STUDIO_FINAL_BASE=')" "no unit gets STUDIO_FINAL_BASE"
+  ( cd "$P" && sh "$RUNNER" status ) > "$TMP/fbabs.st" 2>&1
+  assert_not_contains "$TMP/fbabs.st" "^final base: " "status names no final base"
+}
+test_lanes_final_base_missing_refused() {
+  lanes_fixture fbmiss integration A:-
+  mf_set_base feat/none
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "a Final base not on origin refuses"
+  assert_contains "$LS_ERR" "manifest: Final base: origin/feat/none does not exist (push it, or drop the field)" "names the branch and the fix"
+}
+test_lanes_final_base_direct_refused() {
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture fbdir direct A:-
+  mf_set_base feat/x
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "Final base with Mode direct refuses"
+  assert_contains "$LS_ERR" "manifest: Final base: is for Mode integration only (direct lands on the default branch)" "says why"
+}
+test_lanes_final_base_story_branch_refused() {
+  lanes_fixture fbsb integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  sed -i.bak 's/^| A | A-b |/| A | feat\/x |/' "$P/$MFP"; rm -f "$P/$MFP.bak"
+  ( cd "$P" && git commit -qam "story on the base" && git push -q origin run/demo ) >/dev/null 2>&1
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "a story on the Final base refuses"
+  assert_contains "$LS_ERR" "manifest: A: branch feat/x is the default branch or the run's Target or the run's Final base — pick another" "names the story and the base"
+}
+test_lanes_final_base_bad_names_refused() {
+  _fbk=0
+  for _fbv in run/demo integration/demo progress/x 'a..b' '<branch>' '@{-1}' -x; do
+    _fbk=$((_fbk + 1))
+    lanes_fixture "fbbad-$_fbk" integration A:-
+    mf_set_base "$_fbv"
+    run_lanes start --dry-run "$MFP"
+    assert_eq 2 "$LS_STATUS" "Final base $_fbv refuses"
+    case "$_fbv" in
+      run/*|integration/*|progress/*)
+        assert_contains "$LS_ERR" "manifest: Final base: $_fbv is a run, integration or progress branch" "$_fbv: a machine branch" ;;
+      *) assert_contains "$LS_ERR" "manifest: Final base: '.*' is not a valid branch name" "$_fbv: not a branch name" ;;
+    esac
+  done
+  # Equal to the default branch: no field, even under direct.
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture fbbad-main direct A:-
+  mf_set_base 'main   # the default'
+  run_lanes start --dry-run "$MFP"
+  assert_eq 0 "$LS_STATUS" "Final base: main is no field"
+  assert_not_contains "$LS_ERR" "Final base" "and says nothing about it"
 }
 
 test_lanes_preflight_story_checks() {
@@ -2331,6 +2409,87 @@ test_lanes_final_conflict() {
   assert_contains "$GH/body-1" "origin/main does not merge cleanly" "the body names the failure"
   assert_eq "" "$(git -C "$P/.claude/worktrees/integration-demo" status --porcelain 2>&1)" "no half-done merge is left in the worktree"
   assert_contains "$P/.studio/runs/demo/final" " red$" "the final record says red"
+}
+# #81: a Final base gets the final PR, the final merge and the story sync.
+test_lanes_final_base_opens_pr_into_it() {
+  LANES_MAIN_MOVES=main.txt; export LANES_MAIN_MOVES
+  lanes_fixture fbpr integration A:-
+  base_branch feat/x; mf_set_base 'feat/x   # land here'
+  run_lanes start "$MFP"
+  assert_eq 0 "$LS_STATUS" "the run is done"
+  assert_eq 1 "$(grep -c '^pr list --head integration/demo --base feat/x ' "$GH/calls")" "the PR lookup is into feat/x"
+  assert_eq 1 "$(grep -c '^pr create --draft --base feat/x --head integration/demo ' "$GH/calls")" "the draft PR is into feat/x"
+  assert_not_contains "$GH/calls" '^pr create .*--base main' "no PR into main"
+  git -C "$P" fetch -q origin
+  assert_status 0 "the final step merged origin/feat/x" -- git -C "$P" merge-base --is-ancestor origin/feat/x origin/integration/demo
+  assert_status 1 "and not origin/main" -- git -C "$P" merge-base --is-ancestor origin/main origin/integration/demo
+  assert_contains "$(last_lanes_dir)/report.md" "^Final PR: https://gh.test/pr/1 (green) into feat/x$" "the report names the base"
+  ( cd "$P" && sh "$RUNNER" status ) > "$TMP/fbst.out" 2>&1
+  assert_contains "$TMP/fbst.out" "^final base: feat/x$" "status names the base"
+}
+test_lanes_final_base_sync_uses_base() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture fbsync integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  printf 'push_target other.txt; push_ref feat/x base2.txt\nprobe\n' > "$SCEN/A"
+  run_lanes start "$MFP"
+  assert_eq "chore(sync): merge origin/integration/demo into A-b|chore(sync): merge origin/feat/x into A-b" "$(sync_merges A)" "the target, then the Final base"
+  assert_contains "$(last_lanes_dir)/events.jsonl" '"refs":\["origin/integration/demo","origin/feat/x"\]' "the sync event lists the base"
+}
+test_lanes_final_base_conflict_repair() {
+  lanes_fixture fbcf integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  printf 'conflict shared.txt\nauto\npush_ref feat/x shared.txt\n' > "$SCEN/A"; printf 'mergemain\n' > "$SCEN/final-repair"
+  run_lanes start "$MFP"
+  _n="$(prompt_calls '/omega:integration repair demo')"
+  assert_eq 1 "$(printf '%s' "$_n" | grep -c .)" "one final-repair unit for the conflict"
+  [ -n "$_n" ] || _n=0
+  assert_contains "$CALLS/$_n.env" "^STUDIO_REPAIR=conflict$" "the repair knows it is a conflict"
+  assert_contains "$CALLS/$_n.fullenv" "^STUDIO_FINAL_BASE=feat/x$" "and which base to merge"
+  git -C "$P" fetch -q origin
+  assert_status 0 "the repaired head descends from origin/feat/x" -- git -C "$P" merge-base --is-ancestor origin/feat/x origin/integration/demo
+  assert_contains "$P/.studio/runs/demo/final" " green feat/x$" "green, and the record names the base"
+}
+# #81: RECORD/final names a non-default base; a resume reads it back.
+test_lanes_final_base_resume_unchanged_is_done() {
+  lanes_fixture fbres integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  use_gate "echo gate >> '$CALLS/final-gates'"
+  run_lanes start "$MFP"
+  assert_contains "$P/.studio/runs/demo/final" "^[0-9a-f]* https://gh.test/pr/1 green feat/x$" "a 4-field record names the base"
+  rm -f "$P/.studio/runs/demo/done"; next_second
+  run_lanes start "$MFP"
+  use_gate true
+  assert_eq 0 "$LS_STATUS" "the resume is done: the color reads green"
+  assert_eq 1 "$(final_gates)" "no second gate"
+  assert_eq 1 "$(grep -c '^pr create ' "$GH/calls")" "no second PR"
+}
+test_lanes_final_base_changed_on_resume_refused() {
+  lanes_fixture fbchg integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  run_lanes start "$MFP"
+  rm -f "$P/.studio/runs/demo/done"
+  sed -i.bak '/^Final base:/d' "$P/$MFP"; rm -f "$P/$MFP.bak"
+  ( cd "$P" && git commit -qam "manifest: no Final base" && git push -q origin run/demo ) >/dev/null 2>&1
+  next_second
+  run_lanes start "$MFP"
+  assert_eq 1 "$LS_STATUS" "a changed base with its PR open: not done"
+  assert_contains "$(last_lanes_dir)/report.md" "^Final note: .*final base changed since the last final step (feat/x → main) — close PR https://gh.test/pr/1 or restore the field" "says why and the fix"
+  assert_eq 1 "$(grep -c '^pr create ' "$GH/calls")" "no second PR"
+  assert_contains "$P/.studio/runs/demo/final" " feat/x$" "the record keeps the old base"
+}
+test_lanes_final_base_changed_after_close_proceeds() {
+  lanes_fixture fbcls integration A:-
+  run_lanes start "$MFP"
+  assert_contains "$P/.studio/runs/demo/final" " green$" "a 3-field record into main"
+  rm -f "$P/.studio/runs/demo/done"
+  printf 'state=CLOSED\n' >> "$GH/pr-1"
+  base_branch feat/x; mf_set_base feat/x
+  next_second
+  run_lanes start "$MFP"
+  assert_eq 0 "$LS_STATUS" "the old PR is closed: the run goes on"
+  assert_eq 1 "$(grep -c '^pr create --draft --base feat/x ' "$GH/calls")" "a new PR into the new base"
+  assert_contains "$P/.studio/runs/demo/final" "https://gh.test/pr/2 green feat/x$" "the record names the new PR and base"
 }
 test_lanes_final_resume_edits_pr() {
   lanes_fixture finedit integration A:-
@@ -5851,6 +6010,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_detach_setup_preflight_runs_once test_lanes_detach_tools_after_setup test_lanes_setup_checked_env_binds_to_sha \
   test_lanes_one_lane_note_one_chain test_lanes_one_lane_note_max_lanes_1 test_lanes_no_note_two_chains test_lanes_split_siblings_planned \
   test_lanes_chain_rule test_lanes_manifest_refusals test_lanes_branch_default_or_target_refused test_lanes_conflicts_lock_without_start test_lanes_preflight_backlog_tasks test_lanes_manifest_header_refusals \
+  test_lanes_final_base_absent_identical test_lanes_final_base_missing_refused test_lanes_final_base_direct_refused test_lanes_final_base_story_branch_refused test_lanes_final_base_bad_names_refused \
   test_lanes_preflight_story_checks test_lanes_preflight_story_state test_lanes_preflight_spikes test_lanes_docs_unreachable \
   test_lanes_git_too_old test_lanes_sourced_only test_lanes_next \
   test_lanes_next_all_planned_and_ambiguous test_lanes_next_plan_before_autopilot \
@@ -5872,6 +6032,8 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_no_sync_before_repairs \
   test_lanes_final_step_once test_lanes_final_gate_reads_run_config test_lanes_merge_gate_gets_start_dir test_lanes_final_red_after_repair \
   test_lanes_final_repair_turns_green test_lanes_final_conflict test_lanes_final_resume_edits_pr \
+  test_lanes_final_base_opens_pr_into_it test_lanes_final_base_sync_uses_base test_lanes_final_base_conflict_repair \
+  test_lanes_final_base_resume_unchanged_is_done test_lanes_final_base_changed_on_resume_refused test_lanes_final_base_changed_after_close_proceeds \
   test_lanes_final_skipped_on_stop_or_nothing_landed test_lanes_final_stop_before_setup test_lanes_final_gate_default test_lanes_direct_progress_landing \
   test_lanes_final_dirty_unit_is_red test_lanes_final_unit_stop_pointer_invisible test_lanes_final_budget test_lanes_final_conflict_then_red test_lanes_final_gate_interrupted_not_recorded \
   test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored \

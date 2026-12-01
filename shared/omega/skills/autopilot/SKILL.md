@@ -101,6 +101,7 @@ session (it is on `PATH` only inside a `claude-gd` session).
 
      Mode: direct                 # or: integration
      Target: <default>            # integration: integration/<slug>
+     Final base: <branch>         # optional (integration only): the final PR's base; omit for the default branch
      Docs: -
      Goal: <one line: what the run delivers>
 
@@ -109,6 +110,7 @@ session (it is on `PATH` only inside a `claude-gd` session).
      | <id>  | <Branch> | <ticket or -> | - | - | <ids or -> |
      ```
 
+     Write `Final base:` only when the user named a branch the run must land in, other than the default branch; it must exist on origin. Without it, the final PR goes into the default branch. Leave the line out otherwise.
    - Write the pointer: `printf '%s\n' docs/runs/<slug>.md > .studio/run`.
      Commit the manifest and the lane count on `run/<slug>`: `git add docs/runs/<slug>.md .studio/config.json .studio/ledger/<id>.md …`, then, only when it succeeded, `git commit -m "docs(run): <slug> manifest"` (two calls; every story's ledger, so the source lines are committed) — a dirty `config.json` or ledger would stop each story's first unit at execute §0's clean-tree check.
    - Check *Does not fit* now, before any planning stage.
@@ -179,7 +181,7 @@ session (it is on `PATH` only inside a `claude-gd` session).
         An open bundle-2 PR into `main` in an integration run is named in `report.md`, never closed.
      Seeding never commits the spec or the plan onto a story branch: execute §0 syncs them from the run's `Docs:` revision under the lane.
    - Then, without `STUDIO_STORY`: `studio-state reset --keep-ledger` — `STATE.md` goes back to idle and the spec ledger survives for the epic's next plan.
-   - Integration: create `integration/<slug>` on origin when `git ls-remote --exit-code --heads origin integration/<slug>` fails: `git push origin origin/<default>:refs/heads/integration/<slug>`.
+   - Integration: create `integration/<slug>` on origin when `git ls-remote --exit-code --heads origin integration/<slug>` fails: `git push origin origin/<default>:refs/heads/integration/<slug>` (with a `Final base:`, `git push origin origin/<Final base>:refs/heads/integration/<slug>` instead).
    - Fill each row's Spec and Plan cells, then `git add docs/runs/<slug>.md .studio/config.json <specs> <plans> .studio/ledger/<id>.md …` (every story's ledger, half-done ones included), `git commit -m "docs(run): <slug> planned"`, `git push -u origin run/<slug>`.
      Write that commit's sha (`git rev-parse HEAD`) as `Docs:`, then commit `docs(run): <slug> docs <short sha>` and push `run/<slug>` again.
 4. **Readiness checklist.** Print it; every line must pass:

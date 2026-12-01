@@ -643,6 +643,7 @@ test_execute_lanes() {
   assert_contains "$E" 'Under a lane the ancestor check never runs, a resume.s included' "a lane resume skips the ancestor check (story branches lack the run docs commits)"
   assert_contains "$E" 'Never merge: no session merges into `main` (the default branch) in any run mode; the runner lands' "§7 step 4's never-merge names main and the runner (AC22)"
   assert_contains "$E" 'under integration, no PR and `shipped <Branch>`' "§8's finish unit agrees with the integration lane"
+  assert_contains "$E" 'A manifest.s `Final base:` is the runner.s' "a lane unit never targets the Final base (#81)"
   assert_contains "$E" 'Under `--one`, these two reads are `studio-brief task <n>` or `studio-brief final` only' "§0's plan and spec reads give way to studio-brief under --one"
   assert_contains "$E" 'Under `--one`, SDD.s setup never reads the plan' "SDD's setup plan read gives way to studio-brief under --one"
   assert_contains "$E" 'Under a lane, every brief that has a subagent run `studio-test`' "§2 carries the foreground studio-test rule into every brief"

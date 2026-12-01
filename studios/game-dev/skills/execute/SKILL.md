@@ -867,7 +867,8 @@ A finish records operator messages at §0's recording point and commits them wit
    Under `--one`, see §8.
 
 **Under a lane**, the steps above change as follows; the run mode is the
-runner's (`STUDIO_RUN`'s header), and the base is `origin/<Target>`:
+runner's (`STUDIO_RUN`'s header), and the base is `origin/<Target>`.
+A manifest's `Final base:` is the runner's: it sets the final PR's base and what the final step merges, never a unit's base or PR:
 
 - **Integration:** step 1 runs once, the story's one test run;
   `studio-test` and `studio-run` each run as a foreground Bash call with `timeout` set to `$BASH_MAX_TIMEOUT_MS`, never in the background (§0, The gate runs in the foreground: a call waits on the gate lock by blocking).
