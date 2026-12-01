@@ -6080,6 +6080,7 @@ FAKEGIT
 # exclusive-scan: test_lanes_end_sessions_spaced_path in (a) a spec seed: the ended sessions are awaited with a one-second ceiling
 # exclusive-scan: test_lanes_stalled_outcome in (d) each unit's stub must emit its open call inside the 3 s idle window, or the stall names -
 # exclusive-scan: test_lanes_sync_repair_stops in (d) its stall case's stub must emit inside a 3 s idle window; its hang case only has to outlast a 10 s session; it is also in the real-clock list
+# exclusive-scan: test_lanes_stop_repair_stalled_holds in (d) the debug-repair stub must emit its open call inside the 3 s idle window, and the task units before it must not stall
 # exclusive-scan: test_lanes_unit_caps out (static) reads the caps each unit's stub recorded from its environment; no clock
 # exclusive-scan: test_lanes_runner_gates_uncapped out (static) reads the final gate's environment; no clock
 # exclusive-scan: test_lanes_gate_cap_warning out (static) dry runs against canned gate.times; no clock
