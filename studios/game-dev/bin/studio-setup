@@ -28,9 +28,7 @@
 # or a new worktree (new git dir), runs again.
 # gate: log .studio/reports/gate-<stamp>.log; exits with studio-gate's status.
 #   green -> stdout `gate_command: green — log <path>`
-#   red   -> stderr `gate_command exit <n> — log <path>`; on 124 (the gate run
-#            cap) first the gate's own `gate: … — stopped …` line from the log,
-#            with its load readings (#112 review)
+#   red   -> stderr `gate_command exit <n> — log <path>` (124: the log's `gate: … — stopped` line first)
 #
 # Exit (setup): 0 ran green, marker matched, or worktree_setup unset (silent) ·
 #   1 failed or timed out, one stderr line
