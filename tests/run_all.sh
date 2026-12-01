@@ -53,7 +53,7 @@ overnight_ids_test           1       91
 gate_times_test              1       22
 install_test                 1       475
 studio_setup_test            1       61
-hook_test                    1       630
+hook_test                    1       720
 run_all_test                 1       98
 studio_test                  1       862
 state_test                   1       245
