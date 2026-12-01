@@ -33,6 +33,9 @@
 #   gate_median, 5 main-lane passes at least) x 1.2 is past the cap, nothing
 #   starts: one `gate: studio-test would run past <n> min (…) — stopped before it
 #   started: …` line and exit 124.
+
+# Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
+unset LC_ALL; LC_COLLATE=C
 case "${1:-}" in
   --slowest) shift; exec sh "$(dirname "$0")/studio-dispatch" slowest "$@" ;;
 esac
