@@ -590,8 +590,8 @@ test_inbox_wrap_notice_subagent() {
   inbox_run none "$PTU_SUB"
   assert_contains "$TMP/ib.out" 'WRAP-UP: return to the orchestrator now with what is done and what is left; start nothing new\.' "the subagent text"
   assert_not_contains "$TMP/ib.out" 'Start no gate' "not the main text"
-  assert_not_contains "$TMP/ib.out" 'OPERATOR MESSAGES' "no inbox delivery to a subagent"
-  assert_file "$IS/1.msg" "the message stays pending"
+  assert_contains "$TMP/ib.out" 'WRAP-UP: return to the orchestrator.*OPERATOR MESSAGES — from the user, for story - (overnight run), delivered to you as a subagent' "the notice first, then the subagent's delivery (#116)"
+  assert_file "$IS/delivered/tagA/1.msg" "the subagent claimed the message"
   assert_file "$IR/deadline/tagA.agent-a1.wrap" "its own marker"
   assert_missing "$IR/deadline/tagA.main.wrap" "the main marker untouched"
   inbox_run none "$PTU_SUB"
@@ -660,11 +660,8 @@ test_inbox_final_notice() {
   assert_not_contains "$TMP/ib.out" 'WRAP-UP' "wrap not repeated"
   wrap_unenv
 }
-test_inbox_hook_skips_subagent() {
+test_inbox_hook_skips_clear() {
   ib_fresh single; put_msg "$IS" 1 story "use the bus"
-  inbox_run none "$PTU_SUB"
-  assert_eq "" "$(cat "$TMP/ib.out")" "a subagent's tool call delivers nothing"
-  assert_file "$IS/1.msg" "and claims nothing"
   inbox_run none "$SS_CLEAR"
   assert_eq "" "$(cat "$TMP/ib.out")" "SessionStart clear delivers nothing"
   assert_eq 0 "$(delivered)" "delivered() is a single 0 when there is no event log"
@@ -679,8 +676,84 @@ test_inbox_agent_id_top_level_only() {
   ib_fresh single; put_msg "$IS" 1 story "use the bus"
   _late='{"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":{"stdout":"x \"agent_id\": y"},"agent_id":"a1"}'
   inbox_run none "$_late"
-  assert_eq "" "$(cat "$TMP/ib.out")" "a top-level agent_id after tool_response still marks a subagent"
-  assert_file "$IS/1.msg" "and claims nothing"
+  assert_contains "$TMP/ib.out" 'delivered to you as a subagent' "a top-level agent_id after tool_response still marks a subagent"
+  assert_eq a1 "$(cat "$IS/relay/tagA/1.msg" 2>/dev/null)" "and the relay marker names it"
+}
+# ---- #116: an operator message reaches a subagent; the main session is shown it on return ----
+test_inbox_subagent_claims_and_relays() {
+  ib_fresh single; put_msg "$IS" 1 story "use the bus"
+  inbox_run none "$PTU_SUB"
+  assert_eq 0 "$IB_ST" "exit 0"
+  context "$TMP/ib.out" > "$TMP/ib.ctx"
+  assert_contains "$TMP/ib.ctx" '^OPERATOR MESSAGES — from the user, for story - (overnight run), delivered to you as a subagent\.$' "the subagent's header"
+  assert_contains "$TMP/ib.ctx" '^\[1, story\] use the bus$' "the message"
+  assert_contains "$TMP/ib.ctx" '^Apply these to the work you are doing now\. Do not record them: your orchestrator$' "apply it, do not record it"
+  assert_not_contains "$TMP/ib.ctx" 'studio-state ledger' "no ledger command for a subagent"
+  assert_file "$IS/delivered/tagA/1.msg" "claimed into delivered/<tag>/, as the main session claims"
+  assert_missing "$IS/1.msg" "no longer pending"
+  assert_eq a1 "$(cat "$IS/relay/tagA/1.msg" 2>/dev/null)" "a relay marker names the agent"
+  assert_contains "$IR/events.jsonl" '"event":"message_delivered","story":"-","id":1,"scope":"story","unit":"tagA","via":"subagent","agent":"a1"}$' "message_delivered via subagent"
+  assert_eq 1 "$(delivered)" "logged once"
+  inbox_run none "$PTU_SUB"
+  assert_eq "" "$(cat "$TMP/ib.out")" "the subagent's next call: nothing new"
+  inbox_run none "$PTU"
+  context "$TMP/ib.out" > "$TMP/ib.ctx"
+  assert_contains "$TMP/ib.ctx" '^OPERATOR MESSAGES — already delivered to a subagent (a1) of this unit, which applied them; from the user, for story - (overnight run)\. Follow and record them as below\.$' "the main session's relay header"
+  assert_contains "$TMP/ib.ctx" '^\[1, story\] use the bus$' "the message again"
+  assert_contains "$TMP/ib.ctx" "^    studio-state ledger 'Directive 1: use the bus'\$" "with its record command"
+  assert_missing "$IS/relay/tagA/1.msg" "the marker is taken"
+  assert_eq 1 "$(delivered)" "the relay is not a second delivery"
+  inbox_run none "$PTU"
+  assert_eq "" "$(cat "$TMP/ib.out")" "shown to the main session once"
+}
+# Review Focus 2: a runner note stays for the orchestrator.
+test_inbox_subagent_leaves_notes() {
+  ib_fresh single
+  printf 'id: 1\nscope: note\ntarget: -\nstory: -\ntask: T3\nfrom: runner\nqueued: 2026-10-03T21:04:00Z\nrequeues: 0\n--\nnote one\n' > "$IS/1.msg"
+  put_msg "$IS" 2 story "use the bus"
+  inbox_run none "$PTU_SUB"
+  assert_not_contains "$TMP/ib.out" 'RUNNER NOTE' "a subagent is not given the runner's note"
+  assert_file "$IS/1.msg" "the note stays pending"
+  assert_file "$IS/delivered/tagA/2.msg" "the operator's message is claimed"
+  inbox_run none "$PTU"
+  context "$TMP/ib.out" > "$TMP/ib.ctx"
+  assert_contains "$TMP/ib.ctx" '^RUNNER NOTE (previous attempt of T3)$' "the main session gets the note"
+  assert_contains "$TMP/ib.ctx" 'already delivered to a subagent (a1)' "and the relayed message"
+  assert_file "$IS/delivered/tagA/1.msg" "the note is claimed by the main session"
+}
+# Review Focus 3: relayed and newly claimed messages in one block, relayed first.
+test_inbox_relay_and_claim_one_block() {
+  ib_fresh single; put_msg "$IS" 1 story "use the bus"
+  inbox_run none "$PTU_SUB"
+  put_msg "$IS" 2 unit "skip the docs"
+  inbox_run none "$PTU"
+  assert_eq 1 "$(grep -c . "$TMP/ib.out")" "one JSON line"
+  context "$TMP/ib.out" > "$TMP/ib.ctx"
+  assert_eq "already from" "$(awk '/already delivered to a subagent/ && !a { a = NR } /^OPERATOR MESSAGES — from the user/ && !f { f = NR } END { print (a && f && a < f) ? "already from" : a " " f }' "$TMP/ib.ctx")" "the relayed block comes first"
+  assert_contains "$TMP/ib.ctx" '^\[2, unit\] skip the docs$' "then the new message"
+  assert_eq 1 "$(grep -c '^If a message conflicts with the approved plan' "$TMP/ib.ctx")" "the conflict rule once"
+}
+# Review Focus 1 and 5: a marker is shown once; another unit's markers are not shown.
+test_inbox_relay_once_and_own_tag() {
+  ib_fresh single; put_msg "$IS" 1 story "use the bus"
+  inbox_run none "$PTU_SUB"
+  inbox_run none "$PTU" "$TMP/ib1.out" & _p1=$!
+  inbox_run none "$PTU" "$TMP/ib2.out"; wait "$_p1"
+  assert_eq 1 "$(cat "$TMP/ib1.out" "$TMP/ib2.out" | grep -c 'already delivered to a subagent')" "two racing main calls: shown once"
+  ib_fresh single; put_msg "$IS" 1 story "use the bus"
+  TG=tagB inbox_run none "$PTU_SUB"
+  inbox_run none "$PTU"
+  assert_eq "" "$(cat "$TMP/ib.out")" "another unit's relay is not shown"
+  assert_file "$IS/relay/tagB/1.msg" "and stays"
+}
+# A retire reaches a subagent too, with no ledger line.
+test_inbox_subagent_retire() {
+  ib_fresh single; put_msg "$IS" 2 retire "" 1
+  inbox_run none "$PTU_SUB"
+  context "$TMP/ib.out" > "$TMP/ib.ctx"
+  assert_contains "$TMP/ib.ctx" '^\[retire 1\]$' "the retire line"
+  assert_contains "$TMP/ib.ctx" '^  → Stop following directive 1 now\.$' "stop following it"
+  assert_not_contains "$TMP/ib.ctx" 'studio-state ledger' "no ledger command"
 }
 test_inbox_session_start_plain() {
   ib_fresh single; put_msg "$IS" 1 story "Use the EventBus autoload."
@@ -1388,7 +1461,8 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_autopilot_guard_registered test_autopilot_guard_denies_background_agent \
   test_autopilot_guard_allows_foreground_agent test_autopilot_guard_reads_the_field_not_the_prompt \
   test_autopilot_guard_bash_and_monitor test_autopilot_guard_off_outside_autopilot \
-  test_inbox_hook_skips_storyless_manifest_unit test_inbox_wrap_notice_once test_inbox_wrap_notice_subagent test_inbox_wrap_notice_agent_id_top_level test_inbox_wrap_notice_compact_reshows test_inbox_wrap_notice_final_unit test_inbox_wrap_notice_before_wrap_silent test_inbox_final_notice test_inbox_hook_skips_subagent test_inbox_agent_id_top_level_only \
+  test_inbox_hook_skips_storyless_manifest_unit test_inbox_wrap_notice_once test_inbox_wrap_notice_subagent test_inbox_wrap_notice_agent_id_top_level test_inbox_wrap_notice_compact_reshows test_inbox_wrap_notice_final_unit test_inbox_wrap_notice_before_wrap_silent test_inbox_final_notice test_inbox_hook_skips_clear test_inbox_agent_id_top_level_only \
+  test_inbox_subagent_claims_and_relays test_inbox_subagent_leaves_notes test_inbox_relay_and_claim_one_block test_inbox_relay_once_and_own_tag test_inbox_subagent_retire \
   test_inbox_session_start_plain test_inbox_post_tool_use_json test_inbox_claim_moves_to_delivered \
   test_inbox_one_claim_under_two_hooks test_inbox_compact_reshows \
   test_inbox_escapes_quotes_dollar_backticks_newlines test_inbox_task_scope_recorded test_inbox_note_shown_not_recorded test_inbox_hook_never_fails test_inbox_lost_claim_race_not_logged test_inbox_invalid_utf8_body_whole \

@@ -327,8 +327,10 @@ stories as parallel lanes of dependency chains:
   verbatim; `said`, `unsay <story> <id>`), and
   `hold`, `resume` and `stop <story>` steer one story (`-` in a single-plan
   run; `--run <run>` names the run from anywhere). A message reaches the
-  story's session at its start or its next tool call, so a session waiting
-  on a subagent or a long gate reads it when that returns. With
+  story's session at its start or its next tool call, or the next tool call
+  of a subagent it is waiting on, which applies it; the session is shown it
+  when the subagent returns, and records it. A session waiting on a long
+  gate reads it when that returns. With
   `overnight.hold_minutes` above 0 (default 480), a story that hits a stop
   rule after isolation holds instead of ending: reply with `say` then
   `resume`, or `stop` it; with no reply it ends at the deadline. A hold fixes

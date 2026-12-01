@@ -1076,6 +1076,13 @@ block to the session, at its start or after any tool call. Each message is an in
   attempt of `<label>` (`T<n>` or `final-review`), not an instruction. It goes in the brief (§8, Inputs).
   Never record it.
 
+**Delivered to a subagent.** While you wait on a subagent, a message can reach
+it instead (its block says `delivered to you as a subagent`; a subagent never
+gets a `RUNNER NOTE`). The subagent applies it and records nothing. When it
+returns, your next tool call shows the message under `already delivered to a
+subagent (<agent id>)`: follow and record it by its scope as above, and do not
+redo what the subagent's report says it applied.
+
 **Recording point.** Record only at your unit kind's point. An earlier line
 is overwritten, or makes a merge abort:
 - §0 units, single-plan: after §0 step (c) (after its `base <noted branch>`
