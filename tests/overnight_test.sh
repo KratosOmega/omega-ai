@@ -3728,6 +3728,21 @@ test_overnight_denials_scan() {
     "$(sh "$RUNNER" activity --denials "$TMP/rdnr.jsonl")" "no result event (a killed unit): unit result -"
   : > "$TMP/rde.jsonl"
   assert_eq "" "$(sh "$RUNNER" activity --denials "$TMP/rde.jsonl")" "an empty log: no lead"
+  # Review fix: a guard hook's refusal writes no permission_denied event, only an
+  # is_error tool_result (phoenix KAN-1917 T7's shape); it counts too.
+  { printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_H","name":"Bash","input":{"command":".github/scripts/merge.sh 2189"}}]}}'
+    printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"PreToolUse:Bash hook error: game-dev: refused running the project'"'"'s merge script","is_error":true,"tool_use_id":"toolu_H"}]}}'
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_K","name":"Bash","input":{"command":"ls"}}]}}'
+    printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"echo game-dev: refused","tool_use_id":"toolu_K"}]}}'; } > "$TMP/rdh.jsonl"
+  assert_eq "stop: permission denied — .github/scripts/merge.sh 2189 (×1); unit result: -" "$(sh "$RUNNER" activity --denials "$TMP/rdh.jsonl")" \
+    "a guard hook refusal counts (an is_error result with the guard's text); a plain result naming it does not"
+}
+# Review fix: hold_hint reads the ending under the deny lead, so a capped task keeps its say --task hint.
+test_overnight_hold_hint_strips_lead() {
+  eval "$(sed -n '/^hold_hint() {/,/^}/p' "$RUNNER")"
+  assert_eq "say A --task T2 -- '<done/left/next>' · resume A" "$(hold_hint "timed out on T2 (session_minutes 90; 2 capped units) — checkpoint: x" A)" "the plain ending"
+  assert_eq "say A --task T2 -- '<done/left/next>' · resume A" \
+    "$(hold_hint "stop: permission denied — git add x (×2); unit result: y; ending: timed out on T2 (session_minutes 90; 2 capped units) — checkpoint: x" A)" "under the lead"
 }
 # #113 item 3: a unit with no new Stop line and rule denials leads its
 # ending with them; the ending it leads (origin's, no progress) follows, and
@@ -3944,7 +3959,7 @@ before_each() {
 }
 run_tests test_overnight_setup_preflight_single test_overnight_tools_after_setup test_overnight_help_setup_preflight \
   test_overnight_fixture_copy_equals_build test_overnight_fixture_failed_build_not_reused \
-  test_overnight_open_calls test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_open_calls test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_hold_hint_strips_lead test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \
   test_overnight_report_done test_overnight_report_not_done test_overnight_preflight_env_warns_not_blocks test_preflight_runner_behind_warns \
   test_overnight_report_anchors test_overnight_report_blocks test_overnight_report_gate_block test_overnight_resume_quote test_overnight_label_t1 \

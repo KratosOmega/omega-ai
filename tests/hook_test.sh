@@ -1243,7 +1243,8 @@ test_guard_merge_denied() {
            'cd /x && \"$PWD/.github/scripts/merge.sh\" 7'; do
     mg_guard "$MQ" "$c" u1; assert_m_denied "denied in a unit: $c"
   done
-  mg_guard "$MQ/.github/scripts" './merge.sh 2189' u1; assert_m_denied "denied from the script's dir: ./merge.sh"
+  # Review fix: matching is on the path tail, so the script's own dir (./merge.sh) fails open.
+  mg_guard "$MQ/.github/scripts" './merge.sh 2189' u1; assert_allowed "from the script's dir the bare name is not the configured path (fail open)"
 }
 test_guard_merge_allowed() {
   mg_proj a "$MG_VAL"
@@ -1293,9 +1294,50 @@ test_guard_merge_unsafe_value() {
   mg_guard "$MQ" 'Godot --import . ; ./x$y.sh 1' u1; assert_denied "a Godot call beside it is still refused"
   TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "valid JSON beside an unsafe value"; else _fail "valid JSON beside an unsafe value"; fi
   mg_proj u2 "'./q.sh' <pr>"
-  mg_guard "$MQ" './q.sh 1' u1; assert_m_denied "single quotes around the word are removed" ./q.sh
+  mg_guard "$MQ" './q.sh 1' u1; assert_m_denied "single quotes around the word are removed (and the leading ./)" q.sh
   mg_proj u3 'sh -e scripts/m.sh <pr>'
   mg_guard "$MQ" 'scripts/m.sh 1' u1; assert_m_denied "a sh-wrapped value guards its script" scripts/m.sh
+}
+# ---- Review fixes (#119): heredoc bodies are opaque, path-tail matching, interpreters, command -v ----
+# A "$(cat <<'EOF' … EOF)" body is never read as commands, whatever quotes it holds.
+test_guard_merge_heredoc_body() {
+  mg_proj h "$MG_VAL"
+  for c in 'git commit -m \"$(cat <<'"'"'EOF'"'"'\nfix: say \"hi\n.github/scripts/merge.sh is the runner job.\nEOF\n)\"' \
+           'git commit -m \"$(cat <<EOF\nfix: it'"'"'s quick\n.github/scripts/merge.sh 2189\nEOF\n)\"' \
+           'git commit -m \"$(cat <<-\"EOF\"\n\tsay \"x\n\t.github/scripts/merge.sh 1\n\tEOF\n)\"' \
+           'gh pr create --title x --body \"$(cat <<'"'"'EOF'"'"'\n## Summary\n- it'"'"'s faster: `.github/scripts/merge.sh 1` no longer used\nEOF\n)\"' \
+           'echo \"$(cat <<'"'"'EOF'"'"'\nsay \"x\n.github/scripts/merge.sh 1' \
+           'echo \"$(unclosed \"x\n.github/scripts/merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "a heredoc body or an unclosed \$( is opaque: $c"
+  done
+  mg_guard "$MQ" 'x=\"$(date)\"; .github/scripts/merge.sh 1' u1; assert_m_denied "after a closed \"\$(…)\" parsing goes on"
+  mg_guard "$MQ" 'git commit -m \"$(cat <<'"'"'EOF'"'"'\nbody \"x\nEOF\n)\" && .github/scripts/merge.sh 1' u1; assert_m_denied "and after a heredoc \"\$(…)\" too"
+  godot_guard '{"command":"Godot --import . ; echo \"$(cat <<'"'"'EOF'"'"'\nit'"'"'s \"x\nEOF\n)\""}'; assert_denied "a Godot call beside a heredoc body is still refused"
+  _many="$(awk 'BEGIN { for (i = 0; i < 3000; i++) printf "$( "; }')"
+  mg_guard "$MQ" "echo \\\"$_many\\\"" u1; assert_allowed "3000 unclosed \$( fail open"
+}
+# Matching is on the path tail; an interpreter word is never the script.
+test_guard_merge_paths_and_interpreters() {
+  mg_proj p "$MG_VAL"
+  for c in 'web-tools/merge.sh 1' 'cd .github/scripts && ./merge.sh 1' 'merge.sh 1' 'command -v .github/scripts/merge.sh' 'command -V .github/scripts/merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "not the configured path: $c"
+  done
+  for c in './.github/scripts/merge.sh 1' '/abs/clone/.github/scripts/merge.sh 1' 'command .github/scripts/merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "the configured path, or a path ending in it: $c"
+  done
+  mg_proj py '.venv/bin/python tools/merge.py <pr>'
+  mg_guard "$MQ" 'python tools/check.py' u1; assert_allowed "an interpreter in merge_command is not the script"
+  mg_guard "$MQ" '.venv/bin/python -m pytest' u1; assert_allowed "nor is the interpreter itself"
+  mg_guard "$MQ" 'tools/merge.py 1' u1; assert_m_denied "the script after the interpreter is" tools/merge.py
+  mg_guard "$MQ" 'python3 tools/merge.py 1' u1; assert_m_denied "run through an interpreter too" tools/merge.py
+  mg_proj root 'merge.sh <pr>'
+  mg_guard "$MQ" './merge.sh 1' u1; assert_m_denied "a root-level script matches its bare name" merge.sh
+  for v in 'script/test <pr>' '/usr/bin/make merge <pr>' 'npx merge-it <pr>' 'uv run merge <pr>'; do
+    mg_proj odd "$v"
+    for c in 'test -f foo' 'make build' 'npx tsc' 'uv run pytest' 'script/test 1'; do
+      mg_guard "$MQ" "$c" u1; assert_allowed "merge_command '$v' guards nothing: $c"
+    done
+  done
 }
 
 WT_GUARD="$STUDIO_DIR/hooks/worktree-guard.sh"
@@ -1464,7 +1506,7 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_worktree_guard_registered test_worktree_guard_denies_bare_calls_in_story test_worktree_guard_names_the_story_worktree test_worktree_guard_off_outside_stories test_godot_guard_registered test_godot_guard_denies_headless_boot test_godot_guard_denies_hand_built_gut \
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
-  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \

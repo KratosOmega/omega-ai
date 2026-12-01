@@ -46,11 +46,14 @@ cfg_files() {
   done
 }
 # cfg_script KEY — the script KEY's command line runs: the first non-empty
-# "KEY": "…" string of the CF files (first match), its first word, or, after
-# sh|bash|zsh|dash|env|exec, the first later word that is not an option or
-# an assignment; one pair of single quotes removed. Nothing when unset, or
-# when the word holds a character outside A-Za-z0-9._/+- (fail open; it is
-# passed to awk -v and into JSON). S3 reads gate_command through it too.
+# "KEY": "…" string of the CF files (first match), its first word after any
+# interpreter words (the shells, env, exec, python*, node, npx, ruby, perl,
+# make, uv, poetry, npm, yarn, pnpm, bun, deno; each with its options and
+# assignments); one pair of single quotes removed. Nothing — the key guards
+# nothing — unless that word is a script path: it holds a / or ends in .sh
+# or .py, its basename is not a builtin or common command (test, [, make, …),
+# and it holds only A-Za-z0-9._/+- (it is passed to awk -v and into JSON).
+# A leading ./ is dropped. S3 reads gate_command through it too.
 cfg_script() {
   _cs_v=""
   while IFS= read -r _cs_f; do
@@ -61,13 +64,19 @@ cfg_script() {
 $CF
 EOF
   set -f; set -- $_cs_v; set +f
-  case "${1:-}" in
-    sh|bash|zsh|dash|env|exec|*/sh|*/bash|*/zsh|*/dash|*/env)
-      shift; while [ "$#" -gt 0 ]; do case "$1" in -*|*=*) shift ;; *) break ;; esac; done ;;
-  esac
+  while [ "$#" -gt 0 ]; do
+    case "${1##*/}" in
+      sh|bash|zsh|dash|env|exec|python*|node|npx|ruby|perl|make|gmake|uv|poetry|npm|yarn|pnpm|bun|deno)
+        shift; while [ "$#" -gt 0 ]; do case "$1" in -*|*=*) shift ;; *) break ;; esac; done ;;
+      *) break ;;
+    esac
+  done
   _cs_w="${1:-}"
   case "$_cs_w" in \'*\') _cs_w="${_cs_w#\'}"; _cs_w="${_cs_w%\'}" ;; esac
   case "$_cs_w" in ''|*[!A-Za-z0-9._/+-]*) return 0 ;; esac
+  case "$_cs_w" in */*|*.sh|*.py) ;; *) return 0 ;; esac
+  case "${_cs_w##*/}" in test|\[|make|true|false|echo|printf|cat|ls|cd|git|env|sh|bash|python*|node|npm|npx|ruby|perl|run) return 0 ;; esac
+  while :; do case "$_cs_w" in ./*) _cs_w="${_cs_w#./}" ;; *) break ;; esac; done
   printf '%s\n' "$_cs_w"
 }
 

@@ -30,16 +30,23 @@
 #   a  else --headless, --path or --path=… and none of -s, --script,
 #      --import, -e, --editor, --export*, --version, --doctool, --quit,
 #      --quit-after, --help, -h anywhere (a headless boot never exits).
-# json mode with ms (the project's merge script, set by the hook only inside
-# an overnight unit, #113) also gives, before the Godot checks:
-#   m  the first word (after the same skip) has ms's basename; or it is . or
-#      source and the next word has; or it is sh, bash, zsh or dash (any
-#      path), no single-dash option cluster holds c (a command string) or n
-#      (a syntax check), and the first word after its options has. Options
+# json mode with ms (the project's merge script's path, relative to the repo
+# root, set by the hook only inside an overnight unit, #113) also gives,
+# before the Godot checks:
+#   m  the first word (after the same skip) names ms: it is ms or ends in /ms,
+#      a leading ./ dropped (a bare name matches only a script at the root);
+#      or it is . or source and the next word names it; or it is sh, bash,
+#      zsh or dash (any path) with no single-dash option cluster holding c (a
+#      command string) or n (a syntax check), or python*, node, ruby, perl,
+#      deno or bun with none holding c, e or m, and the first word after its
+#      options names it. Options
 #      are the words starting - or + up to the first other word (-- ends
 #      them; an -o or +o cluster takes the next word). Every other first word
-#      is never m: git add, git commit -m, cat, grep, bash -n, studio-state
-#      ledger may name the script.
+#      is never m: git add, git commit -m, cat, grep, bash -n, command -v,
+#      studio-state ledger may name the script.
+# In json mode a "$(…)" inside double quotes is one opaque piece of its word:
+# its heredoc bodies are skipped whole (an odd quote or a backtick in a
+# commit or PR body is text), and an unclosed one runs to the end.
 # A refused simple command's segment is its source text from the Godot word
 # (m: the first word) to its last word (assignments and wrappers dropped,
 # quoting kept).
@@ -64,7 +71,7 @@ BEGIN {
   for (i = 1; i < 32; i++) CTL[sprintf("%c", i)] = sprintf("\\u%04x", i)
   CTL["\n"] = "\\n"; CTL["\t"] = "\\t"; CTL["\r"] = "\\r"
   NL = 0; NS = 0
-  MB = ms; sub(/.*\//, "", MB)
+  MB = ms; while (substr(MB, 1, 2) == "./") MB = substr(MB, 3)
 }
 { L[++NL] = $0 }
 END {
@@ -186,6 +193,13 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
     if (q == "\047") { if (c == "\047") q = ""; else cur = cur c; we_ = k; continue }
     if (q == "\"") {
       if (c == "\\" && k < n) { k++; cur = cur substr(cmd, k, 1); we_ = k; continue }
+      # json: a "$(…)" is one opaque piece of the word, heredoc bodies and
+      # all (an odd quote in a commit body must not end the string); an
+      # unclosed one runs to the end (fail open).
+      if (mode == "json" && c == "$" && substr(cmd, k + 1, 1) == "(") {
+        e = subst_end(cmd, k + 2); if (e == 0) e = n
+        cur = cur substr(cmd, k, e - k + 1); k = e; we_ = k; continue
+      }
       if (c == "\"") q = ""; else cur = cur c
       we_ = k; continue
     }
@@ -237,6 +251,7 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, pre) {
     t = w[i]
     if (t ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || t == "!" || t == "{" || t == "if" || t == "then" || t == "else" || t == "elif" || t == "do" || t == "while" || t == "until") { i++; continue }
     if (t == "env") { i++; while (i <= nw && (w[i] ~ /^-/ || w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (w[i] == "-u") i++; i++ }; continue }
+    if (t == "command" && i < nw && w[i + 1] ~ /^-[A-Za-z]*[vV]/) return   # command -v X looks X up, never runs it
     if (t == "exec" || t == "command" || t == "time" || t == "nohup") { i++; while (i <= nw && w[i] ~ /^-/) i++; continue }
     if (t == "nice") { i++; if (w[i] == "-n") i += 2; else while (i <= nw && w[i] ~ /^-/) i++; continue }
     if (t == "timeout" || t == "gtimeout") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "-s" || w[i] == "-k") i++; i++ }; i++; continue }
@@ -260,22 +275,70 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, pre) {
   if (v == "") return
   add_seg(v, i)
 }
-# bn X — X's basename. is_m I — 1 when the simple command from word I runs
-# the merge script (verdict m; see the header).
+# bn X — X's basename. hit X P — 1 when word X names the configured path P
+# (a leading ./ dropped from both): X is P, or ends in /P. A bare P (a script
+# at the repo root) so matches its bare name; a script elsewhere never does.
 function bn(x) { sub(/.*\//, "", x); return x }
-function is_m(i,   b, j, t) {
+function hit(x, p,   lx, lp) {
+  while (substr(x, 1, 2) == "./") x = substr(x, 3)
+  lx = length(x); lp = length(p)
+  return p != "" && (x == p || (lx > lp && substr(x, lx - lp) == "/" p))
+}
+# is_m I — 1 when the simple command from word I runs the merge script
+# (verdict m; see the header).
+function is_m(i,   b, j, t, sh) {
+  if (hit(w[i], MB)) return 1
   b = bn(w[i])
-  if (b == MB) return 1
-  if (b == "." || b == "source") return i < nw && bn(w[i + 1]) == MB
-  if (b != "sh" && b != "bash" && b != "zsh" && b != "dash") return 0
+  if (b == "." || b == "source") return i < nw && hit(w[i + 1], MB)
+  sh = (b == "sh" || b == "bash" || b == "zsh" || b == "dash")
+  if (!sh && b !~ /^(python[0-9.]*|node|ruby|perl|deno|bun)$/) return 0
   for (j = i + 1; j <= nw; j++) {
     t = w[j]
     if (t == "--") { j++; break }
     if (t !~ /^[-+]./) break
-    if (t ~ /^-[^-]*[cn]/) return 0
-    if (t ~ /^[-+][^-]*o$/) j++
+    if (sh && t ~ /^-[^-]*[cn]/) return 0
+    if (!sh && t ~ /^-[^-]*[cem]/) return 0
+    if (sh && t ~ /^[-+][^-]*o$/) j++
   }
-  return j <= nw && bn(w[j]) == MB
+  return j <= nw && hit(w[j], MB)
+}
+# subst_end S FROM — where the ) closing a $( whose body starts at FROM is,
+# quotes and nested parentheses tracked and heredoc bodies (<<X, <<-X,
+# <<'X', <<"X") skipped whole; 0 when unclosed, or past a budget of 200000
+# scanned bytes per input (fail open).
+function subst_end(s, from,   n, k, c, q, d, nh, h, dl, hs, e, st, line) {
+  n = length(s); q = ""; d = 1; nh = 0
+  for (k = from; k <= n; k++) {
+    if (++SE_STEPS > 200000) return 0
+    c = substr(s, k, 1)
+    if (q == "\047") { if (c == "\047") q = ""; continue }
+    if (c == "\\") { k++; continue }
+    if (q == "\"") { if (c == "\"") q = ""; continue }
+    if (c == "\047" || c == "\"") { q = c; continue }
+    if (c == "<" && substr(s, k + 1, 1) == "<") {
+      if (substr(s, k + 2, 1) == "<") { k += 2; continue }
+      k += 2; hs = 0; if (substr(s, k, 1) == "-") { hs = 1; k++ }
+      while (substr(s, k, 1) == " " || substr(s, k, 1) == "\t") k++
+      dl = ""
+      for (; k <= n; k++) { c = substr(s, k, 1); if (c ~ /[ \t\n;&|()<>]/) break; if (c != "\047" && c != "\"" && c != "\\") dl = dl c }
+      k--; if (dl != "") { nh++; SEH[nh] = dl; SES[nh] = hs }
+      continue
+    }
+    if (c == "\n" && nh > 0) {
+      for (h = 1; h <= nh; h++)
+        for (;;) {
+          if (k >= n) return 0
+          st = k + 1; for (e = st; e <= n && substr(s, e, 1) != "\n"; e++) SE_STEPS++
+          line = substr(s, st, e - st); k = e
+          if (SES[h]) sub(/^\t+/, "", line)
+          if (line == SEH[h]) break
+        }
+      nh = 0; continue
+    }
+    if (c == "(") d++
+    else if (c == ")" && --d == 0) return k
+  }
+  return 0
 }
 # add_seg V I — record verdict V for the simple command from word I: its
 # segment, line and column.

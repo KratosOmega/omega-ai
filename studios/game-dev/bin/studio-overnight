@@ -1506,8 +1506,10 @@ hhmm_local() {
 # `say / resume / stop ID`; for a task the bound held (`timed out on T<n> (`,
 # spec §4), `say ID --task T<n> -- '<done/left/next>' · resume ID`.
 hold_hint() {
-  case "$1" in
-    "timed out on T"[0-9]*" ("*) _hi_t="${1#timed out on }"
+  # The deny lead (#113) never hides the ending under it.
+  _hi_e="$1"; case "$_hi_e" in "stop: permission denied — "*"; ending: "*) _hi_e="${_hi_e#*; ending: }" ;; esac
+  case "$_hi_e" in
+    "timed out on T"[0-9]*" ("*) _hi_t="${_hi_e#timed out on }"
       printf "say %s --task %s -- '<done/left/next>' · resume %s\n" "$2" "${_hi_t%% *}" "$2" ;;
     *) printf 'say / resume / stop %s\n' "$2" ;;
   esac
@@ -1586,7 +1588,8 @@ unit_activity() {
 # call, or any call above that, is answered is over, answered or not.
 # `denied`: `<n>\t<command>` for the classifier's permission_denied events (#66 R5) — see deny_note.
 # `denials`: `<n>\t<command>\t<result>` for the other permission_denied events
-# (a deny rule's: rule, subcommandResults; asyncAgent not counted), the first
+# (a deny rule's: rule, subcommandResults; asyncAgent not counted) and the
+# guard hook's refusals (an is_error tool_result with "game-dev: refused"), the first
 # one's command and the first line of the last result event's text (`-` for
 # none) — see deny_lead (#113).
 # Always exits 0.
@@ -1618,6 +1621,12 @@ open_calls() {
           na++
           if (na == 1) { aid = "-"; if (match($0, /"tool_use_id":"[^"]*"/)) aid = substr($0, RSTART + 15, RLENGTH - 16) }
         }
+      }
+      # #113 review: a guard hook refusal writes no event, only an is_error
+      # tool_result carrying the guard text; it counts with the deny rules.
+      if (index($0, "\"type\":\"tool_result\"") && index($0, "\"is_error\":true") && (p = index($0, "game-dev: refused"))) {
+        na++
+        if (na == 1) { aid = "-"; r = substr($0, p); if (match(r, /"tool_use_id":"[^"]*"/) || match(r = $0, /"tool_use_id":"[^"]*"/)) aid = substr(r, RSTART + 15, RLENGTH - 16) }
       }
       # #113: the first line of the unit final message (a result event).
       if (index($0, "\"type\":\"result\"") && match($0, /"result":"([^"\\]|\\.)*"/)) {
