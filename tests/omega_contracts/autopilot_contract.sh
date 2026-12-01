@@ -74,6 +74,8 @@ test_autopilot_contract() {
   assert_contains "$S" 'chore(studio): ledger keyed by story' "the spec-slug ledger is moved to the story id"
   assert_contains "$S" "today's date" "seeded lines are re-ledgered (D16)"
   assert_contains "$S" 'origin/<default>:refs/heads/integration/<slug>' "integration creates its branch on origin from the default branch"
+  assert_contains "$S" '^ *Final base: <branch> *# optional' "the manifest template names the optional Final base (#81)"
+  assert_contains "$S" 'origin/<Final base>:refs/heads/integration/<slug>' "integration is pushed from the Final base when set (#81)"
   assert_not_contains "$S" 'origin/main:' "the default branch is not hard-coded"
   # Task 17 fix round.
   assert_contains "$S" 'the file the runner.s preflight reads' "seeded ledger lines go to the phase-1 checkout (C1)"
