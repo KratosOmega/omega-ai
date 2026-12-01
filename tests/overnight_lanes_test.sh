@@ -3341,12 +3341,36 @@ test_lanes_gate_cap_warning() {
   run_lanes start --dry-run "$MFP"
   assert_eq 0 "$LS_STATUS" "a warning, not a refusal"
   assert_contains "$LS_ERR" "warning: gate run cap: .*took 50 min.*gate run cap of 45 min.*set overnight.session_minutes to at least 120" "50 min x 1.2 = 60 > 45: raise session_minutes to 2 x 60"
+  assert_contains "$LS_ERR" "warning: gate run cap: .*exit 124); gate_covers_tests is not set: a bare studio-test runs the whole suite in one process$" "#112: it says gate_covers_tests is not set"
   printf '1 gate 4000 0\n' > "$P/.studio/gate.times"
   run_lanes start --dry-run "$MFP"
   assert_contains "$LS_ERR" "warning: gate run cap: .*tops out at 60 min" "a run that needs more than 60 min names the ceiling"
   printf '1 studio-test-file 9000 0\n2 studio-test 600 0\n' > "$P/.studio/gate.times"
   run_lanes start --dry-run "$MFP"
   assert_not_contains "$LS_ERR" "warning: gate run cap" "file runs are not read; a 10-minute suite fits 45"
+  LANES_CONFIG='{"overnight": {"gate_command": "true", "gate_covers_tests": true}}'; export LANES_CONFIG
+  lanes_fixture gcw2 integration A:-
+  printf '1 studio-test 3000 0\n' > "$P/.studio/gate.times"
+  run_lanes start --dry-run "$MFP"
+  assert_eq 0 "$LS_STATUS" "#112: gate_covers_tests with a gate_command passes the preflight"
+  assert_contains "$LS_ERR" "warning: gate run cap: .*exit 124); gate_covers_tests is set: a bare studio-test runs gate_command$" "#112: it says gate_covers_tests is set"
+}
+# #112: gate_covers_tests is true or false, and true needs a gate_command.
+test_lanes_gate_covers_tests_checked() {
+  LANES_CONFIG='{"overnight": {"gate_command": "true", "gate_covers_tests": "maybe"}}'; export LANES_CONFIG
+  lanes_fixture gct1 integration A:-
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "a value other than true or false is refused"
+  assert_contains "$LS_ERR" 'config overnight.gate_covers_tests must be true or false, got "maybe"' "named"
+  LANES_CONFIG='{"overnight": {"gate_covers_tests": true}}'; export LANES_CONFIG
+  lanes_fixture gct2 integration A:-
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "true with no gate_command is refused"
+  assert_contains "$LS_ERR" "config gate_covers_tests is true but gate_command is empty: set gate_command to the command that runs the tests" "named"
+  LANES_CONFIG='{"overnight": {"gate_covers_tests": false}}'; export LANES_CONFIG
+  lanes_fixture gct3 integration A:-
+  run_lanes start --dry-run "$MFP"
+  assert_eq 0 "$LS_STATUS" "false needs nothing"
 }
 # Direct mode with a merge_command and no gate_command: the merge's own gate is
 # the first full run, so a red lands as a failed landing, not a finish repair.
@@ -5864,7 +5888,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_origin_attached test_lanes_origin_detach test_lanes_origin_detach_refused \
   test_lanes_help_modes test_lanes_left_gate_reaped test_lanes_timed_out_outcome test_lanes_heartbeat \
   test_lanes_activity_verb test_lanes_status_anywhere test_lanes_status_ended_partial test_lanes_watch \
-  test_lanes_unit_caps test_lanes_runner_gates_uncapped test_lanes_gate_cap_warning \
+  test_lanes_unit_caps test_lanes_runner_gates_uncapped test_lanes_gate_cap_warning test_lanes_gate_covers_tests_checked \
   test_lanes_preflight_direct_gate_warn test_lanes_direct_gate_red_repairs \
   test_lanes_gate_room_warning test_lanes_gate_times_non_integer test_lanes_check_truth_region test_lanes_gate_log_from_stop test_lanes_story_listed_events test_lanes_unit_env_run_dir \
   test_lanes_held_dependents_wait test_lanes_resume_after_gate_red_runs_gate_repair test_lanes_resume_gate_repairs_counted \
