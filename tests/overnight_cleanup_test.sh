@@ -190,6 +190,36 @@ test_integration_final_merged_or_open() {
   assert_status 2 "C-b is deleted (its tip is in the merged final head)" -- remote_has C-b
 }
 
+# #81: an integration run with a `Final base:` lands its final PR there, not
+# in main: confirmed against that base, which is never deleted.
+test_integration_final_base_confirmed() {
+  proj fb1
+  git -C "$R" checkout -q -b feat/x origin/main && printf 'x\n' > "$R/x.txt" && git -C "$R" add x.txt \
+    && git -C "$R" commit -q -m "feat/x" && git -C "$R" push -q origin feat/x && git -C "$R" checkout -q main
+  git -C "$R" push -q origin origin/feat/x:refs/heads/integration/fb1; git -C "$R" fetch -q origin
+  story_branch C-b c.txt
+  git -C "$R" checkout -q -b integration/fb1 origin/integration/fb1 && git -C "$R" merge -q --no-ff -m "Merge C" C-b \
+    && git -C "$R" push -q origin integration/fb1 && git -C "$R" checkout -q main
+  MC="$(git -C "$R" rev-parse integration/fb1)"; FH="$MC"
+  record fb1 integration integration/fb1 C:C-b:KAN-1; landed C "$MC" integration/fb1
+  printf 'Final base: feat/x   # land here\n' >> "$RUN/manifest.md"
+  printf '%s https://gh.test/pull/31 green feat/x\n' "$FH" > "$D/final"
+  # The final PR is squash-merged into feat/x on GitHub; main never sees it.
+  git -C "$R" checkout -q feat/x && git -C "$R" merge -q --squash integration/fb1 >/dev/null \
+    && git -C "$R" commit -q -m "integration fb1 (#31)" && git -C "$R" push -q origin feat/x && git -C "$R" checkout -q main
+  MF="$(git -C "$R" rev-parse feat/x)"
+  printf '{"state":"MERGED","headRefOid":"%s","mergeCommit":{"oid":"%s"}}\n' "$FH" "$MF" > "$STUBS/view"
+  pr integration/fb1 31 MERGED "$FH" "$MF" feat/x
+  settle fb1
+  assert_eq 0 "$RC" "the final PR is merged into the Final base: cleaned"
+  assert_contains "$TMP/out" "final PR https://gh.test/pull/31 merged" "the head names the final PR"
+  assert_file "$D/done" "done"
+  assert_status 2 "integration/fb1 is deleted" -- remote_has integration/fb1
+  assert_status 2 "C-b is deleted (its tip is in the merged final head)" -- remote_has C-b
+  assert_status 0 "feat/x, the Final base, is kept" -- remote_has feat/x
+  assert_contains "$STUBS/acli.log" "Merged into feat/x through the final PR https://gh.test/pull/31" "the Jira comment names the base"
+}
+
 test_direct_progress_required() {
   proj p1; mkdir -p "$R/docs/game-dev"; printf '# Progress\n' > "$R/docs/game-dev/PROGRESS.md"
   git -C "$R" add docs && git -C "$R" commit -q -m progress-file && git -C "$R" push -q origin main
@@ -523,6 +553,6 @@ test_settle_cli() {
 }
 
 run_tests test_settle_cli test_direct_progress_in_story_landing test_direct_runner_landed test_direct_hand_landed_backfill test_unmerged_story_untouched \
-  test_integration_final_merged_or_open test_direct_progress_required test_live_run_skipped \
+  test_integration_final_merged_or_open test_integration_final_base_confirmed test_direct_progress_required test_live_run_skipped \
   test_steps_full_direct test_steps_dry_run_writes_nothing test_steps_kept_branches_and_worktrees \
   test_reused_branch_old_pr test_steps_tool_failures test_steps_jira_guards test_steps_config_off_and_due test_steps_foreign_branch_and_bad_timeout test_steps_archived_record

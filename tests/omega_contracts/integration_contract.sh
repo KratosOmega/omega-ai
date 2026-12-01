@@ -16,5 +16,6 @@ test_integration_contract() {
   assert_contains "$S" 'Never push' "repair never pushes"
   assert_contains "$S" 'no session merges anything in any run mode' "integration states sessions never merge"
   assert_contains "$S" 'nothing is merged into .main.' "integration names main in its never-merge rule"
+  assert_contains "$S" 'STUDIO_FINAL_BASE' "repair merges the run's Final base when set (#81)"
   assert_eq "cddb2ed05df4685d307d3da4326d460226df1c17" "$(sed -n '/^## Story flow/,/^## /p' "$S" | sed '$d' | shasum | cut -c1-40)" "the attended story flow is unchanged"
 }
