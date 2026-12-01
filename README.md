@@ -312,7 +312,15 @@ stories as parallel lanes of dependency chains:
   1-5), never toward retries. A task capped that many times holds the story
   with its checkpoint in the hold message (`timed out on T<n> (session_minutes
   N; <k> capped units) — checkpoint: …`) instead of retrying blind; `resume`
-  runs one more capped unit. A killed unit's cost is estimated from its
+  runs one more capped unit. An uncapped unit (one that ended before its wrap
+  time) is `partial` too when it pushed commits of its own or wrote a
+  checkpoint that differs from the one it started with (the same checkpoint
+  again is no progress). The next unit's runner note leads with that
+  checkpoint (`continue from it, do not redo the done steps`), so no
+  operator relay is needed. `overnight.max_units_per_task` (default 4, range
+  1-20) bounds the `partial` units of one task, capped or not: the story then
+  holds with `no finish on T<n> after <k> units — checkpoint: …`, and
+  `resume` runs one more. A killed unit's cost is estimated from its
   transcript (`usd_est`, units.tsv `cost_src` `estimate`), never null. An
   estimate shows as `≈`: the report's unit row, its `Spent: ≈$X` total when
   any unit in it is one, and the Multica unit comment (`≈$x.xx`). The

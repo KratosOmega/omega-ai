@@ -726,7 +726,7 @@ test_single_plan_unit_lacks_suite_every() {
 }
 test_help_lists_new_keys() {
   sh "$RUNNER" --help > "$TMP/help2.txt" 2>&1
-  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
+  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "max_units_per_task  *4  *1-20" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
     assert_contains "$TMP/help2.txt" "$w" "help lists $w"
   done
   # node_workers and node_dir are top-level keys (AC15): under the top-level note, not the overnight block.
@@ -1000,7 +1000,8 @@ test_overnight_preflight_all_failures() {
 
 test_overnight_config_refusals() {
   for bad in '"session_usd": 0' '"session_usd": 201' '"run_usd": 5001' '"session_minutes": 9' \
-             '"session_minutes": 1.5' '"run_usd": 0.5' '"retries": 4' '"retries": "two"' '"kill_grace_seconds": 4' '"gate_repairs": 4'; do
+             '"session_minutes": 1.5' '"run_usd": 0.5' '"retries": 4' '"retries": "two"' '"kill_grace_seconds": 4' '"gate_repairs": 4' \
+             '"max_units_per_task": 0' '"max_units_per_task": 21'; do
     key="$(printf '%s' "$bad" | sed 's/^"\([a-z_]*\)".*/\1/')"
     fixture cfg "{ \"overnight\": { $bad } }"
     refuse_case "config $bad" "$key"
