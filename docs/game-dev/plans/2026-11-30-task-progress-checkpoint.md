@@ -22,6 +22,7 @@ unit with pushed commits is `noprog`"; "a checkpoint line alone never resets nop
 
 - POSIX sh (sh and dash); no new files in `bin/`.
 - `max_units_per_task`: default 4, range 1–20, validated by `cfg` like `task_timeouts`.
+  (Review amendment: default 6; it counts every unit of the task, whatever its outcome.)
 - Hold ending: `no finish on <task> after <k> units — checkpoint: …`; added to `holdable`.
 - `task_timeouts` keeps its meaning for capped units; a capped unit's `partial` rule is unchanged
   (pushed commits only). Whichever bound is reached first wins; on the same unit the

@@ -317,8 +317,9 @@ stories as parallel lanes of dependency chains:
   checkpoint that differs from the one it started with (the same checkpoint
   again is no progress). The next unit's runner note leads with that
   checkpoint (`continue from it, do not redo the done steps`), so no
-  operator relay is needed. `overnight.max_units_per_task` (default 4, range
-  1-20) bounds the `partial` units of one task, capped or not: the story then
+  operator relay is needed. A stalled or orphaned unit is never `partial`.
+  `overnight.max_units_per_task` (default 6, range 1-20) bounds the units of
+  one task, whatever their outcome (retries, capped, partial): the story then
   holds with `no finish on T<n> after <k> units — checkpoint: …`, and
   `resume` runs one more. A killed unit's cost is estimated from its
   transcript (`usd_est`, units.tsv `cost_src` `estimate`), never null. An
