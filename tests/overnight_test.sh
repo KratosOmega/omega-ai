@@ -1609,6 +1609,15 @@ test_overnight_plan_units_not_counted() {
   assert_eq "noprog|progress|partial|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan units, then two T1 units"
   assert_contains "$(last_run_dir)/report.md" "^Ending: no finish on T1 after 2 units — checkpoint: done a, left b$" "only the two execute-stage units count"
 }
+# #118 round 3, fix 1: a unit at stage plan is never partial, even when it
+# pushes a commit each time: it stays under the retry limit.
+test_overnight_plan_unit_push_not_partial() {
+  fixture ppn
+  scenario "branch fpp; wtcommit a.gd a; pushwt" "wtcommit b.gd b; pushwt" "wtcommit c.gd c; pushwt" "wtcommit d.gd d; pushwt"
+  run_start
+  assert_eq "noprog|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan-stage units, both no progress"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no progress on T1" "the retry limit ends it"
+}
 # Spec §4, single-plan: task_timeouts (2) capped units of one task end the
 # run (holds off) with the newest checkpoint in the ending.
 test_overnight_bound_single_plan() {
@@ -3974,7 +3983,7 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_tools_check_modes test_overnight_help_required_tools test_overnight_tools_dotdot_refused \
   test_overnight_config_refusals test_overnight_deny_file_required \
   test_overnight_orphan_with_push_not_partial test_overnight_long_checkpoint_tail_moves \
-  test_overnight_capped_orphan_not_partial test_overnight_plan_units_not_counted \
+  test_overnight_capped_orphan_not_partial test_overnight_plan_units_not_counted test_overnight_plan_unit_push_not_partial \
   test_overnight_lock test_overnight_first_use_ignores \
   test_overnight_start_args test_overnight_reclaim_race test_overnight_reclaim_finds_live_lock \
   test_overnight_sequence_to_done test_overnight_launch_argv test_overnight_launch_allow_rules test_overnight_ignores_inherited_lane_vars \
