@@ -988,6 +988,102 @@ test_machine_want_blocks_for_a_bounded_time() {
   assert_eq "no no" "$(lanes_overlap W h1) $(lanes_overlap W h2)" "the window still overlapped nothing"
 }
 
+# Review round 2 (#115).
+# 1: no hold-and-wait. outer (A) holds the one slot; other (B) takes B's lane and
+# waits for a slot; outer's nested gate in B must get B's lane, or all three hang.
+test_machine_no_hold_and_wait() {
+  lanes_repo ha; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo hb; PB="$LR"; lanes_heavy "$PB" 1
+  lanes_go o; lanes_go b
+  lanes_bg o "$PA" -- sh "$LANES_GATE" outer -- sh -c '
+    i=0; while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    cd "$2" && exec sh "$3" inner -- sh "$4"' sh "$TMP/nest-go" "$PB" "$LANES_GATE" "$LANES_STUB"
+  lanes_wait_file "$STUDIO_MACHINE_DIR/heavy/0/pid"
+  lanes_suite b "$PB"
+  lanes_wait_err b '^gate: waiting for a machine slot'
+  : > "$TMP/nest-go"
+  assert_eq 0 "$(lanes_done o)" "outer's nested gate in B gets B's lane: the waiter for a slot does not hold it"
+  assert_eq 0 "$(lanes_done b)" "the waiter runs once outer is done"
+  assert_eq no "$(lanes_overlap o b)" "one slot: never together"
+  assert_contains "$TMP/err.b" '^gate: waiting for a machine slot — outer in ha (pid [0-9][0-9]*)$' "the waiter named the slot holder"
+}
+# 2: the exemption reaches a grandchild: windowed (A) → mid (B) → inner (C).
+test_machine_nested_grandchild() {
+  lanes_repo ga; PA="$LR"; lanes_repo gb; PB="$LR"; lanes_repo gc; PC="$LR"
+  lanes_go g
+  lanes_bg g "$PA" -- sh "$LANES_GATE" --windowed outer -- sh -c '
+    cd "$1" && exec sh "$2" mid -- sh -c '"'"'cd "$1" && exec sh "$2" inner -- sh "$3"'"'"' sh "$3" "$2" "$4"' \
+    sh "$PB" "$LANES_GATE" "$PC" "$LANES_STUB"
+  assert_eq 0 "$(lanes_done g)" "a grandchild gate in a third project runs under the grandparent's window"
+  assert_eq 1 "$(starts g)" "the innermost command ran"
+  assert_not_contains "$TMP/err.g" 'waiting' "nobody waited on the grandparent"
+}
+# 3: setup's budget starts when its command starts, not while it waits for a window.
+# exclusive-scan: test_machine_setup_budget_skips_the_wait out (d) the 3 s setup budget must survive a longer wait for the window: the test fails only if the wait is counted, never because the stub was slow
+test_machine_setup_budget_skips_the_wait() {
+  lanes_repo sa; PA="$LR"
+  lanes_repo sb; PB="$LR"
+  printf '{"engine": "godot4", "gate_short_lane": "on", "worktree_setup": "true"}\n' > "$PB/.studio/config.json"
+  lanes_win W "$PA"; lanes_wait_mark '^s W '
+  lanes_bg S "$PB" -- env STUDIO_SETUP_TIMEOUT_SECONDS=3 STUDIO_SETUP_POLL_SECONDS=0.1 sh "$BIN/studio-setup"
+  lanes_wait_file "$PB/.studio/gate.slotwait/*"
+  sleep 4
+  lanes_go W
+  assert_eq 0 "$(lanes_done W)" "the windowed run exits 0"
+  assert_eq 0 "$(lanes_done S)" "setup waited for the window, then ran inside its own 3 s budget"
+  assert_not_contains "$TMP/err.S" 'worktree setup failed' "no timeout"
+}
+# 4 (extends test_machine_dir_unwritable_fails_open): a machine dir that exists but is read-only.
+test_machine_dir_read_only_fails_open() {
+  lanes_repo mro
+  _ro="$TMP/ro-machine"; mkdir -p "$_ro/heavy"; chmod 555 "$_ro"; STUDIO_MACHINE_DIR="$_ro"
+  lanes_go u; lanes_suite u "$LR"
+  assert_eq 0 "$(lanes_done u)" "a read-only machine dir never hangs a gate"
+  assert_contains "$TMP/err.u" '^gate: machine dir .*/ro-machine cannot be written — running without a machine slot$' "one line says so"
+  chmod 755 "$_ro"
+  _lf="$TMP/lightfile-machine"; mkdir -p "$_lf/heavy"; : > "$_lf/heavy.light"; STUDIO_MACHINE_DIR="$_lf"
+  lanes_go r
+  lanes_bg r "$LR" -- sh "$LANES_GATE" studio-run -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  assert_eq 0 "$(lanes_done r)" "a light entry that cannot be written never hangs a gate"
+  assert_contains "$TMP/err.r" '^gate: machine dir .*/lightfile-machine cannot be written — running without a machine slot$' "one line says so"
+}
+# 5: first come, first served — a want holds back only runs that began waiting after it.
+test_machine_want_first_come_first_served() {
+  lanes_repo fa; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo fb; PB="$LR"
+  lanes_repo fc; PC="$LR"; lanes_heavy "$PC" 1
+  lanes_suite h1 "$PA"; lanes_wait_mark '^s h1 '
+  lanes_go h2; lanes_suite h2 "$PC"; lanes_wait_file "$PC/.studio/gate.slotwait/*"
+  next_second
+  lanes_go W; lanes_win W "$PB"; lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.wantw/*"
+  lanes_go h1
+  assert_eq "0 0 0" "$(lanes_done h1) $(lanes_done h2) $(lanes_done W)" "all exit 0"
+  assert_eq "h1 h2 W" "$(awk '$1 == "s" { printf "%s%s", s, $2; s = " " }' "$LANES_MARKS")" "the earlier heavy waiter runs before the later windowed want"
+  assert_eq "no no" "$(lanes_overlap W h1) $(lanes_overlap W h2)" "the window overlapped nothing"
+}
+# 6: a light run that started first holds a windowed run back until it ends.
+test_machine_windowed_waits_for_a_light_run() {
+  lanes_repo la; PA="$LR"; lanes_repo lb; PB="$LR"
+  lanes_bg r "$PA" -- sh "$LANES_GATE" studio-run -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  lanes_wait_mark '^s r '
+  lanes_win W "$PB"
+  lanes_wait_err W '^gate: windowed: waiting for every machine slot'
+  assert_contains "$TMP/err.W" '^gate: windowed: waiting for every machine slot — studio-run in la (pid [0-9][0-9]*)$' "it names the light run"
+  assert_eq 0 "$(starts W)" "and waits for it"
+  lanes_go r; lanes_go W
+  assert_eq "0 0" "$(lanes_done r) $(lanes_done W)" "both exit 0"
+  assert_eq no "$(lanes_overlap r W)" "never together"
+}
+# 10: a nested --windowed gate gets no window of its own, and says so.
+test_machine_nested_windowed_says_so() {
+  lanes_repo wa; PA="$LR"; lanes_repo wc; PC="$LR"
+  lanes_go n
+  lanes_bg n "$PA" -- sh "$LANES_GATE" outer -- sh -c 'cd "$1" && exec sh "$2" --windowed probe -- sh "$3"' sh "$PC" "$LANES_GATE" "$LANES_STUB"
+  assert_eq 0 "$(lanes_done n)" "it runs"
+  assert_contains "$TMP/err.n" '^gate: windowed: nested under pid [0-9][0-9]*'"'"'s machine entry — no window of its own$' "one line says so"
+  assert_eq "windowed:nested" "$(gt_row "$PC/.studio/gate.times" probe | awk '{ print $6 }')" "its row is marked nested"
+}
+
 TESTS_EXCLUSIVE="test_lanes_waiting_messages test_lanes_signal_after_command_keeps_rc \
   test_lanes_short_cap_reruns_in_main test_lanes_short_cap_under_run_cap_is_124 test_lanes_short_cap_term_ignorer \
   test_lanes_late_signal_no_rerun_line test_lanes_short_cap_equal_run_cap_is_124 test_gate_learned_cap_fires \
@@ -1018,7 +1114,7 @@ test_machine_two_projects_share_one_slot() {
   assert_eq no "$(lanes_overlap a b)" "they never overlap"
   assert_eq 1 "$([ "$(wait_col "$PB" studio-test)" -ge 1 ] && echo 1 || echo 0)" "b's row counts the slot wait in wait s"
   assert_eq "" "$(slots)" "every slot is given back"
-  assert_missing "$PB/.studio/gate.slotwait" "the slotwait entry is gone"
+  assert_eq "" "$(ls -A "$PB/.studio/gate.slotwait" 2>/dev/null)" "the slotwait entry is gone (the shared dir stays)"
 }
 
 test_machine_two_heavy_slots_run_together() {
@@ -1118,4 +1214,7 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_two_projects_share_one_slot test_machine_two_heavy_slots_run_together test_machine_windowed_takes_every_slot \
   test_machine_dead_holder_reclaimed test_machine_short_lane_untouched test_machine_dir_unwritable_fails_open \
   test_machine_windowed_excludes_every_run test_machine_nested_other_project_no_deadlock test_machine_studio_run_takes_no_slot \
-  test_machine_want_blocks_for_a_bounded_time
+  test_machine_want_blocks_for_a_bounded_time \
+  test_machine_no_hold_and_wait test_machine_nested_grandchild test_machine_setup_budget_skips_the_wait \
+  test_machine_dir_read_only_fails_open test_machine_want_first_come_first_served test_machine_windowed_waits_for_a_light_run \
+  test_machine_nested_windowed_says_so
