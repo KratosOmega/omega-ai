@@ -285,6 +285,21 @@ stories as parallel lanes of dependency chains:
   `.studio/gate.times`; preflight warns when the slowest recent `studio-test`
   leaves too little room under `session_minutes`, and when a gate run would
   not fit the gate cap.
+- **One budget for heavy gate work across the machine** (#115). Every
+  main-lane gate run (a whole suite, vitest, a Godot run; not the short lane,
+  not `worktree_setup`) takes a machine slot after its project's gate lock:
+  `machine.heavy_slots` in `.studio/config.json` (default 2, 1-8) slots under
+  `~/.claude-gamedev/state/machine/heavy/`, shared by every project and run on
+  the machine. A waiting run prints `gate: waiting for a machine slot — <who>
+  in <project> (pid <p>)`. A windowed timing or pixel series runs as
+  `studio-gate --windowed <who> -- <cmd>`: it takes every slot, and while it
+  waits no new heavy run starts, so the skills never wait for a low load.
+  `start` and `--dry-run` warn when other runs are live on the machine, with
+  each run's lanes and `session_minutes`; `start --lanes N <manifest>` caps
+  this run's lanes. `status` adds ` · gate wait <d>` to a running unit (its
+  `gate.times` waits plus a slot wait now), and an ended unit with no progress
+  that spent half its time or more waiting reads `mostly waiting for the gate
+  (<w> of <m> min)`.
 - `studio-overnight status` works from any directory: inside a project it shows
   that project's run (each running unit's elapsed time and last tool call or
   subagent, and the gate holder); elsewhere it lists the live runs registered

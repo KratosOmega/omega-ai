@@ -192,6 +192,11 @@ is `STUDIO_STORY`:
   hand-built `gut_cmdln` run, and an unwrapped script or import run (`-s`,
   `--script`, `--import`); run a Godot script or import as
   `studio-gate godot -- <command>`, the retry its refusal names.
+  A windowed timing or pixel series (numbers that need an idle machine)
+  runs as `studio-gate --windowed godot -- <command>`: it waits for every
+  machine slot, so no run's suite or vitest shares the machine while it
+  runs. Never wait for a low load yourself (`uptime`, "wait for load < 2"):
+  the gate does the waiting, and `status` shows how long it took.
 - **Subagents run in the foreground too.** Dispatch every subagent (the
   implementer, the reviewer, a fixer) with `run_in_background: false` and
   take its report in the same turn; for parallel work, put several
@@ -414,7 +419,7 @@ The hook's `WRAP-UP` notice reaches subagents too: `tests/probes/deadline_notice
 
 Every implementer and fixer brief also carries: "commit each fix that passes its owning tests as it lands; never batch fixes to the end of the task; never push: the orchestrator pushes; run one test file with
 `studio-test --file <test file>`; never build a Godot or GUT command by
-hand; run a Godot script or import as `studio-gate godot -- <command>`; a gate-routed command
+hand; run a Godot script or import as `studio-gate godot -- <command>`, a windowed timing or pixel series as `studio-gate --windowed godot -- <command>`, never a wait for low load; a gate-routed command
 that exits 124 is `Stop: gate timed out`, never run again; a targeted vitest runs as
 `studio-vitest <file>…`, tsc as `studio-tsc` — each changes into the node dir and runs under the gate;
 never a `cd <node dir> &&` chain, never `sh -c` inside the gate; the whole suite runs only when `Verify:` includes `suite`".

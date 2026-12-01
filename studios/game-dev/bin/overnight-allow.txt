@@ -4,7 +4,9 @@
 # one --allowedTools argument on every unit session, passed right before
 # --disallowedTools.
 #
-# Least privilege: never Bash(studio-gate:*) or Bash(studio-gate godot -- *).
+# Least privilege: never Bash(studio-gate:*), Bash(studio-gate godot -- *) or
+# Bash(studio-gate --windowed *). The windowed forms (#115) name the same Godot
+# binaries as the godot forms, with who `godot`.
 # Either would let any binary skip the auto-mode classifier. Each rule below
 # is safe to skip it because it runs a fixed studio script or a named Godot
 # binary, never an arbitrary path: studio-test, studio-run, studio-vitest and
@@ -29,3 +31,7 @@ Bash(studio-gate godot -- /Applications/Godot.app/Contents/MacOS/Godot *)
 Bash(studio-gate godot -- /Applications/Godot_mono.app/Contents/MacOS/Godot *)
 Bash(studio-gate godot -- Godot *)
 Bash(studio-gate godot -- godot *)
+Bash(studio-gate --windowed godot -- /Applications/Godot.app/Contents/MacOS/Godot *)
+Bash(studio-gate --windowed godot -- /Applications/Godot_mono.app/Contents/MacOS/Godot *)
+Bash(studio-gate --windowed godot -- Godot *)
+Bash(studio-gate --windowed godot -- godot *)

@@ -559,6 +559,11 @@ Top level of config.json (not under "overnight"):
                                     existing files stays at 2. Refused at start when bad
   node_dir             ""             the node project dir, from the project root
                                     (studio-vitest, studio-tsc); unset = the current dir
+  machine.heavy_slots  2     1-8      studio-gate's machine slots (#115): a main-lane gate run
+                                    (whole suites, vitest, Godot) takes one, across every
+                                    project and run on the machine; a windowed series
+                                    (studio-gate --windowed <who> -- <cmd>) takes them all.
+                                    Refused at start when bad
                                     when it holds package.json
 Top level of config.json: "required_tools" — the tools a run needs (#95):
   [ { "cmd": "ffmpeg", "hint": "brew install ffmpeg" },
