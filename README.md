@@ -273,6 +273,9 @@ stories as parallel lanes of dependency chains:
   neither runs nor waits on a gate (`studio-test`, `studio-run`, `studio-setup`,
   `studio-gate`) is ended and recorded `stalled`, its ending naming the newest
   open command (`stalled on T3 (no output for 20 min: Bash: …)`;
+  a command counts as a gate only when it runs one of those names — `cd d &&
+  studio-test`, `"$S/studio-test"`, `x="$(studio-test …)"`, `bash -c '…'` —
+  not when it only mentions one, as `grep studio-test x` does;
   `studio-overnight activity --open <unit.jsonl>` lists a log's open calls).
   An API outage or retry storm longer than `idle_minutes` is silence too: it
   ends running units as `stalled`, and they retry, then hold. Set a higher
