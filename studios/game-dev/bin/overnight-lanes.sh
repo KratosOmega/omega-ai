@@ -810,6 +810,38 @@ gate_repair() {
   return 1
 }
 
+# ---- Debug repair (#69 S5; spec 2026-10-21 §8) ----
+# STOP_HUMAN_CATS — the human-owned Stop categories. The execute skill's
+# "Every stop" lists the same five in this order (tests/studio_test.sh checks
+# both). A Stop names one as `Stop: [<category>] <reason>`.
+STOP_HUMAN_CATS="taste scope perm env human"
+# stop_repairable — the ending is a task unit's new feature-side Stop that
+# names no human-owned category and is no fixed-text stop, and the story has
+# stop repairs left (spec §8.3, conditions 1-7). Reads ENDING, STOP_ENDING,
+# STOP_SRC, STOP_LABEL (story_units: the stopping unit's label when its
+# stage was execute; every launch resets it), SIG_STAGE (the after-snapshot),
+# UNIT_DENY_NOTE, _rs_srep and STOP_REPAIRS. Writes nothing.
+stop_repairable() {
+  [ "${_rs_srep:-0}" -lt "${STOP_REPAIRS:-0}" ] || return 1                          # 1
+  [ "${ENDING%% \[permission-route — *}" = "${STOP_ENDING:-}" ] || return 1         # 2
+  [ "${STOP_SRC:-}" = feature ] && isolated || return 1                              # 3
+  _xr_l="${STOP_LABEL:-}"; _xr_l="${_xr_l%-retry}"                                   # 4
+  case "$_xr_l" in T[0-9]*) ;; *) return 1 ;; esac
+  case "${_xr_l#T}" in *[!0-9]*) return 1 ;; esac
+  [ "${SIG_STAGE:-}" = execute ] || return 1                                         # 4a
+  [ -z "${UNIT_DENY_NOTE:-}" ] || return 1                                           # 5
+  _xr_r="${STOP_ENDING#stop: }"
+  for _xr_c in $STOP_HUMAN_CATS; do                                                  # 6
+    case "$_xr_r" in "[$_xr_c] "*) return 1 ;; esac      # quoted: a literal bracket, not a glob
+  done
+  case "$_xr_r" in                                                                   # 7
+    "gate red — "*|"gate timed out"*|"gate repair red — "*|"land repair red — "*|"sync repair red — "*|\
+    "gate repair out of time — "*|"land repair out of time — "*|"sync repair out of time — "*|\
+    "push rejected — "*|"worktree setup"*|"adopt sync — "*|"check — "*) return 1 ;;
+  esac
+  return 0
+}
+
 # ---- The sync check (#39 AC24-26; D28-D34) ----
 # unit_pre LABEL — the sync check before a task unit and the final-review
 # unit of a story (retries included); never before a repair unit, the

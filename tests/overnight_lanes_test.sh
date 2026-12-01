@@ -2067,6 +2067,38 @@ test_lanes_stop_repairs_zero_today() {
   assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "the task unit's stop ends the story"
   assert_eq 0 "$(debug_calls)" "no debug-repair unit"
 }
+# Spec 2026-10-21 §8.3: stop_repairable's conditions, one row each (a
+# sourced unit test; isolated is O's, so it is stubbed here).
+test_lanes_stop_repairable_table() {
+  _srt="$( (
+    SELF_DIR="$BIN"; RUN_DIR="$TMP/srt"; . "$BIN/overnight-lanes.sh"
+    isolated() { [ "$SRT_ISO" = 1 ]; }
+    # c WANT REASON [LABEL SRC ISO STAGE NOTE USED CAP] — one row; prints only a mismatch.
+    c() {
+      STOP_ENDING="stop: $2"; UNIT_DENY_NOTE="${7-}"; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"
+      STOP_LABEL="${3-T2}"; STOP_SRC="${4-feature}"; SRT_ISO="${5-1}"; SIG_STAGE="${6-execute}"
+      _rs_srep="${8-0}"; STOP_REPAIRS="${9-1}"
+      if stop_repairable; then _g=yes; else _g=no; fi
+      [ "$_g" = "$1" ] || printf 'want %s got %s: [%s] %s/%s/%s/%s/[%s]/%s/%s\n' "$1" "$_g" "$2" \
+        "$STOP_LABEL" "$STOP_SRC" "$SRT_ISO" "$SIG_STAGE" "$UNIT_DENY_NOTE" "$_rs_srep" "$STOP_REPAIRS"
+    }
+    for r in "boom" "[bug] boom" "[Taste] x" "[taste]x" " [taste] x" "t boom" "e x" "[*] x" "x [env] y"; do c yes "$r"; done
+    for k in taste scope perm env human; do c no "[$k] x"; done
+    for r in "gate red — x" "gate timed out — x" "gate timed out" "gate repair red — x" "land repair red — x" \
+             "sync repair red — x" "gate repair out of time — done a; left b" "land repair out of time — x" \
+             "sync repair out of time — x" "push rejected — x" \
+             "worktree setup failed — exit 5" "adopt sync — T1: empty range" "check — x"; do c no "$r"; done
+    for l in T1 T12 T12-retry; do c yes boom "$l"; done
+    for l in "" T Tx T1x T1-retry-x final-review check finish debug-repair; do c no boom "$l"; done
+    c no boom T2 start; c no boom T2 feature 0; c no boom T2 feature 1 plan
+    c no boom T2 feature 1 execute " [permission-route — denied: x]"
+    c no boom T2 feature 1 execute "" 1 1; c yes boom T2 feature 1 execute "" 2 3; c no boom T2 feature 1 execute "" 0 0
+    # A runner-made ending, not the unit Stop, is never repaired.
+    STOP_ENDING="stop: boom"; ENDING="stop: unexpected stage idle"; stop_repairable && echo "runner-made ending repaired"
+    STOP_ENDING=""; ENDING="stop: run budget"; stop_repairable && echo "empty STOP_ENDING repaired"
+  ) 2>&1 )"
+  assert_eq "" "$_srt" "stop_repairable: every row of spec §8.3's table"
+}
 test_lanes_gate_repair_budget() {
   LANES_CONFIG='{"overnight": {"run_usd": 30, "session_usd": 25}}'; export LANES_CONFIG
   lanes_fixture gatebudget integration A:-
@@ -5960,7 +5992,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_checkpoint_reaches_retry test_lanes_commit_then_killed_is_partial test_lanes_bound_holds_with_checkpoint \
   test_lanes_bound_resume_one_more test_lanes_partial_counts_toward_bound test_lanes_partly_pushed_is_partial test_lanes_uncapped_commit_is_partial \
   test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_partial_successor_gets_checkpoint \
-  test_lanes_stop_repairs_zero_today \
+  test_lanes_stop_repairs_zero_today test_lanes_stop_repairable_table \
   test_lanes_fallback_note_without_checkpoint test_lanes_stop_capped_holds_with_note test_lanes_checkpoint_judged_in_own_checkout \
   test_lanes_next_adopted_planned test_lanes_context_preflight test_lanes_check_unit_first test_lanes_adopt_sync_fail_holds test_lanes_setup_fail_holds test_lanes_setup_fail_final_red test_lanes_setup_silent_fail_final_red test_lanes_setup_fail_path_specials test_lanes_direct_setup_fail_note test_lanes_setup_gets_start_dir test_lanes_run_config_reaches_every_worktree test_lanes_final_repair_sees_run_config test_lanes_setup_preflight_requires_a_run test_lanes_gate_command_final test_lanes_gate_command_finish_red_repair test_lanes_report_adopted_lines test_lanes_adopt_seeded_runs_rest test_lanes_adopt_round_trip \
   test_lanes_per_run_lock_paths test_lanes_excludes_before_lock test_lanes_two_runs_each_own_lock \
