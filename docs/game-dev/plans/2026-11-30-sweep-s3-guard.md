@@ -489,7 +489,7 @@ T. `test_lanes_permission_route_note` gains a gate-repair stop case: `LANES_CONF
 
 ### Task 7: Rebase, affected suites, exact floors — Mechanical
 
-**Refresh:** superseded by the Refresh section: rebase on P1's branch (or main), run `TEST_JOBS=3 TEST_SUITES="hook_test studio_brief_test overnight_test overnight_lanes_test studio_test harness_test" sh tests/run_all.sh`, floors untouched unless a suite falls below its minimum. The steps below are the original integration-branch recipe, kept for reference.
+**Refresh:** superseded by the Refresh section: rebase on P1's branch (or main), run each affected suite one at a time with `TEST_JOBS=2 TEST_SUITES=<suite> sh tests/run_all.sh` (hook_test, studio_brief_test, overnight_test, overnight_lanes_test, studio_test, harness_test; machine load, coordinator 2026-11-30), floors untouched unless a suite falls below its minimum. The steps below are the original integration-branch recipe, kept for reference.
 
 **Files:** `tests/run_all.sh` (the floors table only), via S2's mechanism.
 
