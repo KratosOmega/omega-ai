@@ -5,6 +5,7 @@
 #
 # API:
 #   lanes_init               $LS (the stub studio root) and the env: exports
+#                            STUDIO_MACHINE_DIR=$TMP/machine (emptied; #115)
 #                            OMEGA_STUDIO_ROOT=$LS STUDIO_GATE_POLL_SECONDS=0.1
 #                            STUDIO_GATE_LOADAVG=0 STUDIO_GATE_PHYS_CORES=4
 #                            LANES_MARKS LANES_HOLD_DIR LANES_GATE LANES_STUB;
@@ -19,6 +20,8 @@
 #   lanes_gut TAG DIR        lanes_bg … sh $BIN/studio-test --file tests/unit/a.gd (a GUT short)
 #   lanes_vitest TAG DIR     lanes_bg from DIR/web-tools … studio-gate vitest -- the O10 vitest form
 #   lanes_x TAG DIR          lanes_bg … studio-gate x -- sh -c … (exclusive; the same stub marks)
+#   lanes_win TAG DIR        lanes_bg … studio-gate --windowed probe -- sh -c … (the same stub marks)
+#   lanes_heavy DIR N        DIR's .studio/config.json gets "machine": {"heavy_slots": N}
 #   lanes_go TAG             release the runs holding on TAG
 #   lanes_wait_mark REGEX    event wait (0.1 s polls, 30 s) for a marks line; else a FAIL
 #   lanes_wait_file PATH     event wait for PATH (a glob is fine); else a FAIL
@@ -75,6 +78,7 @@ lanes_init() {
   LANES_MARKS="$TMP/lanes-marks"; : > "$LANES_MARKS"
   LANES_HOLD_DIR="$TMP/lanes-holds"; rm -f "$LANES_HOLD_DIR"/*
   LANES_GATE="$BIN/studio-gate"
+  STUDIO_MACHINE_DIR="$TMP/machine"; rm -rf "$STUDIO_MACHINE_DIR"; export STUDIO_MACHINE_DIR
   unset STUDIO_START_DIR STUDIO_GATE_HELD STUDIO_GATE_LANE STUDIO_GATE_DEMOTE STUDIO_UNIT_TAG \
         STUDIO_GATE_MINUTES STUDIO_GATE_SECONDS STUDIO_GATE_SHORT_SECONDS \
         LANES_TAG LANES_SLEEP LANES_HOLD LANES_RC LANES_TRAP LANES_NEST LANES_DEMOTE LANES_DEMOTE_SLEEP LANES_LEAK
@@ -124,6 +128,11 @@ lanes_vitest() {
   lanes_bg "$1" "$2/web-tools" -- sh "$LANES_GATE" vitest -- node_modules/.bin/vitest run --minWorkers=1 --maxWorkers=2 tests/a.test.ts
 }
 lanes_x() { lanes_bg "$1" "$2" -- sh "$LANES_GATE" x -- sh -c 'exec sh "$0"' "$LANES_STUB"; }
+lanes_win() { lanes_bg "$1" "$2" -- sh "$LANES_GATE" --windowed probe -- sh -c 'exec sh "$0"' "$LANES_STUB"; }
+lanes_heavy() {
+  _lh_l="$(sed 's/}[[:space:]]*$//' "$1/.studio/config.json")"
+  printf '%s, "machine": {"heavy_slots": %s}}\n' "$_lh_l" "$2" > "$1/.studio/config.json"
+}
 
 lanes_go() { : > "$LANES_HOLD_DIR/$1"; }
 
