@@ -120,30 +120,30 @@ table() {
   if [ -n "${RUN_ALL_TABLE:-}" ]; then cat "$RUN_ALL_TABLE"; return; fi
   cat <<'EOF'
 # suite                      shards  floor
-overnight_lanes_test         8       1529
+overnight_lanes_test         8       1710
 overnight_test               4       1611
 gate_lanes_test              1       226
 isolate_test                 1       131
 toolkit_test                 1       351
-studio_adopt_test            1       306
+studio_adopt_test            1       311
 overnight_ids_test           1       91
 gate_times_test              1       22
 install_test                 1       475
 studio_setup_test            1       61
 hook_test                    1       630
-run_all_test                 1       98
+run_all_test                 1       154
 studio_test                  1       862
 state_test                   1       245
 gate_class_test              1       102
 omega_test                   1       543
-run_affected_test            1       34
-harness_test                 1       115
+run_affected_test            1       36
+harness_test                 1       117
 state_move_test              1       244
 state_pointer_test           1       179
 studio_brief_test            1       223
 lib_test                     1       112
 state_stories_test           1       105
-overnight_progress_test      1       39
+overnight_progress_test      1       41
 sdd_script_test              1       22
 studio_env_test              1       43
 overnight_runs_test          1       71
@@ -274,9 +274,10 @@ launch() {
 }
 # left_ps PGID JOB — "pid ppid elapsed command" of each process in the job's group or naming
 # its dir, so the note names what a job left behind.
+# The dir goes in through the environment: on awk's own command line it would match itself.
 left_ps() {
   ps -A -o pid=,ppid=,pgid=,etime=,args= 2>/dev/null \
-    | awk -v g="$1" -v d="$LOGDIR/$2/" -v me="$$" '$1 != me && ($3 == g || index($0, d)) { $3 = ""; sub(/  /, " "); print }'
+    | LP_DIR="$LOGDIR/$2/" awk -v g="$1" -v me="$$" '$1 != me && ($3 == g || index($0, ENVIRON["LP_DIR"])) { $3 = ""; sub(/  /, " "); print }'
 }
 # reap PID JOB — the job has ended: wait for it, then KILL what it left behind, in its group
 # or escaped from it, so nothing of a finished job runs on into the exclusive phase or past
