@@ -3716,6 +3716,36 @@ test_overnight_permission_route_ending() {
   assert_contains "$(last_run_dir)/report.md" "^Ending: done$" "a done unit with denials gets no suffix"
   assert_not_contains "$(last_run_dir)/report.md" "permission-route" "nowhere in the report"
 }
+RD_FIX="$REPO_ROOT/tests/fixtures/overnight-rule-denied.jsonl"
+RD_LEAD='stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: I'"'"'ve stopped task 1 of KAN-1961.'
+# #113 item 3: the lead activity --denials prints is the one run_unit keeps.
+test_overnight_denials_scan() {
+  assert_eq "$RD_LEAD" "$(sh "$RUNNER" activity --denials "$RD_FIX")" \
+    "rule denials (subcommandResults, rule): the first's command, the count, the result's first line; quoted event text not counted"
+  assert_eq "" "$(sh "$RUNNER" activity --denials "$PRD_FIX")" "classifier and asyncAgent denials are not counted (the permission-route note has them)"
+  grep -v '"type":"result"' "$RD_FIX" > "$TMP/rdnr.jsonl"
+  assert_eq "stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: -" \
+    "$(sh "$RUNNER" activity --denials "$TMP/rdnr.jsonl")" "no result event (a killed unit): unit result -"
+  : > "$TMP/rde.jsonl"
+  assert_eq "" "$(sh "$RUNNER" activity --denials "$TMP/rde.jsonl")" "an empty log: no lead"
+}
+# #113 item 3: a unit with no new Stop line and rule denials leads its
+# ending with them; the ending it leads (origin's, no progress) follows, and
+# the lead never decides a hold. A Stop line keeps its own ending.
+test_overnight_denials_lead_ending() {
+  _rl="$(printf '%s' "$RD_LEAD" | sed 's/[.[*^$\\]/\\&/g')"
+  fixture rdo; holds_on 60
+  scenario "$ISO1; unpushed; emit $RD_FIX"
+  start_bg
+  wait_held 60; assert_file "$R/control/-.held" "the isolated story still holds (holdable strips the lead)"
+  assert_contains "$R/control/-.held" "^held $_rl; ending: stop: $PUSH_WHY until " "the lead, then the origin check's stop"
+  verb stop -; bg_end 20 "the run ends within a poll"
+  holds_off
+  fixture rdn; scenario "emit $RD_FIX; cost 1" "emit $RD_FIX; cost 1"; run_start
+  assert_contains "$(last_run_dir)/report.md" "^Ending: $_rl; ending: no progress on T1\$" "a no-progress ending is led by the last unit's denials"
+  fixture rds; scenario "emit $RD_FIX; ledger Stop: tests blocked"; run_start
+  assert_contains "$(last_run_dir)/report.md" "^Ending: stop: tests blocked\$" "a unit that wrote a Stop line keeps it, unled"
+}
 # stall_log FILE CMD — a session log: init, then one open Bash call running CMD.
 stall_log() {
   printf '%s\n' '{"type":"system","subtype":"init"}' \
@@ -3914,7 +3944,7 @@ before_each() {
 }
 run_tests test_overnight_setup_preflight_single test_overnight_tools_after_setup test_overnight_help_setup_preflight \
   test_overnight_fixture_copy_equals_build test_overnight_fixture_failed_build_not_reused \
-  test_overnight_open_calls test_overnight_denied_scan test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_open_calls test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \
   test_overnight_report_done test_overnight_report_not_done test_overnight_preflight_env_warns_not_blocks test_preflight_runner_behind_warns \
   test_overnight_report_anchors test_overnight_report_blocks test_overnight_report_gate_block test_overnight_resume_quote test_overnight_label_t1 \
