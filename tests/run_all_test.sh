@@ -11,7 +11,7 @@ trap 'rm_tmp "$TMP"' EXIT
 
 # fx NAME LISTED [BODY] — fixture suite $SD/NAME_test.sh. It runs BODY (shell text), then
 # writes one L row and one T row per idx 1..LISTED for its partition (one assertion each),
-# and prints the summary line. It names its partition from TEST_PHASE/TEST_SHARD only.
+# prints the summary line, and writes its own table row. It names its partition from TEST_PHASE/TEST_SHARD only.
 # FX_ROWS="idx:secs …" overrides the T rows written.
 fx() {
   mkdir -p "$SD"
@@ -26,6 +26,10 @@ ${3:-:}
 for r in $_fxr; do i=\${r%:*}; sec=\${r#*:}; row "\$(printf 'T\t%s\t%s\t%s\tt%s\t%s\t1\t0' $1_test "\$pt" "\$i" "\$i" "\$sec")"; done
 printf '\n%s assertions, 0 failed\n' $2
 FXEOF
+  # Its table row (exact floors): one shard, floor = the T rows it writes. A later fx of the
+  # same name replaces it; a test that writes the table itself overrides it.
+  { grep -v "^$1_test " "$TMP/table" 2>/dev/null; trow "$1_test" 1 "$(set -- $_fxr; echo $#)"; } > "$TMP/table.fx"
+  mv "$TMP/table.fx" "$TMP/table"
 }
 # SLOT: a fixture body that holds a slot for 1 s, recording the max live count in $TMP/slots.max.
 SLOT='while ! mkdir "'"$TMP"'/slots.lk" 2>/dev/null; do sleep 0.05; done
@@ -138,11 +142,26 @@ test_run_all_no_l_row_is_red() {
   assert_eq 1 "$(cnt "$TMP/nl.out" "nl_test: no run_tests row")" "the check names the suite"
 }
 
-test_run_all_below_floor_is_red() {
+test_run_all_floor_exact_below() {
   reset; fx bf 2; printf 'bf_test 1 5\n' > "$TMP/table"
   ra bf
-  assert_eq 1 "$RC" "assertions below the floor fail the gate"
-  assert_eq 1 "$(cnt "$TMP/bf.out" "bf_test: 2 assertions, below its floor 5")" "the check names the floor"
+  assert_eq 1 "$RC" "a floor count below the floor fails the gate"
+  assert_eq 1 "$(cnt "$TMP/bf.out" "bf_test: 2 assertions, floor 5 (floors are exact — run sh tests/run_all.sh --update-floors after a deliberate change)")" "the check names the count and the floor"
+}
+test_run_all_floor_exact_above() {
+  reset; fx ba 3; printf 'ba_test 1 1\n' > "$TMP/table"
+  ra ba
+  assert_eq 1 "$RC" "a floor count above the floor fails the gate too (floors are exact)"
+  assert_eq 1 "$(cnt "$TMP/ba.out" "ba_test: 3 assertions, floor 1 (floors are exact")" "the check names it"
+}
+test_run_all_norow_red_full() {
+  reset; fx nr 1; : > "$TMP/table"
+  ra nr
+  assert_eq 1 "$RC" "a suite with no table row is red in a full run"
+  assert_eq 1 "$(cnt "$TMP/nr.out" "nr_test: no floors row — run --update-floors")" "and says so"
+  ra nrp TEST_SUITES=nr
+  assert_eq 0 "$RC" "a partial run: a note, not red"
+  assert_eq 1 "$(cnt "$TMP/nrp.out" "run_all: nr_test has no table row: one job, no floor check")" "the note"
 }
 
 test_run_all_unran_test_is_red() {
@@ -189,6 +208,7 @@ fi
 printf '\n1 assertions, 0 failed\n'
 XEOF
   done
+  printf 'ex1_test 1 2\nex2_test 1 2\n' > "$TMP/table"
   ra ex TEST_JOBS=3
   assert_eq 0 "$RC" "the exclusive run is green"
   assert_eq 2 "$(grep -c '^p-end ' "$TMP/order")" "both suites ran their parallel part"
@@ -345,6 +365,7 @@ if [ "\$pt" = x ]; then
 fi
 printf '\n1 assertions, 0 failed\n'
 XEOF
+  trow lx_test 1 1 >> "$TMP/table"
   ra lk
   assert_eq 0 "$RC" "leftovers are killed, not a red"
   assert_file "$TMP/during-x" "the exclusive job ran"
@@ -361,10 +382,10 @@ test_run_all_test_helpers_hermetic() {
   reset; fx he 1; printf 'he_test 1 5\n' > "$TMP/table"
   _r="$(export TEST_SUITES=nope TESTS_ONLY=nope TEST_JOB_TIMEOUT=x TEST_SLOWEST=x; ra he; echo "$RC")"
   assert_eq 1 "$_r" "ra ignores the caller's TEST_SUITES, TESTS_ONLY and knobs"
-  assert_eq 1 "$(cnt "$TMP/he.out" "he_test: 1 assertions, below its floor 5")" "ra's run ran the suite checks"
+  assert_eq 1 "$(cnt "$TMP/he.out" "he_test: 1 assertions, floor 5 (floors are exact")" "ra's run ran the suite checks"
   _r="$(export TEST_SUITES=nope TESTS_ONLY=nope TEST_JOB_TIMEOUT=x TEST_SLOWEST=x; ra_bg hb 2; _x=0; wait "$_ra" || _x=$?; echo "$_x")"
   assert_eq 1 "$_r" "ra_bg ignores them too"
-  assert_eq 1 "$(cnt "$TMP/hb.out" "he_test: 1 assertions, below its floor 5")" "ra_bg's run ran the suite checks"
+  assert_eq 1 "$(cnt "$TMP/hb.out" "he_test: 1 assertions, floor 5 (floors are exact")" "ra_bg's run ran the suite checks"
 }
 
 test_run_all_duplicate_table_row() {
@@ -567,11 +588,100 @@ test_run_all_jobs_inherit_no_lock() {
 # exclusive-scan: test_run_all_job_timeout in (a, d) a two-second job timeout must end the run and sweep escaped processes inside a fixed ceiling
 # exclusive-scan: test_run_all_reused_log_dir_keeps_timeout in (a, d) a two-second job timeout must still fire in a reused log dir, inside a fixed ceiling
 # exclusive-scan: test_run_all_stale_rc_is_not_a_status in (a, d) a two-second job timeout must still fire past a stale rc file, inside a fixed ceiling
+# ucf — $UR's counts file.
+ucf() { printf '%s/run-all-counts.tsv' "$(git -C "$UR" rev-parse --absolute-git-dir)"; }
+# uf_upd NAME [ARG] — $UR's run_all --update-floors (or ARG): $TMP/NAME.out, RC.
+uf_upd() { RC=0; ( cd "$UR" && env $HERMETIC ${TEST_SH:-sh} tests/run_all.sh "${2---update-floors}" ) > "$TMP/$1.out" 2>&1 || RC=$?; }
+test_run_all_counts_file_written() {
+  reset; fx ca 2; fx cb 1; ufrepo cw
+  ur_ra cw
+  assert_eq 0 "$RC" "green"
+  assert_eq 1 "$(sed -n 1p "$(ucf)" | grep -c "^# run-all-counts v1 head=$(git -C "$UR" rev-parse HEAD) tree=[0-9a-f]\{40\} sh=${TEST_SH:-sh}$")" "the header: head, tree, shell"
+  assert_eq "ca_test	2	ok cb_test	1	ok" "$(sed 1d "$(ucf)" | tr '\n' ' ' | sed 's/ $//')" "one sorted row per suite"
+  ur_ra cwp TEST_SUITES=cb
+  assert_eq "cb_test	1	ok" "$(sed 1d "$(ucf)")" "a partial run writes only its suites"
+  cp "$(ucf)" "$TMP/cw.keep"; ur_ra cwo TESTS_ONLY=t1
+  assert_eq "" "$(cmp "$TMP/cw.keep" "$(ucf)" 2>&1)" "a TESTS_ONLY run leaves the file alone"
+  rm -f "$(ucf)"; ur_ra cwt RUN_ALL_TABLE="$TMP/table"
+  assert_missing "$(ucf)" "a RUN_ALL_TABLE run writes none"
+}
+test_run_all_floor_count_mode_independent() {
+  reset
+  # Two shards, a final test (idx 3) and a top-level assertion in every partition: the floor
+  # count is the listed tests' assertions, a final once, the top-level one never.
+  cat > "$SD/mi_test.sh" <<'XEOF'
+pt=all
+case "${TEST_PHASE:-}" in parallel) s="${TEST_SHARD:-1/1}"; pt="p${s%/*}of${s#*/}" ;; exclusive) pt=x ;; esac
+row() { [ -z "${TEST_TIMING_LOG:-}" ] || printf '%s\n' "$1" >> "$TEST_TIMING_LOG"; }
+row "$(printf 'L\tmi_test\t%s\t3\t3' "$pt")"
+case "$pt" in
+  p1of2) row "$(printf 'T\tmi_test\tp1of2\t1\tt1\t0\t2\t0')"; n=2 ;;
+  p2of2) row "$(printf 'T\tmi_test\tp2of2\t2\tt2\t0\t1\t0')"; n=1 ;;
+  *) row "$(printf 'T\tmi_test\tall\t1\tt1\t0\t2\t0')"; row "$(printf 'T\tmi_test\tall\t2\tt2\t0\t1\t0')"; n=3 ;;
+esac
+row "$(printf 'T\tmi_test\t%s\t3\tt3\t0\t1\t0' "$pt")"
+printf '\n%s assertions, 0 failed\n' $(( n + 2 ))
+XEOF
+  printf 'mi_test 2 4\n' > "$TMP/table"; ufrepo mi
+  ur_ra mis TEST_JOBS=1; _ser="$(sed 1d "$(ucf)" 2>/dev/null)"
+  assert_eq 0 "$RC" "serial: green"
+  ur_ra mip TEST_JOBS=3; _par="$(sed 1d "$(ucf)" 2>/dev/null)"
+  assert_eq 0 "$RC" "parallel: green"
+  assert_eq "mi_test	4	ok" "$_ser" "the serial floor count: 2 + 1 + the final once"
+  assert_eq "$_ser" "$_par" "the parallel counts equal the serial ones"
+}
+test_run_all_update_floors_rewrites() {
+  reset; fx ua 2; fx ub 3; fx uc 1
+  { trow ua_test 1 5; trow ub_test 1 3; } > "$TMP/table"
+  ufrepo uf; chmod 755 "$UR/tests/run_all.sh"; ur_ra uf1
+  assert_eq 1 "$RC" "red on floors only"
+  uf_upd uf
+  assert_eq 0 "$RC" "--update-floors exits 0"
+  assert_eq "ua_test: 5 → 2|uc_test: none → 1" "$(tr '\n' '|' < "$TMP/uf.out" | sed 's/|$//')" "one line per change"
+  assert_eq "-$(trow ua_test 1 5)|+$(trow ua_test 1 2)|+$(trow uc_test 1 1)" \
+    "$(git -C "$UR" diff -U0 tests/run_all.sh | grep '^[-+][^-+]' | tr '\n' '|' | sed 's/|$//')" "only floor lines change; the new suite gets a row"
+  assert_eq "-rwxr-xr-x" "$(ls -l "$UR/tests/run_all.sh" | cut -c1-10)" "the file keeps its mode"
+  ur_ra uf2
+  assert_eq 0 "$RC" "the next full run is green"
+  uf_upd uf2
+  assert_contains "$TMP/uf2.out" "floors already match the last run" "a second update is a no-op"
+}
+test_run_all_update_floors_refuses_stale_tree() {
+  reset; fx us 1; ufrepo us; ur_ra us1
+  echo "# x" >> "$UR/tests/us_test.sh"; uf_upd us2
+  assert_eq 2 "$RC" "a tracked edit since the run: refused"
+  assert_contains "$TMP/us2.out" "counts are from another tree — re-run the suites" "and says why"
+  ur_ra us3; echo "# y" >> "$UR/tests/us_test.sh"; uf_upd us4
+  assert_eq 2 "$RC" "a second edit of an already-modified file: refused"
+  ur_ra us5; echo new > "$UR/tests/new.txt"; uf_upd us6
+  assert_eq 2 "$RC" "a new untracked file: refused"
+  assert_eq "" "$(git -C "$UR" diff -- tests/run_all.sh)" "the table is unchanged"
+  ur_ra us7; echo "# a comment" >> "$UR/tests/run_all.sh"; uf_upd us8
+  assert_eq 0 "$RC" "an edit to run_all.sh alone is accepted"
+}
+test_run_all_update_floors_refuses_red_suite() {
+  reset; fx ur 1 'exit 1'; ufrepo ur; ur_ra ur1
+  uf_upd ur2
+  assert_eq 2 "$RC" "a red suite: refused"
+  assert_contains "$TMP/ur2.out" "red in the last run: ur_test" "names it"
+  assert_eq "" "$(git -C "$UR" diff -- tests/run_all.sh)" "the table is unchanged"
+}
+test_run_all_update_floors_refuses_no_file() {
+  reset; fx un 1; ufrepo un
+  uf_upd un1
+  assert_eq 2 "$RC" "no counts file: refused"
+  assert_contains "$TMP/un1.out" "no counts file" "and says so"
+  RC=0; ( cd "$UR" && env $HERMETIC RUN_ALL_TABLE="$TMP/table" ${TEST_SH:-sh} tests/run_all.sh --update-floors ) > "$TMP/un2.out" 2>&1 || RC=$?
+  assert_eq 2 "$RC" "RUN_ALL_TABLE set: refused"
+  uf_upd un3 --nope
+  assert_eq 2 "$RC" "another argument: refused"
+  assert_contains "$TMP/un3.out" "usage: sh tests/run_all.sh [--update-floors]" "with the usage line"
+}
 # exclusive-scan: test_run_all_lock_released_on_signal in (b) TERM must end run_all and release the lock inside the hang guard, which a loaded machine can stretch
 TESTS_EXCLUSIVE="test_run_all_lock_released_on_signal test_run_all_respects_job_bound test_run_all_ctrl_c_cleans_up test_run_all_serial_ctrl_c test_run_all_job_timeout test_run_all_reused_log_dir_keeps_timeout test_run_all_stale_rc_is_not_a_status"
 run_tests test_run_all_green_parallel test_run_all_red_suite_fails_gate \
   test_run_all_missing_summary_line_is_red test_run_all_no_l_row_is_red \
-  test_run_all_below_floor_is_red test_run_all_unran_test_is_red test_run_all_double_run_is_red \
+  test_run_all_floor_exact_below test_run_all_floor_exact_above test_run_all_norow_red_full test_run_all_unran_test_is_red test_run_all_double_run_is_red \
   test_run_all_respects_job_bound test_run_all_exclusive_runs_alone_after_pool \
   test_run_all_serial_mode_is_today test_run_all_job_sees_trappable_int \
   test_run_all_job_has_own_session test_run_all_job_tmpdir_is_per_job \
@@ -585,4 +695,7 @@ run_tests test_run_all_green_parallel test_run_all_red_suite_fails_gate \
   test_run_all_lock_other_host_waits test_run_all_lock_ownerless_waits test_run_all_lock_legacy_owner_waits \
   test_run_all_lock_takeover_respects_mutex test_run_all_lock_released_on_signal test_run_all_lock_released_on_die \
   test_run_all_lock_owner_format test_run_all_lock_skipped_partial_and_no_lock test_run_all_lock_skipped_outside_git \
-  test_run_all_jobs_inherit_no_lock
+  test_run_all_jobs_inherit_no_lock \
+  test_run_all_counts_file_written test_run_all_floor_count_mode_independent test_run_all_update_floors_rewrites \
+  test_run_all_update_floors_refuses_stale_tree test_run_all_update_floors_refuses_red_suite \
+  test_run_all_update_floors_refuses_no_file
