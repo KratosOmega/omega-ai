@@ -2212,6 +2212,70 @@ test_lanes_stop_repair_gate_repair_stop_holds() {
   assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: weird$" "the gate repair's own stop ends the story"
   assert_eq "1|1" "$(debug_calls)|$(gate_calls)" "the T2 repair only, and the gate repair"
 }
+# The debug repair's failure endings hold (spec §8.5); held_end STOP-MSG ends the run.
+sr_held_end() { lverb stop A; wait_pid_or_fail "$RPID" 60 "$1"; lholds_off; }
+test_lanes_stop_repair_no_progress_holds() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srnp integration A:-
+  lholds_on 120
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'noop\n' > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair made no progress — after boom until " "a repair with no progress holds"
+  assert_contains "$(last_lanes_dir)/lanes/1/units.tsv" "	A-debug-repair	.*	noprog	" "its row"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  sr_held_end "the run ends"
+}
+test_lanes_stop_repair_timed_out_holds() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"kill_grace_seconds": 5}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srto integration A:-
+  lholds_on 120
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'hang\n' > "$SCEN/A.debug"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=10; export STUDIO_OVERNIGHT_SESSION_SECONDS
+  lanes_bg; wait_for 'is_held A' 90; unset STUDIO_OVERNIGHT_SESSION_SECONDS
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair timed out (session_minutes 90) — after boom until " "a repair killed at the cap holds"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  sr_held_end "the run ends"
+}
+test_lanes_stop_repair_stalled_holds() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"kill_grace_seconds": 5}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srst integration A:-
+  lholds_on 120
+  printf '%s\n' '{"type":"system","subtype":"init"}' \
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 999"}}]}}' > "$TMP/srst.jsonl"
+  printf '%s\n' '{"type":"system","subtype":"init"}' \
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"studio-test"}}]}}' > "$TMP/srst-gate.jsonl"
+  printf 'emit %s; auto\nemit %s; stop boom\n' "$TMP/srst-gate.jsonl" "$TMP/srst-gate.jsonl" > "$SCEN/A"
+  printf 'emit %s; hang\n' "$TMP/srst.jsonl" > "$SCEN/A.debug"
+  STUDIO_OVERNIGHT_IDLE_SECONDS=3 STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1 STUDIO_OVERNIGHT_SESSION_SECONDS=60
+  export STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_SESSION_SECONDS
+  lanes_bg; wait_for 'is_held A' 120; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair stalled (no output for 20 min: Bash: sleep 999) — after boom until " "a stalled repair holds"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  sr_held_end "the run ends"
+}
+# The cap counts the repairs before a resume: a later stop holds at once.
+test_lanes_stop_repair_cap_across_resume() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srcap integration A:-
+  lholds_on 120
+  printf 'auto\nstop boom\nstop again\nauto\nauto\nauto\n' > "$SCEN/A"; printf 'noop\n' > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair made no progress — after boom until " "the first repair failed: held"
+  lverb resume A
+  wait_for 'case "$(rec A)" in "held stop: again"*) true ;; *) false ;; esac' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held stop: again until " "after the resume, a new stop holds at once"
+  assert_eq 1 "$(debug_calls)" "the cap was used before the resume"
+  sr_held_end "the run ends"
+}
+# The run budget at the repair boundary (Review Focus 5).
+test_lanes_stop_repair_budget() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"run_usd": 30, "session_usd": 25}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srbudget integration A:-
+  printf 'cost 2\ncost 4; stop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: run budget$" "spent 6 + 25 > 30: the run budget refuses the repair"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
 test_lanes_gate_repair_budget() {
   LANES_CONFIG='{"overnight": {"run_usd": 30, "session_usd": 25}}'; export LANES_CONFIG
   lanes_fixture gatebudget integration A:-
@@ -6019,7 +6083,7 @@ FAKEGIT
 # exclusive-scan: test_lanes_unit_caps out (static) reads the caps each unit's stub recorded from its environment; no clock
 # exclusive-scan: test_lanes_runner_gates_uncapped out (static) reads the final gate's environment; no clock
 # exclusive-scan: test_lanes_gate_cap_warning out (static) dry runs against canned gate.times; no clock
-TESTS_EXCLUSIVE="test_lanes_slot_wait_not_in_session_minutes test_lanes_direct_merge_timeout \
+TESTS_EXCLUSIVE="test_lanes_stop_repair_stalled_holds test_lanes_slot_wait_not_in_session_minutes test_lanes_direct_merge_timeout \
   test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored \
   test_lanes_sigint test_lanes_end_sessions_spaced_path test_lanes_lock_race_single_vs_manifest \
   test_lanes_recheck_race_one_wins test_lanes_heartbeat test_lanes_setup_preflight_refuses_linked_only \
@@ -6030,7 +6094,7 @@ TESTS_EXCLUSIVE="test_lanes_slot_wait_not_in_session_minutes test_lanes_direct_m
   test_lanes_stalled_outcome test_lanes_sync_repair_stops"
 TESTS_FINAL="test_lanes_no_orphans"
 # Real-clock: timing-behaviour tests (rule 2) and the carriers of each production-value knob (R7).
-TESTS_REAL_CLOCK="test_lanes_sync_repair_stops test_lanes_timed_out_outcome \
+TESTS_REAL_CLOCK="test_lanes_stop_repair_timed_out_holds test_lanes_sync_repair_stops test_lanes_timed_out_outcome \
   test_lanes_slot_cap_two_across_runs test_lanes_gate_never_overlaps \
   test_lanes_left_gate_reaped test_lanes_land_conflict_one_repair \
   test_lanes_detach_timeout_lock_held_points_at_status test_lanes_wait_deps_default_poll \
@@ -6109,7 +6173,8 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_stop_repair_then_lands test_lanes_stop_repair_direct_mode test_lanes_stop_repair_human_category_holds \
   test_lanes_stop_repair_fixed_text_holds test_lanes_stop_repair_never_chains test_lanes_stop_repair_non_task_unit \
   test_lanes_stop_repair_skips_denied_unit test_lanes_stop_repair_plan_stage_holds test_lanes_stop_repair_then_gate_red \
-  test_lanes_stop_repair_gate_repair_stop_holds \
+  test_lanes_stop_repair_gate_repair_stop_holds test_lanes_stop_repair_no_progress_holds test_lanes_stop_repair_timed_out_holds \
+  test_lanes_stop_repair_stalled_holds test_lanes_stop_repair_cap_across_resume test_lanes_stop_repair_budget \
   test_lanes_fallback_note_without_checkpoint test_lanes_stop_capped_holds_with_note test_lanes_checkpoint_judged_in_own_checkout \
   test_lanes_next_adopted_planned test_lanes_context_preflight test_lanes_check_unit_first test_lanes_adopt_sync_fail_holds test_lanes_setup_fail_holds test_lanes_setup_fail_final_red test_lanes_setup_silent_fail_final_red test_lanes_setup_fail_path_specials test_lanes_direct_setup_fail_note test_lanes_setup_gets_start_dir test_lanes_run_config_reaches_every_worktree test_lanes_final_repair_sees_run_config test_lanes_setup_preflight_requires_a_run test_lanes_gate_command_final test_lanes_gate_command_finish_red_repair test_lanes_report_adopted_lines test_lanes_adopt_seeded_runs_rest test_lanes_adopt_round_trip \
   test_lanes_per_run_lock_paths test_lanes_excludes_before_lock test_lanes_two_runs_each_own_lock \
