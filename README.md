@@ -177,6 +177,10 @@ stories as parallel lanes of dependency chains:
   (`"per-worktree"`). The autopilot merges all three into the run branch's
   config at run setup, so a run started after install gets them; live runs keep
   today's behaviour.
+  The `godot-guard.sh` hook also denies a bare run of the script named by the
+  project's `gate_command` (directly, as `sh|bash <it>` or `. <it>`, or inside
+  `sh -c`, `"$(…)"` or backticks), since it would skip the lock; run it
+  through `studio-test`, `studio-setup gate` or `studio-gate <who> -- …`.
 - Per-worktree `user://` (`user_dir`): in an opted-in linked worktree
   `engines/godot/isolate.sh` writes an untracked, excluded `override.cfg`
   pointing Godot's `user://` at its own folder, so lanes in different worktrees
@@ -482,7 +486,7 @@ studios/<name>/
 ├── skills/ agents/ hooks/       plugin content, loaded live via --plugin-dir
 ├── bin/                         toolkit, linked into the config root and put on PATH
 │   ├── studio-overnight         overnight runner: one fresh session per unit to a draft PR
-│   ├── godot-cmd.awk            the Godot and merge-script command detector, shared by godot-guard and studio-brief
+│   ├── godot-cmd.awk            the Godot, gate-script and merge-script command detector, shared by godot-guard and studio-brief
 │   ├── checkpoint.awk           a task's newest checkpoint ledger line, shared by studio-overnight and studio-brief
 │   ├── overnight-allow.txt      the runner's allow list: gate verbs, gated Godot (data)
 │   ├── model-prices.tsv         per-model USD prices for a killed unit's cost estimate (data)
