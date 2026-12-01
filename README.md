@@ -536,8 +536,9 @@ floor (floors are exact), or, in a full run, a suite has no table row. The summa
 - `TEST_SH=dash` runs every suite under dash (the portability check).
 - Full runs on one machine take turns. A full run takes `<git common dir>/heavy-suite.lock`
   itself; while another full run holds it, the run waits and names the holder (label, pid,
-  start, host). A holder on this host that no longer runs `run_all.sh` is taken over; a lock
-  with no owner file, a hand-made one or another host's is waited on. Never `mkdir` it by
+  start, host). A holder on this host whose pid is gone, or was reused by a process that
+  started after the lock, is taken over; a lock with no owner file, a hand-made one, another
+  host's, or a live holder that cannot be dated is waited on. Never `mkdir` it by
   hand. A session that still holds a hand-made lock runs `TEST_NO_LOCK=1 sh tests/run_all.sh`.
   Partial runs (`TEST_SUITES`) and `run_affected.sh` never take it; `TEST_LOCK_LABEL` names
   the holder.

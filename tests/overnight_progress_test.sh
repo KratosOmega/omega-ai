@@ -11,7 +11,7 @@ BIN="$REPO_ROOT/studios/game-dev/bin"
 RUNNER="$BIN/studio-overnight"
 mk_tmp overnight_progress
 DUMMIES=""
-trap '{ for _d in $DUMMIES; do kill "$_d"; done; wait; } 2>/dev/null; rm_tmp "$TMP"' EXIT
+trap '{ for _d in $DUMMIES; do end_dummy "$_d"; done; wait; } 2>/dev/null; rm_tmp "$TMP"' EXIT
 HOME="$TMP/home"; export HOME; mkdir -p "$HOME"
 GIT_AUTHOR_NAME=t; GIT_AUTHOR_EMAIL=t@t; GIT_COMMITTER_NAME=t; GIT_COMMITTER_EMAIL=t@t
 export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -30,7 +30,7 @@ proj() {
 }
 # live — a lock naming a live process whose argv holds studio-overnight.
 live() {
-  sh -c 'sleep 60; :' studio-overnight >/dev/null 2>&1 & DUMMY=$!; DUMMIES="$DUMMIES $DUMMY"
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & DUMMY=$!; DUMMIES="$DUMMIES $DUMMY"
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T01:00:00Z\n' "$DUMMY" "$RD" > "$P/.studio/overnight.lock"
 }
 # story ID DEPS RECORD TASK — a manifest row, its record and its state file.
@@ -195,9 +195,10 @@ test_progress_scale_with_past_rows() {
   # many past rows and many stories must not make status do more work. Work, not
   # seconds (#76): the commands status spawns, with no history and with 3000 rows.
   # A per-row spawn adds thousands; reading all 30 runs instead of 20 adds 10 x k.
-  # Measured at 7aaa68a: N1 - N0 = 23; the bound D is that plus 10.
+  # Measured at 7aaa68a: N1 - N0 = 23 (the same in every run); the bound is 33.
   _cmds="awk sed grep cat date git sort head tail wc cut tr basename dirname find ls stat readlink mkdir rm mv cp touch"
   _cmds="$_cmds sleep kill cksum uname sysctl getconf env sh expr hostname id paste comm uniq xargs tee od jq python3 perl"
+  _cmds="$_cmds bash dash seq bc"
   mk_spawn_shim $_cmds ps pgrep   # scan-ok: command names to shim, not a process scan
   proj scale; _i=1
   while [ "$_i" -le 10 ]; do story "S$_i" - running "0/4"; chain "$_i" - "S$_i"; _i=$((_i + 1)); done
@@ -212,7 +213,7 @@ test_progress_scale_with_past_rows() {
   done
   _n1="$(st_spawns)"
   assert_eq 1 "$([ "$_n0" -gt 0 ] && echo 1 || echo 0)" "the shim counts status's commands ($_n0)"
-  assert_eq ok "$([ $(( _n1 - _n0 )) -le 33 ] && echo ok || echo "$_n0 -> $_n1")" "3000 past rows add at most 33 spawns to status over the same 10 stories with none"
+  assert_eq ok "$([ $(( _n1 - _n0 )) -lt 33 ] && echo ok || echo "$_n0 -> $_n1")" "3000 past rows add fewer than 33 spawns to status over the same 10 stories with none ($_n0 -> $_n1)"
   assert_contains "$TMP/st.out" "rough: 2000 past units" "only the newest 20 runs' rows are read"
 }
 test_progress_held_single_plan_no_eta() {

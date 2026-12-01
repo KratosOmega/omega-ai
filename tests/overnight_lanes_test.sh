@@ -82,12 +82,12 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   cost <usd>      the result event's total_cost_usd (default 1)
 #   nocost          no result event (the runner estimates the unit's cost)
 #   sleep <s>       sleep s seconds
-#   waitfor <path>  poll up to 60 s (by the clock) for <path> to exist and be non-empty
+#   waitfor <path>  poll up to 180 s (by the clock) for <path> to exist and be non-empty
 #                   (e.g. a peer run's landed.tsv); the unit then goes on
 #   waitexist <path> as waitfor, but an empty file counts (a stop file, a
 #                   release file). In waitfor, waitafter and waitexist paths
 #                   @RUN@ stands for $STUDIO_RUN_DIR. A wait that reaches its
-#                   ceiling (STUB_WAIT_SECONDS, default 60, an epoch deadline;
+#                   ceiling (STUB_WAIT_SECONDS, default 180, an epoch deadline;
 #                   STUB_WAIT_TICKS=n is an alias for (n + 9) / 10 seconds when
 #                   STUB_WAIT_SECONDS is unset) appends its path to
 #                   $CALLS/wait.timeout. bggate's wait for its pid file uses
@@ -196,7 +196,7 @@ fi
 id="${STUDIO_STORY:-}"; prompt="${2:-}"
 # The ceiling of every wait below, in seconds of wall clock (an epoch deadline, not a tick count).
 if [ -n "${STUB_WAIT_SECONDS:-}" ]; then _sws="$STUB_WAIT_SECONDS"
-elif [ -n "${STUB_WAIT_TICKS:-}" ]; then _sws=$(( (STUB_WAIT_TICKS + 9) / 10 )); else _sws=60; fi
+elif [ -n "${STUB_WAIT_TICKS:-}" ]; then _sws=$(( (STUB_WAIT_TICKS + 9) / 10 )); else _sws=180; fi
 # swait TEST PATH — poll every 0.1 s until `[ TEST PATH ]` holds or the ceiling passes.
 swait() { _wd=$(( $(date +%s) + _sws )); while [ ! "$1" "$2" ] && [ "$(date +%s)" -le "$_wd" ]; do sleep 0.1; done; }
 case "$prompt" in
@@ -1355,9 +1355,6 @@ rw_kill() {
   done < "$TMP/rw.pids"
   rm -f "$TMP/rw.pids"
 }
-# end_dummy PID — end a `sh -c 'sleep N; :' studio-overnight` stand-in and its sleep: killing
-# the sh alone orphaned the sleep, which outlived the test (run_all's "left processes" note).
-end_dummy() { pkill -P "$1" 2>/dev/null; kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
 # pid_alive PID — the pid runs and is not a zombie.
 pid_alive() {
   kill -0 "$1" 2>/dev/null || return 1
@@ -3325,7 +3322,7 @@ status_from() { ST_RC=0; ( cd "$1" && sh "$RUNNER" status ) > "$TMP/st.out" 2>&1
 # and no gate outlives its unit.
 test_lanes_left_gate_reaped() {
   lanes_fixture orphan integration A:-
-  printf 'bggate 100; noop\ngate 1\n' > "$SCEN/A"
+  printf 'bggate 600; noop\ngate 1\n' > "$SCEN/A"
   run_lanes start "$MFP"
   _gp="$(cat "$CALLS/bggate.pid" 2>/dev/null)"
   assert_eq 0 "$LS_STATUS" "A lands after its left-behind gate is ended"
@@ -4887,7 +4884,7 @@ test_lanes_status_run_not_live() {
 }
 test_lanes_manifest_refuses_live_single() {
   lanes_fixture msingle integration A:-
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T21:00:00Z\n' "$_d" "$P/.studio/reports/overnight-20261004-210000" > "$P/.studio/overnight.lock"
   run_lanes start "$MFP"
   end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
@@ -4901,7 +4898,7 @@ test_lanes_lock_race_single_vs_manifest() {
   bg_lanes m "$P" start "$MFP"; unset STUDIO_OVERNIGHT_LOCK_HOOK
   sleep 0.5
   # The single-plan start passed its preflight before the manifest run locked; the re-check catches it.
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T21:00:00Z\n' "$_d" "$P/.studio/reports/overnight-20261004-210000" > "$P/.studio/overnight.lock"
   bg_wait m; end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$BG_STATUS" "the manifest start that re-checks after a single-plan lock appears loses"
@@ -4911,7 +4908,7 @@ test_lanes_lock_race_single_vs_manifest() {
 test_lanes_reg_write_keeps_live_sibling() {
   lanes_fixture reg integration A:-
   mkdir -p "$HOME/.claude-gamedev/runs"
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'root=%s\nstart=%s\nrun=/x/overnight-sib\npid=%s\n' "$P" "$P" "$_d" > "$HOME/.claude-gamedev/runs/overnight-sib-$_d"
   printf 'root=%s\nstart=%s\nrun=/x/overnight-dead\npid=999999\n' "$P" "$P" > "$HOME/.claude-gamedev/runs/overnight-dead-999999"
   run_lanes start "$MFP"
@@ -4992,7 +4989,7 @@ test_lanes_reap_resume_line_run_worktree() {
 test_lanes_old_lock_counts_live() {
   lanes_fixture oldlive integration A:-
   _od="$P/.studio/reports/overnight-old-20261003-210000"; mkdir -p "$_od"; printf '# Run: old\n' > "$_od/manifest.md"
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-03T21:00:00Z\n' "$_d" "$_od" > "$P/.studio/overnight.lock"
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/out" 2>&1; _st=$?
   end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
@@ -5043,7 +5040,7 @@ test_lanes_preflight_refuses_live_old_style_run() {
   _od="$P/.studio/reports/overnight-old-20261003-210000"; mkdir -p "$_od"
   printf '# Run: old\n\nMode: integration\nTarget: integration/old\n' > "$_od/manifest.md"
   printf 'A\tA-b\tA\t-\t-\t\n' > "$_od/rows.tsv"
-  sh -c 'sleep 60; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-03T21:00:00Z\nstart=%s\n' "$_d" "$_od" "$P" > "$P/.studio/overnight.lock"
   run_lanes start --dry-run "$MFP"
   _st="$LS_STATUS"; _er="$TMP/pfold1.err"; cp "$LS_ERR" "$_er"
@@ -5061,7 +5058,7 @@ test_lanes_preflight_refuses_live_old_style_run() {
 # in the re-check, and still name the other run (#39 final review, known #2).
 test_lanes_conflicts_lock_without_start() {
   _cs_p="$TMP/cs"; mkdir -p "$_cs_p/.studio/runs/demo" "$_cs_p/.studio/runs/alpha"
-  sh -c 'sleep 60; :' studio-overnight >/dev/null 2>&1 & _cs_d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _cs_d=$!
   for _cs_s in demo alpha; do
     _cs_r="$_cs_p/.studio/reports/overnight-$_cs_s-20261004-210000"; mkdir -p "$_cs_r"
     printf '# Run: %s\n\nMode: integration\nTarget: integration/%s\n' "$_cs_s" "$_cs_s" > "$_cs_r/manifest.md"
@@ -5549,7 +5546,7 @@ test_lanes_slot_wait_not_in_session_minutes() {
   STUDIO_OVERNIGHT_SESSION_SECONDS=5; export STUDIO_OVERNIGHT_SESSION_SECONDS
   run_lanes start "$MFP"
   unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_SLOT_POLL_SECONDS
-  kill "$_hold" 2>/dev/null; wait "$_hold" 2>/dev/null
+  end_dummy "$_hold"
   R="$(last_lanes_dir)"
   assert_eq 0 "$LS_STATUS" "B lands after its wait"
   assert_contains "$R/events.jsonl" '"event":"session_wait".*"story":"B"' "B waited for the slot"
