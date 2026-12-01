@@ -1006,9 +1006,12 @@ test_lanes_manifest_header_refusals() {
 # ---- #81: the manifest's optional `Final base:` header ----
 # base_branch NAME — origin/NAME cut from origin/integration/demo plus one commit (base.txt); integration fixtures only.
 base_branch() {
-  ( _bb="$(mktemp -d "$TMP/base.XXXXXX")" && git clone -q "$(git -C "$P" remote get-url origin)" "$_bb/c" \
+  _bb="$(mktemp -d "${TMPDIR:-/tmp}/lanes-base.XXXXXX")" && [ -d "$_bb" ] \
+    || { echo "base_branch: cannot create temp dir under ${TMPDIR:-/tmp}" >&2; return 1; }
+  ( git clone -q "$(git -C "$P" remote get-url origin)" "$_bb/c" \
     && cd "$_bb/c" && git checkout -q -b "$1" origin/integration/demo && printf '%s\n' "$1" > base.txt \
     && git add base.txt && git commit -qm "$1: base.txt" && git push -q origin "$1" ) >/dev/null 2>&1
+  _bbrc=$?; rm -rf "$_bb"; return $_bbrc
 }
 # mf_set_base VALUE — `Final base: VALUE` after Target: in $P/$MFP, committed and pushed on run/demo.
 mf_set_base() {
