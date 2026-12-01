@@ -11,7 +11,7 @@
 #   studio-adopt --help
 #
 # Exit: 0 clean / in sync · 1 a mismatch or a refused precondition (one stderr
-# line naming it) · 2 usage
+# line naming it) · 2 usage, or no temp dir under TMPDIR
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
 unset LC_ALL; LC_COLLATE=C
 set -u
@@ -43,7 +43,7 @@ Written against superpowers 6.4.1's SDD workspace format
       Example: studio-adopt sync S1
 
 Exit: 0 clean / in sync · 1 a mismatch or a refused precondition (one stderr
-line naming it) · 2 usage
+line naming it) · 2 usage, or no temp dir under TMPDIR
 EOF
 }
 
