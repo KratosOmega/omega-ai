@@ -1218,7 +1218,8 @@ mg_proj() {
 # when given and not -, STUDIO_START_DIR when given; exit 0 asserted; stdout
 # $TMP/ap.out, stderr $TMP/ap.err.
 mg_guard() {
-  ptu_in Bash "{\"command\":\"$2\"}" > "$TMP/gg.in"; _gst=0
+  # The payload's cwd is DIR, as Claude Code sends the session's cwd.
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$(cd "$1" && pwd -P)" "$2" > "$TMP/gg.in"; _gst=0
   ( cd "$1" || exit 9; unset STUDIO_UNIT_TAG STUDIO_START_DIR
     [ "${3:--}" = - ] || { STUDIO_UNIT_TAG="$3"; export STUDIO_UNIT_TAG; }
     [ -z "${4:-}" ] || { STUDIO_START_DIR="$4"; export STUDIO_START_DIR; }
@@ -1243,8 +1244,8 @@ test_guard_merge_denied() {
            'cd /x && \"$PWD/.github/scripts/merge.sh\" 7'; do
     mg_guard "$MQ" "$c" u1; assert_m_denied "denied in a unit: $c"
   done
-  # Review fix: matching is on the path tail, so the script's own dir (./merge.sh) fails open.
-  mg_guard "$MQ/.github/scripts" './merge.sh 2189' u1; assert_allowed "from the script's dir the bare name is not the configured path (fail open)"
+  # Review fix 2: a relative path resolves against the call's cwd, so the script's own dir is no bypass.
+  mg_guard "$MQ/.github/scripts" './merge.sh 2189' u1; assert_m_denied "cwd .github/scripts: ./merge.sh is the script"
 }
 test_guard_merge_allowed() {
   mg_proj a "$MG_VAL"
@@ -1316,10 +1317,27 @@ test_guard_merge_heredoc_body() {
   _many="$(awk 'BEGIN { for (i = 0; i < 3000; i++) printf "$( "; }')"
   mg_guard "$MQ" "echo \\\"$_many\\\"" u1; assert_allowed "3000 unclosed \$( fail open"
 }
+# Review fix 2: relative paths resolve against the call's cwd, and cd segments
+# move it; an unresolvable cd fails closed for the script's basename only.
+test_guard_merge_cwd_and_cd() {
+  mg_proj cd "$MG_VAL"; mkdir -p "$MQ/other" "$MQ/web-tools"; : > "$MQ/other/merge.sh"
+  for c in 'cd .github/scripts && ./merge.sh 1' 'cd .github/scripts; ./merge.sh 1' '(cd .github/scripts; sh merge.sh 1)' \
+           '(cd .github/scripts && ./merge.sh 1)' 'cd .github && cd scripts && ./merge.sh 1' 'cd web-tools && ../.github/scripts/merge.sh 1' \
+           'cd \"$D\" && ./merge.sh 1' 'cd $(git rev-parse --show-toplevel)/x && ./merge.sh 1' 'cd ~/x && sh merge.sh' 'pushd .github/scripts && ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "cd then the script: $c"
+  done
+  mg_guard "$MQ/web-tools" '../.github/scripts/merge.sh 1' u1; assert_m_denied "cwd web-tools: ../.github/scripts/merge.sh"
+  for c in 'cd other && ./merge.sh 1' 'cd other && sh merge.sh' '(cd .github/scripts); ./merge.sh 1' 'cd \"$D\" && ./build.sh' \
+           'cd .github/scripts && cat merge.sh' 'cd .github/scripts && git add merge.sh' 'cd .github/scripts && bash -n merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "not the script: $c"
+  done
+  mg_guard "$MQ/other" './merge.sh 1' u1; assert_allowed "cwd other: an unrelated merge.sh"
+  mg_guard "$MQ/.github/scripts" 'git commit -m \"$(cat <<'"'"'EOF'"'"'\n./merge.sh is fixed\nEOF\n)\"' u1; assert_allowed "commit text naming it from its dir"
+}
 # Matching is on the path tail; an interpreter word is never the script.
 test_guard_merge_paths_and_interpreters() {
   mg_proj p "$MG_VAL"
-  for c in 'web-tools/merge.sh 1' 'cd .github/scripts && ./merge.sh 1' 'merge.sh 1' 'command -v .github/scripts/merge.sh' 'command -V .github/scripts/merge.sh'; do
+  for c in 'web-tools/merge.sh 1' 'merge.sh 1' 'command -v .github/scripts/merge.sh' 'command -V .github/scripts/merge.sh'; do
     mg_guard "$MQ" "$c" u1; assert_allowed "not the configured path: $c"
   done
   for c in './.github/scripts/merge.sh 1' '/abs/clone/.github/scripts/merge.sh 1' 'command .github/scripts/merge.sh 1'; do
@@ -1506,7 +1524,7 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_worktree_guard_registered test_worktree_guard_denies_bare_calls_in_story test_worktree_guard_names_the_story_worktree test_worktree_guard_off_outside_stories test_godot_guard_registered test_godot_guard_denies_headless_boot test_godot_guard_denies_hand_built_gut \
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
-  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \

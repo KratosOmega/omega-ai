@@ -1,7 +1,7 @@
 # godot-cmd.awk — the game-dev studio's Godot command detector, shared by
 # hooks/godot-guard.sh (#59 R4, #66 R1) and studio-brief (#66 R4). Data, not
 # a command: run it as
-#   LC_ALL=C awk -v mode=json|md [-v out=rows|hook|rewrite] [-v nonl=1] [-v ms=SCRIPT] -f godot-cmd.awk [FILE]
+#   LC_ALL=C awk -v mode=json|md [-v out=rows|hook|rewrite] [-v nonl=1] [-v ms=SCRIPT -v top=DIR -v pwd=DIR] -f godot-cmd.awk [FILE]
 # LC_ALL=C makes length/substr count bytes under every awk (macOS awk always
 # does; gawk does only in the C locale).
 #
@@ -33,8 +33,13 @@
 # json mode with ms (the project's merge script's path, relative to the repo
 # root, set by the hook only inside an overnight unit, #113) also gives,
 # before the Godot checks:
-#   m  the first word (after the same skip) names ms: it is ms or ends in /ms,
-#      a leading ./ dropped (a bare name matches only a script at the root);
+#   m  the first word (after the same skip) names ms. A relative path resolves
+#      against the call's cwd (the payload's "cwd", else pwd), moved by the
+#      command's own cd/pushd segments (a ( … ) subshell's cd ends with it),
+#      and must be top/ms; an absolute one matches by tail (it is ms or ends
+#      in /ms); a bare first word is a PATH lookup and matches only a
+#      root-level ms. A cd whose target cannot be known ($…, `…`, ~, -,
+#      popd) fails closed: then any path with ms's basename names it;
 #      or it is . or source and the next word names it; or it is sh, bash,
 #      zsh or dash (any path) with no single-dash option cluster holding c (a
 #      command string) or n (a syntax check), or python*, node, ruby, perl,
@@ -72,6 +77,7 @@ BEGIN {
   CTL["\n"] = "\\n"; CTL["\t"] = "\\t"; CTL["\r"] = "\\r"
   NL = 0; NS = 0
   MB = ms; while (substr(MB, 1, 2) == "./") MB = substr(MB, 3)
+  TOP = top; sub(/\/+$/, "", TOP)
 }
 { L[++NL] = $0 }
 END {
@@ -99,6 +105,12 @@ function json_main(   s, i, re, raw, cmd) {
   raw = substr(s, RSTART, RLENGTH); sub(/^"command"[ \t]*:[ \t]*"/, "", raw); raw = substr(raw, 1, length(raw) - 1)
   cmd = unesc(raw)
   if (tolower(cmd) !~ /godot/ && (MB == "" || !index(cmd, MB))) return
+  # The call's cwd (the payload's "cwd", else the hook's -v pwd): relative
+  # script paths resolve against it, and cd segments move it (CWD "" = unknown).
+  CWD = pwd
+  if (match(s, /"cwd"[ \t]*:[ \t]*"([^"\\]|\\.)*"/)) { CWD = substr(s, RSTART, RLENGTH); sub(/^"cwd"[ \t]*:[ \t]*"/, "", CWD); CWD = unesc(substr(CWD, 1, length(CWD) - 1)) }
+  if (substr(CWD, 1, 1) != "/") CWD = ""
+  CWD = norm(CWD); CSD = 0
   parse(cmd, 1, 1)
   if (out == "hook") emit_hook(); else emit_rows()
 }
@@ -236,6 +248,9 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
     if (c == "&" && (substr(cmd, k - 1, 1) == ">" || substr(cmd, k - 1, 1) == "<" || substr(cmd, k + 1, 1) == ">")) {
       if (!inw) ws_ = k; cur = cur c; inw = 1; we_ = k; continue
     }
+    # json: a ( ... ) subshell's cd does not outlive it.
+    if (mode == "json" && c == "(") { endcmd(); CST[++CSD] = CWD; continue }
+    if (mode == "json" && c == ")") { endcmd(); if (CSD > 0) CWD = CST[CSD--]; continue }
     if (c == ";" || c == "&" || c == "|" || c == "\n" || c == "(" || c == ")") { endcmd(); continue }
     if (c == " " || c == "\t") { flush(); continue }
     if (!inw) ws_ = k
@@ -258,6 +273,7 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, pre) {
     break
   }
   if (i > nw) return
+  if (mode == "json" && (w[i] == "cd" || w[i] == "pushd" || w[i] == "popd")) { cd_to(i); return }
   if (mode == "json" && MB != "" && is_m(i)) { add_seg("m", i); return }
   b = w[i]; sub(/.*\//, "", b); b = tolower(b)
   if (b !~ /^godot/ && w[i] !~ /^\$\{?(GODOT|GODOT_PATH|GODOT_BIN)\}?$/) return
@@ -286,10 +302,47 @@ function hit(x, p,   lx, lp) {
 }
 # is_m I — 1 when the simple command from word I runs the merge script
 # (verdict m; see the header).
+# norm P — absolute path P with . and .. segments and repeated / folded; "" stays "".
+function norm(p,   n, a, o, k, m) {
+  if (p == "") return ""
+  n = split(p, a, "/"); m = 0
+  for (k = 1; k <= n; k++) {
+    if (a[k] == "" || a[k] == ".") continue
+    if (a[k] == "..") { if (m > 0) m--; continue }
+    o[++m] = a[k]
+  }
+  p = ""; for (k = 1; k <= m; k++) p = p "/" o[k]
+  return p == "" ? "/" : p
+}
+# cd_to I — word I is cd, pushd or popd: move CWD to its target. A target
+# that cannot be known (none, ~, -, $…, `…`, popd) makes CWD unknown ("").
+function cd_to(i,   j, t) {
+  if (w[i] == "popd") { CWD = ""; return }
+  for (j = i + 1; j <= nw && w[j] ~ /^-./; j++) ;
+  t = (j <= nw) ? w[j] : ""
+  if (t == "" || t == "-" || t ~ /^~/ || index(t, "$") || index(t, "`") || CWD == "" && substr(t, 1, 1) != "/") { CWD = ""; return }
+  CWD = (substr(t, 1, 1) == "/") ? norm(t) : norm(CWD "/" t)
+}
+# names X P ARG — word X runs the configured script P (repo-root relative).
+# ARG: X is a shell's or source's script argument (searched in the cwd);
+# otherwise a bare first word is a PATH lookup and names only a root-level P.
+# An absolute X matches by tail (hit); a relative one resolves against CWD
+# and must be TOP/P (by tail when TOP is unknown or not its prefix). With
+# CWD unknown it fails closed on P's basename.
+function names(x, p, arg,   f) {
+  if (p == "") return 0
+  if (substr(x, 1, 1) == "/") return hit(x, p)
+  if (substr(x, 1, 1) == "$") return hit(x, p) || bn(x) == bn(p)   # $VAR/…: the base is unknown, fail closed
+  if (!arg && index(x, "/") == 0) return hit(x, p)
+  if (CWD == "") return bn(x) == bn(p)
+  f = norm(CWD "/" x)
+  if (TOP != "" && substr(f, 1, length(TOP) + 1) == TOP "/") return f == TOP "/" p
+  return hit(f, p)   # top unknown, or the cwd spelled through a symlink: by tail
+}
 function is_m(i,   b, j, t, sh) {
-  if (hit(w[i], MB)) return 1
+  if (names(w[i], MB, 0)) return 1
   b = bn(w[i])
-  if (b == "." || b == "source") return i < nw && hit(w[i + 1], MB)
+  if (b == "." || b == "source") return i < nw && names(w[i + 1], MB, 1)
   sh = (b == "sh" || b == "bash" || b == "zsh" || b == "dash")
   if (!sh && b !~ /^(python[0-9.]*|node|ruby|perl|deno|bun)$/) return 0
   for (j = i + 1; j <= nw; j++) {
@@ -300,7 +353,7 @@ function is_m(i,   b, j, t, sh) {
     if (!sh && t ~ /^-[^-]*[cem]/) return 0
     if (sh && t ~ /^[-+][^-]*o$/) j++
   }
-  return j <= nw && hit(w[j], MB)
+  return j <= nw && names(w[j], MB, 1)
 }
 # subst_end S FROM — where the ) closing a $( whose body starts at FROM is,
 # quotes and nested parentheses tracked and heredoc bodies (<<X, <<-X,

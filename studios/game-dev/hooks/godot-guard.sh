@@ -82,7 +82,7 @@ EOF
 
 M=""
 if [ -n "${STUDIO_UNIT_TAG:-}" ]; then cfg_files; M="$(cfg_script merge_command)"; fi
-out="$(printf '%s' "$input" | LC_ALL=C awk -v mode=json -v out=hook -v ms="$M" -f "$det" 2>/dev/null)" || exit 0
+out="$(printf '%s' "$input" | LC_ALL=C awk -v mode=json -v out=hook -v ms="$M" -v top="${_cf_t:-}" -v pwd="${PWD:-}" -f "$det" 2>/dev/null)" || exit 0
 [ -n "$out" ] || exit 0
 cls="$(printf '%s\n' "$out" | sed -n 1p)"
 seg="$(printf '%s\n' "$out" | sed -n 2p)"
