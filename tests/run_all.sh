@@ -19,7 +19,18 @@
 #   TEST_SLOWEST      length of the slowest-tests list (20)
 #   TEST_JOB_TIMEOUT  seconds before a parallel job's group is killed (7200)
 #   TEST_SH           the shell that runs each suite (sh); the dash acceptance run sets dash
-#   RUN_ALL_SUITES_DIR, RUN_ALL_TABLE — test-only: the suites dir; a table file
+#   TEST_NO_LOCK      non-empty: a full run skips the heavy-suite lock (below). run_all exports
+#                     TEST_NO_LOCK=1 to every job, so a nested run_all never waits on its parent
+#   TEST_LOCK_LABEL   the holder's name in the lock's owner file (default $USER@<worktree>)
+#   RUN_ALL_SUITES_DIR, RUN_ALL_TABLE — test-only: the suites dir; a table file (either one
+#                     set: no lock). RUN_ALL_LOCK_POLL, RUN_ALL_LOCK_NOTE — test-only: seconds
+#                     between lock polls (5) and between "still waiting" lines (300)
+# The heavy-suite lock: a full run (no TEST_SUITES) takes <git common dir>/heavy-suite.lock/
+# before it starts, so full runs on one machine take turns, and waits (never refuses) while
+# another run holds it, naming the holder. The owner file is key=value lines (label, pid,
+# started, host, cwd). A holder on this host whose pid no longer runs run_all.sh is stale and
+# taken over; a lock with no owner file, a hand-made one, or another host's is waited on.
+# Never mkdir it by hand. Partial runs and run_affected.sh never take it.
 # Exit: 0 green · 1 a check failed · 2 usage or table error · 128+N on INT/TERM/HUP.
 set -u
 SELF_DIR="$(cd "$(dirname "$0")" && pwd -P)"
@@ -30,6 +41,72 @@ unset TEST_PHASE TEST_SHARD TEST_TIMING_LOG
 die2() { printf 'run_all: %s\n' "$*" >&2; exit 2; }
 posint() { case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac; }
 in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+# ---- the heavy-suite lock (LOCK, LOCK_HELD, LOCK_LABEL, HOST; see the header)
+# lk_get KEY TEXT — the value of the first KEY= line of TEXT.
+lk_get() { printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n 1; }
+# lk_stale TEXT — an owner that can be checked and is gone: a pid= line, this host, and no
+# process with that pid whose argv names run_all.sh. ps, not kill -0 (EPERM on another
+# user's live pid).
+lk_stale() {
+  _ls_p="$(lk_get pid "$1")"; posint "$_ls_p" || return 1
+  [ "$(lk_get host "$1")" = "$HOST" ] || return 1
+  case "$(ps -o args= -p "$_ls_p" 2>/dev/null)" in *run_all.sh*) return 1 ;; esac
+  return 0
+}
+# lk_holder — the holder, as the waiting line names it.
+lk_holder() {
+  if [ ! -f "$LOCK/owner" ]; then printf 'a lock with no owner file (rmdir %s once its holder is done)' "$LOCK"; return 0; fi
+  _lh_t="$(cat "$LOCK/owner" 2>/dev/null)"
+  if [ -n "$(lk_get pid "$_lh_t")" ]; then
+    printf '%s (pid %s, since %s, host %s)' "$(lk_get label "$_lh_t")" "$(lk_get pid "$_lh_t")" \
+      "$(lk_get started "$_lh_t")" "$(lk_get host "$_lh_t")"
+  else   # a hand-made owner file (owner:/since:/what: lines): it has no pid, so it is never stale
+    printf '%s (since %s, what: %s)' "$(printf '%s\n' "$_lh_t" | sed -n 's/^owner: *//p' | head -n 1)" \
+      "$(printf '%s\n' "$_lh_t" | sed -n 's/^since: *//p' | head -n 1)" "$(printf '%s\n' "$_lh_t" | sed -n 's/^what: *//p' | head -n 1)"
+  fi
+}
+# lk_takeover TEXT — remove a stale lock whose owner still reads TEXT, under a mutex: a second
+# waiter that judged the same owner stale re-reads it, finds the winner's owner (or none), and
+# keeps it.
+lk_takeover() {
+  mkdir "$LOCK.takeover" 2>/dev/null || return 1
+  _lt_r=1
+  if [ "$(cat "$LOCK/owner" 2>/dev/null)" = "$1" ]; then
+    rm -f "$LOCK/owner" "$LOCK"/owner.*; rmdir "$LOCK" 2>/dev/null && _lt_r=0
+  fi
+  rmdir "$LOCK.takeover" 2>/dev/null; return "$_lt_r"
+}
+lk_acquire() {
+  _la_said=0; _la_t0=$(date +%s); _la_nt=$_la_t0; _la_tk=0
+  while ! mkdir "$LOCK" 2>/dev/null; do
+    [ -d "$LOCK" ] || { mkdir "$LOCK" 2>/dev/null && break; [ -d "$LOCK" ] || die2 "cannot create $LOCK"; }
+    _la_txt="$(cat "$LOCK/owner" 2>/dev/null)"
+    if lk_stale "$_la_txt"; then
+      if lk_takeover "$_la_txt"; then
+        echo "run_all: took over a stale heavy-suite lock (pid $(lk_get pid "$_la_txt") is not running run_all.sh)"
+        _la_tk=0; continue
+      fi
+      # a takeover mutex left for 12 polls belongs to a waiter that died inside it
+      _la_tk=$((_la_tk + 1)); [ "$_la_tk" -lt 12 ] || { rmdir "$LOCK.takeover" 2>/dev/null; _la_tk=0; }
+    fi
+    [ "$_la_said" = 1 ] || { echo "run_all: waiting for the heavy-suite lock — held by $(lk_holder)"; _la_said=1; }
+    if [ $(( $(date +%s) - _la_nt )) -ge "$LOCK_NOTE" ]; then
+      echo "run_all: still waiting ($(( ($(date +%s) - _la_t0) / 60 )) min)"; _la_nt=$(date +%s)
+    fi
+    sleep "$LOCK_POLL"
+  done
+  printf 'label=%s\npid=%s\nstarted=%s\nhost=%s\ncwd=%s\n' "$LOCK_LABEL" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$HOST" "$(pwd -P)" > "$LOCK/owner.$$" && mv "$LOCK/owner.$$" "$LOCK/owner" \
+    || { rm -f "$LOCK/owner.$$"; rmdir "$LOCK" 2>/dev/null; die2 "cannot write $LOCK/owner"; }
+  LOCK_HELD=1
+}
+# lk_release — on every exit path (the EXIT trap); only the owner (pid $$) removes the lock.
+lk_release() {
+  [ "$LOCK_HELD" = 1 ] || return 0; LOCK_HELD=0
+  [ "$(lk_get pid "$(cat "$LOCK/owner" 2>/dev/null)")" = "$$" ] || return 0
+  rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null
+}
+
 ncpu() {
   _c="$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
   posint "$_c" || _c="$(sysctl -n hw.ncpu 2>/dev/null)"   # getconf may print "undefined" and exit 0
@@ -117,6 +194,27 @@ if [ -n "${TEST_SUITES:-}" ]; then
 fi
 ORDER=""; for _s in $(printf '%s\n' "$TABLE" | awk '{ print $1 }'); do in_list "$_s" "$SEL" && ORDER="$ORDER $_s"; done
 NOROW=""; for _s in $SEL; do in_list "$_s" "$ORDER" || { ORDER="$ORDER $_s"; NOROW="$NOROW $_s"; }; done
+
+# The heavy-suite lock (header): full runs only. A signal while waiting or before the job
+# traps below exits through the EXIT trap, which releases a held lock.
+LOCK=""; LOCK_HELD=0; LOCK_POLL="${RUN_ALL_LOCK_POLL:-5}"; LOCK_NOTE="${RUN_ALL_LOCK_NOTE:-300}"
+case "$LOCK_POLL" in ''|*[!0-9.]*|.*|*.|*.*.*) die2 "RUN_ALL_LOCK_POLL must be a positive number, got '$LOCK_POLL'" ;; esac
+posint "$LOCK_NOTE" || die2 "RUN_ALL_LOCK_NOTE must be a positive integer, got '$LOCK_NOTE'"
+if [ "$PARTIAL" = 0 ] && [ -z "${TEST_NO_LOCK:-}" ] && [ -z "${RUN_ALL_TABLE:-}" ] && [ -z "${RUN_ALL_SUITES_DIR:-}" ]; then
+  _lk_c="$(git -C "$SELF_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+  if [ -n "$_lk_c" ] && [ -d "$_lk_c" ]; then
+    LOCK="$_lk_c/heavy-suite.lock"
+    HOST="$(hostname -s 2>/dev/null)"; [ -n "$HOST" ] || HOST="$(uname -n)"
+    _lk_top="$(git -C "$SELF_DIR" rev-parse --show-toplevel 2>/dev/null)"
+    LOCK_LABEL="${TEST_LOCK_LABEL:-${USER:-$(id -un)}@$(basename "${_lk_top:-$SELF_DIR}")}"
+    trap 'lk_release' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    lk_acquire
+  else
+    echo "run_all: not in a git work tree — running without the heavy-suite lock"
+  fi
+fi
+TEST_NO_LOCK=1; export TEST_NO_LOCK
 
 if [ -n "${TEST_LOG_DIR:-}" ]; then
   mkdir -p "$TEST_LOG_DIR" 2>/dev/null && LOGDIR="$(cd "$TEST_LOG_DIR" && pwd -P)" \
