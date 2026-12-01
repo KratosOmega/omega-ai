@@ -630,6 +630,22 @@ test_test_delegate_refusal_and_cap_line() {
   assert_contains "$TMP/out" "^gate: gate ran past 1 min — stopped (load .*)$" "the gate's stop line, with the load readings, reaches the caller"
   assert_contains "$TMP/out" "^gate_command exit 124 — log " "and the log line"
 }
+# Review round 2 (9a, 9b): a delegated run with no temp file for studio-setup's
+# stderr fails closed; a 0 is green only when studio-setup said `gate_command: green`.
+test_test_delegate_fails_closed() {
+  suite_project delclosed '{"gate_covers_tests": true, "gate_command": "echo ran >> gc.out"}'
+  status=0
+  ( cd "$P" && TMPDIR="$TMP/no-such-tmpdir" OMEGA_STUDIO_ROOT="$STUDIO" GODOT_PATH="$GODOT_STUB" sh "$BIN/studio-test" ) > "$TMP/out" 2>&1 || status=$?
+  assert_eq 2 "$status" "no temp file: exit 2, a stop"
+  assert_contains "$TMP/out" "^studio-test: cannot create a temp file under .*no-such-tmpdir — the delegated suite did not run$" "it says why"
+  assert_missing "$P/gc.out" "gate_command never ran"
+  cp -R "$BIN" "$TMP/bin-quiet"
+  printf '#!/bin/sh\nexit 0\n' > "$TMP/bin-quiet/studio-setup"
+  status=0
+  ( cd "$P" && OMEGA_STUDIO_ROOT="$STUDIO" GODOT_PATH="$GODOT_STUB" sh "$TMP/bin-quiet/studio-test" ) > "$TMP/out" 2>&1 || status=$?
+  assert_eq 2 "$status" "a 0 with no green line (gate_command resolved empty) is exit 2, not green"
+  assert_contains "$TMP/out" "^studio-test: studio-setup gate ran nothing (no \`gate_command: green\` line) — not a green suite$" "it says so"
+}
 test_test_delegate_no_gate_command() {
   suite_project delnogc '{"gate_covers_tests": true}'
   verb "$P" studio-test
@@ -1554,7 +1570,7 @@ run_tests test_gate_run_cap_stops_a_long_run test_gate_run_cap_excludes_lock_wai
   test_test_imports_when_the_class_cache_is_missing test_test_warns_when_the_import_leaves_products_missing \
   test_test_import_check_reads_every_dest_files_entry test_test_import_check_skips_dirs_godot_does_not_scan \
   test_test_class_cache_counts_addons test_test_no_tests_ran_is_not_green test_test_finds_a_timestamped_report \
-  test_test_delegates_to_gate_command test_test_delegate_refusal_and_cap_line test_test_delegate_no_gate_command test_test_delegate_no_recursion test_test_early_stop_over_cap \
+  test_test_delegates_to_gate_command test_test_delegate_refusal_and_cap_line test_test_delegate_fails_closed test_test_delegate_no_gate_command test_test_delegate_no_recursion test_test_early_stop_over_cap \
   test_slowest_reports_files_and_tests test_slowest_does_not_wait_for_the_gate test_slowest_with_an_empty_report \
   test_slowest_without_a_report_or_with_bad_n \
   test_run_clean test_run_detects_script_errors test_run_passes_scene_and_windowed \
