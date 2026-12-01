@@ -52,7 +52,8 @@ into its registry entry, reads the other live entries at start, and sums `gate.t
   new heavy caller queues behind it, runs after; row lane `windowed`);
   `test_machine_dead_holder_reclaimed` (a slot dir naming a dead pid, and one naming a live non-gate pid);
   `test_machine_short_lane_untouched` (a short check runs beside a full machine);
-  `test_machine_slot_released_on_retry` (the cap retry re-queues for the slot).
+  `test_machine_two_heavy_slots_run_together` (the default 2); `test_machine_dir_unwritable_fails_open`;
+  the cap retry's load wait holds no slot (added to `test_gate_retry_under_load_passes`).
 
 ### Task 3: runner — registry fields, start warning, `--lanes N`, gate wait in status and unit rows
 **Files:** `studios/game-dev/bin/studio-overnight`, `overnight-lanes.sh`, `tests/overnight_lanes_test.sh`.
