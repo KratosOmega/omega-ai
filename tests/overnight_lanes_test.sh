@@ -4082,20 +4082,21 @@ test_lanes_same_checkpoint_is_noprog() {
   assert_eq 0 "$(ucol 2 9)" "the partial unit was not capped"
   assert_eq "stopped no progress on T2 — checkpoint: done A; left B; next C" "$(rec A)" "retries 0: no progress, with the checkpoint"
 }
-# #114: max_units_per_task partial units of one task hold the story with
-# its checkpoint; nothing more runs until a resume.
+# #114 (review fix 1): max_units_per_task units of one task, whatever their
+# outcome (a no-progress retry between partials counts too), hold the story
+# with its checkpoint; nothing more runs until a resume.
 test_lanes_max_units_per_task_holds() {
-  LANES_CONFIG='{"overnight": {"max_units_per_task": 2}}'; LANES_TASKS=2; export LANES_CONFIG LANES_TASKS
+  LANES_CONFIG='{"overnight": {"max_units_per_task": 3}}'; LANES_TASKS=2; export LANES_CONFIG LANES_TASKS
   lanes_fixture ckmu integration A:-
   lholds_on 120
-  printf 'auto\nckpt done A%% left B%% next C; noop\nwtcommit f.gd; pushwt; ckpt done D%% left E%% next F; noop\nauto\n' > "$SCEN/A"
+  printf 'auto\nckpt done A%% left B%% next C; noop\nnoop\nwtcommit f.gd; pushwt; ckpt done D%% left E%% next F; noop\nauto\n' > "$SCEN/A"
   cap_on 600; lanes_bg; wait_for 'is_held A' 90; cap_off
-  W='no finish on T2 after 2 units — checkpoint: done D; left E; next F'
+  W='no finish on T2 after 3 units — checkpoint: done D; left E; next F'
   assert_contains "$(last_lanes_dir)/stories/A" "^held $W until " "the bound holds, the newest checkpoint in the why"
   assert_contains "$TMP/lbg.err" "say A --task T2 -- '<done/left/next>' · resume A" "the hold hint names say --task"
-  assert_eq "partial|partial|0|0" "$(ucol 2 7)|$(ucol 3 7)|$(ucol 2 9)|$(ucol 3 9)" "two uncapped partial units"
+  assert_eq "partial|noprog|partial" "$(ucol 2 7)|$(ucol 3 7)|$(ucol 4 7)" "partial, a no-progress retry, partial: all three count"
   sleep 2
-  assert_eq 3 "$(calls)" "no unit 4 before the resume"
+  assert_eq 4 "$(calls)" "no unit 5 before the resume"
   lverb stop A
   wait_pid_or_fail "$RPID" 60 "the run ends"
   lholds_off

@@ -236,8 +236,10 @@ difference", "fix and re-run"), is split before the approval stop; the task says
 names its max rounds, then a Block or a Stop. Example: a T12 that loops a
 probe until 0 differences, then checks a 30-log clean-exit series, is two
 tasks: the probe-to-zero loop (max rounds, then a Block per remaining
-difference) and the clean-exit series. A long series splits by series:
-`T1a: series A–C`, `T1b: series D–F and verdict`. A task that ports code
+difference) and the clean-exit series. A long series splits by series, and
+the split tasks renumber into consecutive tasks (task numbers are digits:
+`studio-brief` never briefs a `### Task 1a:`): `T1: series A–C`,
+`T2: series D–F and verdict`, the later tasks moving up by one. A task that ports code
 and compares it against goldens, then expects review → fix → re-review,
 splits the port from the comparison.
 

@@ -29,7 +29,8 @@ test_skill_plan_sizes_review_rounds() {
   sec6_has 'each expected review pass' "review passes count toward the estimate"
   sec6_has 'repeated windowed series' "repeated windowed series are named"
   sec6_has 'split before the approval stop' "the split happens before approval"
-  sec6_has 'T1a: series A–C' "the series split example"
+  sec6_has 'renumber into consecutive tasks' "a split renumbers (task numbers are digits)"
+  sec6_has 'T1: series A–C' "the series split example"
 }
 
 run_tests test_skill_plan_fits_the_session test_skill_plan_sizes_review_rounds

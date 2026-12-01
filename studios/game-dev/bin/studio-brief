@@ -52,6 +52,9 @@
 #                           (no godot-cmd.awk: exit 1, reinstall omega-ai). The
 #                           plan path is the caller's; Spec: paths are the work
 #                           root's. Needs no studio state.
+#                           A lettered heading (`### Task 1a:`) gets a warning on
+#                           stderr (`line <n>: ### Task 1a: is not a task heading …`);
+#                           it never fails validation.
 #                           A task's optional `After: T<m>[, T<m>…]` line must name
 #                           earlier tasks above `## Backlog`, else
 #                           `task <n>: After: T<m> is not an earlier task above ## Backlog`.
@@ -470,6 +473,9 @@ validate)
   done <<EOF
 $_vg_rows
 EOF
+  # A lettered heading (`### Task 1a:`) is no task: task numbers are digits,
+  # so it is never briefed. Warn; it does not fail validation.
+  LC_ALL=C awk '/^### Task [0-9]+[A-Za-z][A-Za-z0-9]*:/ { h = $0; sub(/:.*/, ":", h); printf "studio-brief: warning: line %d: %s is not a task heading (task numbers are digits) — it is never briefed; renumber into consecutive tasks\n", NR, h }' "$vplan" >&2
   _vabove=" $(plan_tasks_above_backlog "$vplan" | tr '\n' ' ')"
   for _vn in $(plan_tasks "$vplan"); do
     # A repeated number: `task <n>` only ever reaches the first block, so the

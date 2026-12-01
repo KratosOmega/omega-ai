@@ -726,7 +726,7 @@ test_single_plan_unit_lacks_suite_every() {
 }
 test_help_lists_new_keys() {
   sh "$RUNNER" --help > "$TMP/help2.txt" 2>&1
-  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "max_units_per_task  *4  *1-20" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
+  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "max_units_per_task  *6  *1-20" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
     assert_contains "$TMP/help2.txt" "$w" "help lists $w"
   done
   # node_workers and node_dir are top-level keys (AC15): under the top-level note, not the overnight block.
@@ -1571,6 +1571,24 @@ test_overnight_partial_resets_noprog() {
   run_start; unset STUDIO_OVERNIGHT_SESSION_SECONDS
   assert_eq "progress|noprog|partial|noprog|progress" \
     "$(awk -F'\t' 'NR <= 5 { printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "the noprog after the partial is retried"
+}
+# #114 review fix 2: an uncapped orphaned unit that pushed a commit is never
+# partial: it keeps its orphaned outcome, spends a retry and names the cause.
+test_overnight_orphan_with_push_not_partial() {
+  fixture opn '{ "overnight": { "retries": 0 } }'
+  scenario "stage execute; branch fo; task 1/2" "wtcommit fix.gd fix: part; pushwt; orphan"
+  run_start
+  assert_eq orphaned "$(awk -F'\t' 'NR == 2 { print $7 }' "$(last_run_dir)/units.tsv")" "the orphaned unit is not partial"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no progress on T2 (orphaned: the session ended its turn with background work running)" "and its cause ends the run"
+}
+# #114 review fix 3: checkpoints that differ only past byte 600 (where the
+# display cut falls) are different checkpoints: progress.
+test_overnight_long_checkpoint_tail_moves() {
+  fixture lct '{ "overnight": { "retries": 0 } }'
+  _lct="$(awk 'BEGIN { for (i = 0; i < 70; i++) printf "done step %02d, ", i }')"
+  scenario "stage execute; branch fl; task 1/2" "wtledger T2 checkpoint: ${_lct}left tail one" "wtledger T2 checkpoint: ${_lct}left tail two"
+  run_start
+  assert_eq "partial|partial" "$(awk -F'\t' 'NR == 2 || NR == 3 { printf "%s%s", (NR > 2 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "a tail past byte 600 that changed is progress"
 }
 # Spec §4, single-plan: task_timeouts (2) capped units of one task end the
 # run (holds off) with the newest checkpoint in the ending.
@@ -3927,6 +3945,7 @@ run_tests test_overnight_setup_preflight_single test_overnight_tools_after_setup
   test_overnight_tools_malformed test_overnight_tools_multiline_config test_overnight_tools_absent_unchanged \
   test_overnight_tools_check_modes test_overnight_help_required_tools test_overnight_tools_dotdot_refused \
   test_overnight_config_refusals test_overnight_deny_file_required \
+  test_overnight_orphan_with_push_not_partial test_overnight_long_checkpoint_tail_moves \
   test_overnight_lock test_overnight_first_use_ignores \
   test_overnight_start_args test_overnight_reclaim_race test_overnight_reclaim_finds_live_lock \
   test_overnight_sequence_to_done test_overnight_launch_argv test_overnight_launch_allow_rules test_overnight_ignores_inherited_lane_vars \

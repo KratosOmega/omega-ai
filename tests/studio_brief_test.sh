@@ -506,6 +506,22 @@ PLAN
   assert_eq 1 "$(grep -c '^studio-brief: task 3: duplicate' "$TMP/d.err")" "once"
   assert_eq "" "$(cat "$TMP/d.out")" "no ok line"
 }
+# #114 review fix 4: `### Task 1a:` is no task heading (task numbers are
+# digits), so validate warns rather than skip it silently.
+test_brief_validate_lettered_task_warns() {
+  Q="$TMP/projlet"; mkdir -p "$Q/docs"; printf 'l1\nl2\n' > "$Q/docs/s.md"
+  cat > "$Q/docs/plan.md" <<'PLAN'
+# Plan
+### Task 1: a
+Spec: docs/s.md:L1
+### Task 1a: b
+Spec: docs/s.md:L2
+PLAN
+  ( cd "$Q" && sh "$BRIEF" validate docs/plan.md ) > "$TMP/l.out" 2> "$TMP/l.err"; st=$?
+  assert_eq 0 "$st" "a warning, not a failure"
+  assert_contains "$TMP/l.err" '^studio-brief: warning: line 4: ### Task 1a: is not a task heading (task numbers are digits) — it is never briefed; renumber into consecutive tasks$' "names the lettered heading"
+  assert_contains "$TMP/l.out" '^studio-brief: 1 tasks, 1 Spec items ok$' "the numbered task still validates"
+}
 test_brief_validate_missing_plan_and_no_state() {
   Q="$TMP/projns"; mkdir -p "$Q"
   ( cd "$Q" && sh "$BRIEF" validate nope.md ) > /dev/null 2> "$TMP/n.err"; st=$?
@@ -1013,4 +1029,4 @@ test_brief_final_block_lines() {
   assert_not_contains "$out" "T1 complete" "other ledger lines are still absent"
 }
 
-run_tests test_godot_cmd_md_finds_bare_forms test_godot_cmd_md_span_edges test_godot_cmd_md_multiline test_brief_task test_brief_final test_brief_refusals test_brief_missing_sections test_brief_directives_task test_brief_directives_final test_brief_directive_text_not_ruling test_brief_directive_edge_cases test_brief_no_directives_no_part test_brief_task_directive_scoped test_brief_task_checkpoint_part test_brief_checkpoint_unesc_and_cut test_brief_missing_checkpoint_awk test_brief_context_appended test_brief_context_cap test_brief_context_missing_file test_brief_context_no_glob test_brief_final_plan_acceptance test_brief_check_verb test_brief_check_uses_truth_region test_brief_final_reads_check_rulings test_brief_original_plan_item test_brief_usage_names_check test_brief_single_line_item test_brief_validate_good_plan test_brief_validate_reports_all test_brief_validate_duplicate_task test_brief_validate_missing_plan_and_no_state test_brief_validate_relative_to_caller test_brief_rewrite_wraps_only test_brief_task_check_final_rewritten test_brief_validate_godot_form test_brief_missing_detector test_brief_broken_detector test_brief_rewrite_no_tmpdir test_brief_rewrite_file test_brief_task_blocks_default test_brief_task_blocks_sources test_brief_final_block_lines test_tracks_two_groups test_tracks_after_joins test_tracks_normalizes_paths test_tracks_ignores_backlog_and_fences test_tracks_deterministic test_validate_after_forward_fails test_validate_after_unknown_fails test_validate_after_ok test_tracks_no_tasks
+run_tests test_godot_cmd_md_finds_bare_forms test_godot_cmd_md_span_edges test_godot_cmd_md_multiline test_brief_task test_brief_final test_brief_refusals test_brief_missing_sections test_brief_directives_task test_brief_directives_final test_brief_directive_text_not_ruling test_brief_directive_edge_cases test_brief_no_directives_no_part test_brief_task_directive_scoped test_brief_task_checkpoint_part test_brief_checkpoint_unesc_and_cut test_brief_missing_checkpoint_awk test_brief_context_appended test_brief_context_cap test_brief_context_missing_file test_brief_context_no_glob test_brief_final_plan_acceptance test_brief_check_verb test_brief_check_uses_truth_region test_brief_final_reads_check_rulings test_brief_original_plan_item test_brief_usage_names_check test_brief_single_line_item test_brief_validate_good_plan test_brief_validate_reports_all test_brief_validate_duplicate_task test_brief_validate_lettered_task_warns test_brief_validate_missing_plan_and_no_state test_brief_validate_relative_to_caller test_brief_rewrite_wraps_only test_brief_task_check_final_rewritten test_brief_validate_godot_form test_brief_missing_detector test_brief_broken_detector test_brief_rewrite_no_tmpdir test_brief_rewrite_file test_brief_task_blocks_default test_brief_task_blocks_sources test_brief_final_block_lines test_tracks_two_groups test_tracks_after_joins test_tracks_normalizes_paths test_tracks_ignores_backlog_and_fences test_tracks_deterministic test_validate_after_forward_fails test_validate_after_unknown_fails test_validate_after_ok test_tracks_no_tasks
