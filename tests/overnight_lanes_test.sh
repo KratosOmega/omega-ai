@@ -59,7 +59,7 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 # - A line is a `;`-separated list of actions, run in order. `auto` runs
 #   last unless the line names a terminal action (stop, noop, hang, exit,
 #   repair, fakerepair, gaterepair, syncrepair, checkpoint, progress); naming `auto`
-#   itself changes nothing. Post actions (push_target, push_main, dirty,
+#   itself changes nothing. Post actions (push_target, push_main, push_ref, dirty,
 #   localcommit, rmwt) run after auto or the terminal action, in order.
 # - Actions:
 #   auto            one well-behaved unit, as execute §0/§8 would: §0 adds
@@ -119,7 +119,8 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   cwdcfg          modifier: copies the cwd's .studio/config.json to
 #                   $CALLS/<n>.cfg (`none` when it has none)
 #   mergemain       terminal (final repair): in the cwd, merge origin/main
-#                   with -X theirs (resolving the final step's conflict)
+#                   (origin/$STUDIO_FINAL_BASE when set, #81) with -X theirs
+#                   (resolving the final step's conflict)
 #   fixgate         terminal (final repair): commits the file `fixed` in the
 #                   cwd (a gate that tests for it turns green)
 #   dirtyfix        terminal (final unit): writes the file `fixed` in the cwd
@@ -154,6 +155,7 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   push_target <f> post: commits <f> (content: the branch name) to
 #                   origin/<Target> through a temp clone
 #   push_main <f>   post: the same on origin/main
+#   push_ref <b> <f> post: the same on origin/<b> (#81's Final base)
 #   mark <path>     post: writes <path> (a flag another unit can waitfor)
 #   waitafter <path> post: as waitfor, after auto (the unit's work is pushed)
 #   dirty <f>       post: an untracked <f> in the story worktree
@@ -377,7 +379,7 @@ for act in "$@"; do
                         && git commit -q --allow-empty -m "fix(sync): resolve $_ref" \
                         && st ledger "Synced: merged $_ref" \
                         && git add -A && git commit -q -m "docs(ledger): synced" && sg push -q origin HEAD ) >> "$CALLS/$n.log" 2>&1 ;;
-    "push_target "*|"push_main "*|"dirty "*|"mark "*|"waitafter "*|localcommit|rmwt) post="$post${post:+;}$act" ;;
+    "push_target "*|"push_main "*|"push_ref "*|"dirty "*|"mark "*|"waitafter "*|localcommit|rmwt) post="$post${post:+;}$act" ;;
     "mergehook "*)    _hd="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)/hooks"; mkdir -p "$_hd"
                       if [ "${act#mergehook }" = on ]; then printf '#!/bin/sh\nexit 1\n' > "$_hd/pre-merge-commit"; chmod +x "$_hd/pre-merge-commit"
                       else rm -f "$_hd/pre-merge-commit"; fi ;;
@@ -396,7 +398,7 @@ for act in "$@"; do
                       printf -- '- %s: demo progress\n' "$(date +%Y-%m-%d)" >> docs/game-dev/PROGRESS.md
                       git add docs/game-dev/PROGRESS.md && git commit -qm "docs(progress): demo" ;;
     cwdcfg)           cat .studio/config.json > "$CALLS/$n.cfg" 2>/dev/null || echo none > "$CALLS/$n.cfg" ;;
-    mergemain)        terminal=1; git merge -q --no-edit -X theirs origin/main >&2 ;;
+    mergemain)        terminal=1; git merge -q --no-edit -X theirs "origin/${STUDIO_FINAL_BASE:-main}" >&2 ;;
     fixgate)          terminal=1; : > fixed; git add fixed && git commit -qm "fix: the gate" ;;
     dirtyfix)         terminal=1; : > fixed ;;
     breakrow)         terminal=1; mkdir -p "$(dirname "$STUDIO_RUN")/final/units.tsv" ;;
@@ -433,6 +435,7 @@ for act in "$@"; do
   case "$act" in
     "push_target "*)  push_to "$TARGET" "${act#push_target }" ;;
     "push_main "*)    push_to main "${act#push_main }" ;;
+    "push_ref "*)     _pr="${act#push_ref }"; push_to "${_pr%% *}" "${_pr#* }" ;;
     "dirty "*)        w="$(story_wt)"; : > "$w/${act#dirty }" ;;
     "mark "*)         echo 1 > "${act#mark }" ;;
     "waitafter "*)    _wf="$(printf '%s' "${act#waitafter }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
@@ -2403,6 +2406,46 @@ test_lanes_final_conflict() {
   assert_contains "$GH/body-1" "origin/main does not merge cleanly" "the body names the failure"
   assert_eq "" "$(git -C "$P/.claude/worktrees/integration-demo" status --porcelain 2>&1)" "no half-done merge is left in the worktree"
   assert_contains "$P/.studio/runs/demo/final" " red$" "the final record says red"
+}
+# #81: a Final base gets the final PR, the final merge and the story sync.
+test_lanes_final_base_opens_pr_into_it() {
+  LANES_MAIN_MOVES=main.txt; export LANES_MAIN_MOVES
+  lanes_fixture fbpr integration A:-
+  base_branch feat/x; mf_set_base 'feat/x   # land here'
+  run_lanes start "$MFP"
+  assert_eq 0 "$LS_STATUS" "the run is done"
+  assert_eq 1 "$(grep -c '^pr list --head integration/demo --base feat/x ' "$GH/calls")" "the PR lookup is into feat/x"
+  assert_eq 1 "$(grep -c '^pr create --draft --base feat/x --head integration/demo ' "$GH/calls")" "the draft PR is into feat/x"
+  assert_not_contains "$GH/calls" '^pr create .*--base main' "no PR into main"
+  git -C "$P" fetch -q origin
+  assert_status 0 "the final step merged origin/feat/x" -- git -C "$P" merge-base --is-ancestor origin/feat/x origin/integration/demo
+  assert_status 1 "and not origin/main" -- git -C "$P" merge-base --is-ancestor origin/main origin/integration/demo
+  assert_contains "$(last_lanes_dir)/report.md" "^Final PR: https://gh.test/pr/1 (green) into feat/x$" "the report names the base"
+  ( cd "$P" && sh "$RUNNER" status ) > "$TMP/fbst.out" 2>&1
+  assert_contains "$TMP/fbst.out" "^final base: feat/x$" "status names the base"
+}
+test_lanes_final_base_sync_uses_base() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture fbsync integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  printf 'push_target other.txt; push_ref feat/x base2.txt\nprobe\n' > "$SCEN/A"
+  run_lanes start "$MFP"
+  assert_eq "chore(sync): merge origin/integration/demo into A-b|chore(sync): merge origin/feat/x into A-b" "$(sync_merges A)" "the target, then the Final base"
+  assert_contains "$(last_lanes_dir)/events.jsonl" '"refs":\["origin/integration/demo","origin/feat/x"\]' "the sync event lists the base"
+}
+test_lanes_final_base_conflict_repair() {
+  lanes_fixture fbcf integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  printf 'conflict shared.txt\nauto\npush_ref feat/x shared.txt\n' > "$SCEN/A"; printf 'mergemain\n' > "$SCEN/final-repair"
+  run_lanes start "$MFP"
+  _n="$(prompt_calls '/omega:integration repair demo')"
+  assert_eq 1 "$(printf '%s' "$_n" | grep -c .)" "one final-repair unit for the conflict"
+  [ -n "$_n" ] || _n=0
+  assert_contains "$CALLS/$_n.env" "^STUDIO_REPAIR=conflict$" "the repair knows it is a conflict"
+  assert_contains "$CALLS/$_n.fullenv" "^STUDIO_FINAL_BASE=feat/x$" "and which base to merge"
+  git -C "$P" fetch -q origin
+  assert_status 0 "the repaired head descends from origin/feat/x" -- git -C "$P" merge-base --is-ancestor origin/feat/x origin/integration/demo
+  assert_contains "$P/.studio/runs/demo/final" " green feat/x$" "green, and the record names the base"
 }
 test_lanes_final_resume_edits_pr() {
   lanes_fixture finedit integration A:-
@@ -5945,6 +5988,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_no_sync_before_repairs \
   test_lanes_final_step_once test_lanes_final_gate_reads_run_config test_lanes_merge_gate_gets_start_dir test_lanes_final_red_after_repair \
   test_lanes_final_repair_turns_green test_lanes_final_conflict test_lanes_final_resume_edits_pr \
+  test_lanes_final_base_opens_pr_into_it test_lanes_final_base_sync_uses_base test_lanes_final_base_conflict_repair \
   test_lanes_final_skipped_on_stop_or_nothing_landed test_lanes_final_stop_before_setup test_lanes_final_gate_default test_lanes_direct_progress_landing \
   test_lanes_final_dirty_unit_is_red test_lanes_final_unit_stop_pointer_invisible test_lanes_final_budget test_lanes_final_conflict_then_red test_lanes_final_gate_interrupted_not_recorded \
   test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored \
