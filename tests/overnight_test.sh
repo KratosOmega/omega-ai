@@ -1012,6 +1012,22 @@ test_overnight_config_refusals() {
   assert_contains "$RS_OUT" "'--max-budget-usd' '2.5'" "session_usd is read from config"
 }
 
+# #69 S5: stop_repairs, default 1, range 0-3, and its help line.
+test_overnight_stop_repairs_config() {
+  for bad in '"stop_repairs": 4' '"stop_repairs": "x"'; do
+    fixture srcfg "{ \"overnight\": { $bad } }"
+    refuse_case "config $bad" "stop_repairs"
+  done
+  for ok in 0 3; do
+    fixture srok "{ \"overnight\": { \"stop_repairs\": $ok } }"
+    run_start --dry-run
+    assert_eq 0 "$RS_STATUS" "stop_repairs $ok passes"
+  done
+  sh "$RUNNER" --help > "$TMP/help-sr.txt" 2>&1
+  assert_contains "$TMP/help-sr.txt" "stop_repairs  *1  *0-3" "help lists stop_repairs"
+  assert_contains "$TMP/help-sr.txt" "names no human-owned category" "and says which stops it repairs"
+}
+
 test_overnight_deny_file_required() {
   # The runner reads overnight-deny.txt beside itself: run a copy whose
   # sibling deny file holds only comments.
@@ -3944,7 +3960,7 @@ run_tests test_overnight_setup_preflight_single test_overnight_tools_after_setup
   test_overnight_tools_version_unreadable_warns test_overnight_tools_version_args test_overnight_tools_capped \
   test_overnight_tools_malformed test_overnight_tools_multiline_config test_overnight_tools_absent_unchanged \
   test_overnight_tools_check_modes test_overnight_help_required_tools test_overnight_tools_dotdot_refused \
-  test_overnight_config_refusals test_overnight_deny_file_required \
+  test_overnight_config_refusals test_overnight_stop_repairs_config test_overnight_deny_file_required \
   test_overnight_orphan_with_push_not_partial test_overnight_long_checkpoint_tail_moves \
   test_overnight_lock test_overnight_first_use_ignores \
   test_overnight_start_args test_overnight_reclaim_race test_overnight_reclaim_finds_live_lock \

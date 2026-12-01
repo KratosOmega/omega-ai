@@ -232,7 +232,7 @@ model_for() {
     T*) UNIT_MODEL="$MODEL_TASK" ;;
     final-review|check) UNIT_MODEL="$MODEL_FINAL" ;;
     finish) UNIT_MODEL="$MODEL_FINISH" ;;
-    repair|final-repair|gate-repair|sync-repair) UNIT_MODEL="$MODEL_REPAIR" ;;
+    repair|final-repair|gate-repair|sync-repair|debug-repair) UNIT_MODEL="$MODEL_REPAIR" ;;
     progress) UNIT_MODEL="$MODEL_PROGRESS" ;;
     *) say "no model for unit $1"; exit 3 ;;
   esac
@@ -519,6 +519,10 @@ Config: .studio/config.json "overnight" (defaults, ranges):
   gate_repairs         2     0-3      lanes: gate-repair units per story after a red finish gate,
                                     each followed by a fresh finish (the full gate again);
                                     0 = a red gate stops the story
+  stop_repairs         1     0-3      lanes: debug-repair units per story before a task unit's Stop:
+                                    that names no human-owned category holds (taste, scope, perm,
+                                    env, human); each is followed by the unit loop again;
+                                    0 = such a stop holds at once
   kill_grace_seconds   30    5-120    TERM-to-KILL grace
   max_lanes            0     0-8      lane processes (0 = one per chain)
   max_sessions         6     1-8      claude sessions running at once across every live run
@@ -822,6 +826,7 @@ preflight() {
   cfg task_timeouts 2 1 5 int
   cfg max_units_per_task 6 1 20 int
   cfg gate_repairs 2 0 3 int
+  cfg stop_repairs 1 0 3 int
   cfg gate_cap_factor 4 0 10 int auto
   # node_workers is a top-level key read by studio-vitest through gate-class.sh:
   # refuse here, by the same function, what it would refuse inside a unit at night.

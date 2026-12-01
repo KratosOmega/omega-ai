@@ -696,7 +696,7 @@ live_run_check() {
       awk -F'\t' -v id="$ID" '$1 == id { f = 1 } END { exit !f }' "$_lr_d/rows.tsv" || continue
     fi
     _lr_s="$(cat "$_lr_d/stories/$ID" 2>/dev/null || true)"
-    case "${_lr_s%% *}" in running|held|repair|gate-repair|sync-repair|landing) ;; *) continue ;; esac
+    case "${_lr_s%% *}" in running|held|repair|gate-repair|sync-repair|debug-repair|landing) ;; *) continue ;; esac
     if [ -n "$IN_RUN" ] && [ "$IN_STORY" = "$ID" ] && [ "$IN_RUN_DIR" = "$_lr_d" ]; then continue; fi
     echo "story $ID is in a live run — /hold it or wait for it to end" >&2
     return 1

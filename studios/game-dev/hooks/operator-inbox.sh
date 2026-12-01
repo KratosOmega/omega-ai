@@ -197,7 +197,7 @@ fi
 # story and task messages.
 record_how() {
   printf '%s\n' "    ledger at your recording point — after §0 step (c), not merely after" \
-    "    EnterWorktree; in a --land or --gate-repair unit, after entering the" \
+    "    EnterWorktree; in a --land, --gate-repair or --debug-repair unit, after entering the" \
     "    feature checkout — single-quoted, and commit it with your next ledger" \
     "    commit (push only what you would push anyway):"
 }
