@@ -1011,7 +1011,7 @@ test_skill_bootstrap_stage_line() {
 # godot_guard INPUT_JSON — run the Godot guard on a Bash call; asserts exit 0; stdout in $TMP/ap.out.
 godot_guard() {
   ptu_in Bash "$1" > "$TMP/gg.in"; _gst=0
-  sh "$GODOT_GUARD" < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
+  ( unset STUDIO_UNIT_TAG; sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
   assert_eq 0 "$_gst" "the Godot guard exits 0"
 }
 # gg_c JSON_CMD SEGMENT — JSON_CMD is refused (c); its retry is SEGMENT and
@@ -1206,6 +1206,97 @@ test_godot_guard_never_blocks_on_bad_input() {
     assert_allowed "and no decision ($raw)"
   done
 }
+# ---- #113: verdict m — a unit running the merge script (never naming it) ----
+# mg_proj NAME VALUE — a git repo "$TMP/mg NAME" whose .studio/config.json sets
+# merge_command to VALUE (JSON text); sets MQ (physical path).
+mg_proj() {
+  MQ="$TMP/mg $1"; mkdir -p "$MQ/.studio" "$MQ/.github/scripts"; ( cd "$MQ" && git init -q ) >/dev/null 2>&1
+  printf '{\n  "engine": "godot4",\n  "merge_command": "%s"\n}\n' "$2" > "$MQ/.studio/config.json"
+  MQ="$(cd "$MQ" && pwd -P)"
+}
+# mg_guard DIR JSON_CMD [TAG [START_DIR]] — the guard with cwd DIR, STUDIO_UNIT_TAG=TAG
+# when given and not -, STUDIO_START_DIR when given; exit 0 asserted; stdout
+# $TMP/ap.out, stderr $TMP/ap.err.
+mg_guard() {
+  ptu_in Bash "{\"command\":\"$2\"}" > "$TMP/gg.in"; _gst=0
+  ( cd "$1" || exit 9; unset STUDIO_UNIT_TAG STUDIO_START_DIR
+    [ "${3:--}" = - ] || { STUDIO_UNIT_TAG="$3"; export STUDIO_UNIT_TAG; }
+    [ -z "${4:-}" ] || { STUDIO_START_DIR="$4"; export STUDIO_START_DIR; }
+    sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
+  assert_eq 0 "$_gst" "the Godot guard exits 0"
+}
+# assert_m_denied MSG [SCRIPT] — an m deny naming SCRIPT (default
+# .github/scripts/merge.sh), valid JSON, quiet stderr, no Godot use line.
+assert_m_denied() {
+  assert_denied "$1"
+  assert_contains "$TMP/ap.out" "refused running the project's merge script \`${2:-.github/scripts/merge.sh}\` (merge_command) inside an overnight unit" "$1: the m sentence"
+  assert_contains "$TMP/ap.out" 'naming the script in a command, a commit message or a ledger line is allowed' "$1: says naming it is fine"
+  assert_not_contains "$TMP/ap.out" 'Run a test file' "$1: no Godot use line"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "$1: valid JSON"; else _fail "$1: valid JSON"; fi
+  assert_eq "" "$(cat "$TMP/ap.err")" "$1: nothing on stderr"
+}
+MG_VAL='.github/scripts/merge.sh <pr>'
+test_guard_merge_denied() {
+  mg_proj d "$MG_VAL"
+  for c in '.github/scripts/merge.sh 2189' 'bash .github/scripts/merge.sh 2189' 'sh -x .github/scripts/merge.sh 1' \
+           'env A=1 .github/scripts/merge.sh 1 | tail -3' '. .github/scripts/merge.sh' 'timeout 60 .github/scripts/merge.sh 1' \
+           'cd /x && \"$PWD/.github/scripts/merge.sh\" 7'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "denied in a unit: $c"
+  done
+  mg_guard "$MQ/.github/scripts" './merge.sh 2189' u1; assert_m_denied "denied from the script's dir: ./merge.sh"
+}
+test_guard_merge_allowed() {
+  mg_proj a "$MG_VAL"
+  for c in 'git add .github/scripts/merge.sh' 'git -C /w add .github/scripts/merge.sh tools/x.py' \
+           'git commit -m \"KAN-1961: merge.sh tsc step runs at the build heap\"' 'bash -n .github/scripts/merge.sh' \
+           'cat .github/scripts/merge.sh' 'grep -n x .github/scripts/merge.sh' 'sed -n 855,872p .github/scripts/merge.sh' \
+           'studio-state ledger \"Repair: land — merge.sh refused #2189 at tsc\"' \
+           'studio-state ledger \"Stop: T1 commit refused — git add .github/scripts/merge.sh\"' 'echo merge.sh' 'vim .github/scripts/merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "allowed in a unit: $c"
+  done
+}
+test_guard_merge_shell_forms() {
+  mg_proj s "$MG_VAL"
+  mg_guard "$MQ" 'bash -o pipefail .github/scripts/merge.sh 1' u1; assert_m_denied "-o takes its word"
+  mg_guard "$MQ" 'bash -- .github/scripts/merge.sh 1' u1; assert_m_denied "-- ends the options"
+  for c in "sh -c '.github/scripts/merge.sh 1'" "bash -lc 'echo x'" 'bash -n -x .github/scripts/merge.sh' 'bash -xn .github/scripts/merge.sh' \
+           'source ./other.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "not m: $c"
+  done
+  mg_guard "$MQ" 'Godot --import . ; .github/scripts/merge.sh 1' u1
+  assert_denied "Godot c and m in one call"
+  assert_contains "$TMP/ap.out" 'Run it as: studio-gate godot -- Godot --import \.\\ngame-dev: refused running the project' "c first, then m"
+  assert_contains "$TMP/ap.out" 'Run a test file' "the use line follows when a Godot verdict is there"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "c+m: valid JSON"; else _fail "c+m: valid JSON"; fi
+}
+test_guard_merge_scope_and_fail_open() {
+  mg_proj f "$MG_VAL"
+  mg_guard "$MQ" '.github/scripts/merge.sh 1'; assert_allowed "outside a unit (no STUDIO_UNIT_TAG) a person may run it"
+  assert_eq "" "$(cat "$TMP/ap.err")" "and nothing on stderr"
+  mkdir -p "$TMP/mg plain"; ( cd "$TMP/mg plain" && git init -q ) >/dev/null 2>&1
+  mg_guard "$TMP/mg plain" '.github/scripts/merge.sh 1' u1 "$MQ"; assert_m_denied "a configless tree reads STUDIO_START_DIR's"
+  ( cd "$MQ" && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m i && git worktree add -q --detach "$TMP/mg wt" ) >/dev/null 2>&1
+  mg_guard "$TMP/mg wt" '.github/scripts/merge.sh 1' u1; assert_m_denied "a linked worktree without one reads the main worktree's"
+  mkdir -p "$TMP/mg nogit/.studio"; cp "$MQ/.studio/config.json" "$TMP/mg nogit/.studio/"
+  mg_guard "$TMP/mg nogit" '.github/scripts/merge.sh 1' u1; assert_allowed "outside git with no START: nothing read"
+  mg_proj none x; printf '{"engine":"godot4"}\n' > "$MQ/.studio/config.json"
+  mg_guard "$MQ" '.github/scripts/merge.sh 1' u1; assert_allowed "no merge_command: nothing guarded"
+  mg_proj ro "$MG_VAL"; chmod 000 "$MQ/.studio/config.json"
+  mg_guard "$MQ" '.github/scripts/merge.sh 1' u1; assert_allowed "an unreadable config: allowed"
+  assert_eq "" "$(cat "$TMP/ap.err")" "quietly"
+  chmod 644 "$MQ/.studio/config.json"
+  mg_guard "$MQ" 'Godot --headless --path .' u1; assert_denied "the Godot verdicts still work in a unit"
+}
+test_guard_merge_unsafe_value() {
+  mg_proj u1 './x$y.sh <pr>'
+  mg_guard "$MQ" './x$y.sh 1' u1; assert_allowed "a \$ in the script: unguarded (fail open)"
+  mg_guard "$MQ" 'Godot --import . ; ./x$y.sh 1' u1; assert_denied "a Godot call beside it is still refused"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "valid JSON beside an unsafe value"; else _fail "valid JSON beside an unsafe value"; fi
+  mg_proj u2 "'./q.sh' <pr>"
+  mg_guard "$MQ" './q.sh 1' u1; assert_m_denied "single quotes around the word are removed" ./q.sh
+  mg_proj u3 'sh -e scripts/m.sh <pr>'
+  mg_guard "$MQ" 'scripts/m.sh 1' u1; assert_m_denied "a sh-wrapped value guards its script" scripts/m.sh
+}
 
 WT_GUARD="$STUDIO_DIR/hooks/worktree-guard.sh"
 STATE_BIN_H="$STUDIO_DIR/bin/studio-state"
@@ -1373,6 +1464,7 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_worktree_guard_registered test_worktree_guard_denies_bare_calls_in_story test_worktree_guard_names_the_story_worktree test_worktree_guard_off_outside_stories test_godot_guard_registered test_godot_guard_denies_headless_boot test_godot_guard_denies_hand_built_gut \
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \

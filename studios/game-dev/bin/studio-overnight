@@ -172,16 +172,15 @@ cfg_nobs() {
 # sub_escape TEXT — TEXT safe as a sed replacement with the | delimiter.
 sub_escape() { printf '%s' "$1" | sed 's/[\\&|]/\\&/g'; }
 # deny_rules — the deny file's rules, one per line: comments and blanks
-# dropped, {default_branch} and {merge_basename} expanded; a line needing an
-# empty {default_branch} or {merge_basename} is dropped.
+# dropped, {default_branch} expanded; a line needing an empty
+# {default_branch} is dropped.
 deny_rules() {
-  _db="$(sub_escape "${DEFAULT_BRANCH:-}")"; _mb="$(sub_escape "${MERGE_BASENAME:-}")"
+  _db="$(sub_escape "${DEFAULT_BRANCH:-}")"
   while IFS= read -r _r || [ -n "$_r" ]; do
     _r="$(printf '%s' "$_r" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
     case "$_r" in ''|'#'*) continue ;; esac
     case "$_r" in *'{default_branch}'*) [ -n "${DEFAULT_BRANCH:-}" ] || continue ;; esac
-    case "$_r" in *'{merge_basename}'*) [ -n "${MERGE_BASENAME:-}" ] || continue ;; esac
-    printf '%s\n' "$_r" | sed "s|{default_branch}|$_db|g; s|{merge_basename}|$_mb|g"
+    printf '%s\n' "$_r" | sed "s|{default_branch}|$_db|g"
   done < "$DENY_FILE"
 }
 # allow_rules — #66 R3: the allow file's rules, one per line (comments and
@@ -210,16 +209,9 @@ cmd_deny_rules() {
   [ -n "$_dw" ] || _dw="$(cd "$_dd" && pwd -P)"
   DEFAULT_BRANCH="$(git -C "$_dw" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" || DEFAULT_BRANCH=""
   DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
-  CONFIG="$_dw/.studio/config.json"
-  MERGE_COMMAND=""; cfg_str merge_command '' '.*'
-  MERGE_BASENAME=""
-  [ -z "$MERGE_COMMAND" ] || MERGE_BASENAME="$(basename "${MERGE_COMMAND%% *}")"
   _live="$(grep -Ev '^[[:space:]]*#' "$DENY_FILE")"
   if [ -z "$DEFAULT_BRANCH" ] && printf '%s\n' "$_live" | grep -q '{default_branch}'; then
     say "deny-rules: no origin/HEAD in $_dw — rules using {default_branch} dropped"
-  fi
-  if [ -z "$MERGE_BASENAME" ] && printf '%s\n' "$_live" | grep -q '{merge_basename}'; then
-    say "deny-rules: no merge_command in $CONFIG — rules using {merge_basename} dropped"
   fi
   deny_rules
   exit 0
@@ -566,7 +558,8 @@ Top level of config.json: "required_tools" — the tools a run needs (#95):
   String values only, no backslash; a malformed key is a refusal.
 
 Deny rules: $DENY_FILE
-  one --disallowedTools rule per line.
+  one --disallowedTools rule per line. A unit may not run merge_command's script
+  (the godot-guard hook refuses it); naming the script in a command is allowed.
 
 Allow rules: $ALLOW_FILE
   one --allowedTools rule per line: studio-test, studio-run, studio-vitest, studio-tsc,
@@ -795,15 +788,11 @@ preflight() {
   cfg_nobs worktree_setup
   cfg_nobs gate_command
   cfg worktree_setup_minutes 20 1 120 int
-  MERGE_BASENAME=""
   if [ -n "${MERGE_COMMAND:-}" ]; then
     _w="${MERGE_COMMAND%% *}"
     case "$MERGE_COMMAND" in *'<pr>'*) ;; *) refuse "config merge_command: must contain <pr>, got $MERGE_COMMAND" ;; esac
-    if [ -f "$START_DIR/$_w" ] && [ -x "$START_DIR/$_w" ]; then
-      MERGE_BASENAME="$(basename "$_w")"
-    else
-      refuse "config merge_command: first word $_w is not an executable file under $START_DIR"
-    fi
+    [ -f "$START_DIR/$_w" ] && [ -x "$START_DIR/$_w" ] \
+      || refuse "config merge_command: first word $_w is not an executable file under $START_DIR"
   fi
   cfg session_minutes 90 10 480 int
   [ -z "${SESSION_MINUTES:-}" ] || SESSION_MINUTES="$(printf '%s\n' "$SESSION_MINUTES" | awk '{ print $1 + 0 }')"

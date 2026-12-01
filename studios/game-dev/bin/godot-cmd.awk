@@ -1,7 +1,7 @@
 # godot-cmd.awk — the game-dev studio's Godot command detector, shared by
 # hooks/godot-guard.sh (#59 R4, #66 R1) and studio-brief (#66 R4). Data, not
 # a command: run it as
-#   LC_ALL=C awk -v mode=json|md [-v out=rows|hook|rewrite] [-v nonl=1] -f godot-cmd.awk [FILE]
+#   LC_ALL=C awk -v mode=json|md [-v out=rows|hook|rewrite] [-v nonl=1] [-v ms=SCRIPT] -f godot-cmd.awk [FILE]
 # LC_ALL=C makes length/substr count bytes under every awk (macOS awk always
 # does; gawk does only in the C locale).
 #
@@ -30,8 +30,19 @@
 #   a  else --headless, --path or --path=… and none of -s, --script,
 #      --import, -e, --editor, --export*, --version, --doctool, --quit,
 #      --quit-after, --help, -h anywhere (a headless boot never exits).
+# json mode with ms (the project's merge script, set by the hook only inside
+# an overnight unit, #113) also gives, before the Godot checks:
+#   m  the first word (after the same skip) has ms's basename; or it is . or
+#      source and the next word has; or it is sh, bash, zsh or dash (any
+#      path), no single-dash option cluster holds c (a command string) or n
+#      (a syntax check), and the first word after its options has. Options
+#      are the words starting - or + up to the first other word (-- ends
+#      them; an -o or +o cluster takes the next word). Every other first word
+#      is never m: git add, git commit -m, cat, grep, bash -n, studio-state
+#      ledger may name the script.
 # A refused simple command's segment is its source text from the Godot word
-# to its last word (assignments and wrappers dropped, quoting kept).
+# (m: the first word) to its last word (assignments and wrappers dropped,
+# quoting kept).
 #
 # Output:
 #   out=rows (default)  <line>\t<verdict>\t<segment> per refused simple
@@ -39,7 +50,7 @@
 #                       segment starts; a newline inside a segment prints as a
 #                       space, md: a \ continuation as the shell joins it).
 #                       Nothing when clean.
-#   out=hook (json)     line 1: the verdicts present, in the order b c a
+#   out=hook (json)     line 1: the verdicts present, in the order b c m a
 #                       (e.g. "ca"); line 2: the first c segment cut to 400
 #                       bytes on a UTF-8 boundary ("…" appended when cut),
 #                       then JSON-escaped (empty when there is no c).
@@ -53,6 +64,7 @@ BEGIN {
   for (i = 1; i < 32; i++) CTL[sprintf("%c", i)] = sprintf("\\u%04x", i)
   CTL["\n"] = "\\n"; CTL["\t"] = "\\t"; CTL["\r"] = "\\r"
   NL = 0; NS = 0
+  MB = ms; sub(/.*\//, "", MB)
 }
 { L[++NL] = $0 }
 END {
@@ -79,7 +91,7 @@ function json_main(   s, i, re, raw, cmd) {
   if (!match(s, re)) return
   raw = substr(s, RSTART, RLENGTH); sub(/^"command"[ \t]*:[ \t]*"/, "", raw); raw = substr(raw, 1, length(raw) - 1)
   cmd = unesc(raw)
-  if (tolower(cmd) !~ /godot/) return
+  if (tolower(cmd) !~ /godot/ && (MB == "" || !index(cmd, MB))) return
   parse(cmd, 1, 1)
   if (out == "hook") emit_hook(); else emit_rows()
 }
@@ -231,6 +243,7 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, pre) {
     break
   }
   if (i > nw) return
+  if (mode == "json" && MB != "" && is_m(i)) { add_seg("m", i); return }
   b = w[i]; sub(/.*\//, "", b); b = tolower(b)
   if (b !~ /^godot/ && w[i] !~ /^\$\{?(GODOT|GODOT_PATH|GODOT_BIN)\}?$/) return
   hp = 0; ok = 0; cc = 0; dd = 0; v = ""
@@ -245,6 +258,28 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, pre) {
   if (v == "" && cc) v = "c"
   if (v == "" && hp && !ok) v = "a"
   if (v == "") return
+  add_seg(v, i)
+}
+# bn X — X's basename. is_m I — 1 when the simple command from word I runs
+# the merge script (verdict m; see the header).
+function bn(x) { sub(/.*\//, "", x); return x }
+function is_m(i,   b, j, t) {
+  b = bn(w[i])
+  if (b == MB) return 1
+  if (b == "." || b == "source") return i < nw && bn(w[i + 1]) == MB
+  if (b != "sh" && b != "bash" && b != "zsh" && b != "dash") return 0
+  for (j = i + 1; j <= nw; j++) {
+    t = w[j]
+    if (t == "--") { j++; break }
+    if (t !~ /^[-+]./) break
+    if (t ~ /^-[^-]*[cn]/) return 0
+    if (t ~ /^[-+][^-]*o$/) j++
+  }
+  return j <= nw && bn(w[j]) == MB
+}
+# add_seg V I — record verdict V for the simple command from word I: its
+# segment, line and column.
+function add_seg(v, i,   pre) {
   NS++; SV[NS] = v
   ST[NS] = substr(CSRC, wsp[i], wep[nw] - wsp[i] + 1)
   # The segment's line and its column on that line (after the last newline
@@ -263,15 +298,16 @@ function emit_rows(   j, s) {
     gsub(/[\n\r]/, " ", s); print SL[j] "\t" SV[j] "\t" s
   }
 }
-function emit_hook(   j, hb, hc, ha, seg) {
-  hb = 0; hc = 0; ha = 0; seg = ""
+function emit_hook(   j, hb, hc, hm, ha, seg) {
+  hb = 0; hc = 0; hm = 0; ha = 0; seg = ""
   for (j = 1; j <= NS; j++) {
     if (SV[j] == "b") hb = 1
     else if (SV[j] == "a") ha = 1
+    else if (SV[j] == "m") hm = 1
     else if (!hc) { hc = 1; seg = ST[j] }
   }
-  if (!(hb || hc || ha)) return
-  print (hb ? "b" : "") (hc ? "c" : "") (ha ? "a" : "")
+  if (!(hb || hc || hm || ha)) return
+  print (hb ? "b" : "") (hc ? "c" : "") (hm ? "m" : "") (ha ? "a" : "")
   print jesc(cut(seg, 400))
 }
 # cut S N — S cut to N bytes, backing off to a UTF-8 character boundary, "…" appended when cut.

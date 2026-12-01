@@ -731,7 +731,8 @@ test_help_lists_new_keys() {
   done
   # node_workers and node_dir are top-level keys (AC15): under the top-level note, not the overnight block.
   sed -n '/^Config: /,/^A value present but out of range/p' "$TMP/help2.txt" > "$TMP/help-ov.txt"
-  sed -n '/^Top level of config.json/,/^Deny rules/p' "$TMP/help2.txt" > "$TMP/help-top.txt"
+  # #109: the range's end line, `Deny rules: <absolute path>`, is not config help; its width is the checkout's path.
+  sed -n '/^Top level of config.json/,/^Deny rules/p' "$TMP/help2.txt" | grep -v '^Deny rules:' > "$TMP/help-top.txt"
   assert_not_contains "$TMP/help-ov.txt" "node_workers" "node_workers is not in the overnight block"
   assert_not_contains "$TMP/help-ov.txt" "node_dir" "node_dir is not in the overnight block"
   assert_contains "$TMP/help-top.txt" "node_workers  *auto  *auto|1-32" "node_workers is in the top-level block"
@@ -1126,7 +1127,7 @@ test_overnight_launch_argv() {
   assert_contains "$a" "^Bash(git push --force:\*)\$" "a deny rule with spaces is one element"
   assert_eq "--model" "$(sed -n 3p "$a")" "--model is element 3 (D6)"
   assert_eq "sonnet" "$(sed -n 4p "$a")" "task units default to model_task"
-  grep -v '^#' "$deny" | grep . | grep -v '{merge_basename}' | sed 's/{default_branch}/main/g' > "$TMP/rules.txt"
+  grep -v '^#' "$deny" | grep . | sed 's/{default_branch}/main/g' > "$TMP/rules.txt"
   R="$(grep -c . "$TMP/rules.txt")"
   assert_eq "$(printf -- '--disallowedTools\n'; cat "$TMP/rules.txt")" \
     "$(tail -n "$((R + 1))" "$a")" "--disallowedTools is the last option, followed by every rule in file order"
@@ -1935,14 +1936,26 @@ test_overnight_default_branch_required() {
   assert_eq 2 "$RS_STATUS" "no origin/HEAD is a refusal"
   assert_contains "$RS_ERR" "origin/HEAD is not set" "the refusal says how to fix it"
 }
+# #113: running the merge script is refused (the godot-guard hook's verdict m,
+# in a unit); naming it never is: no deny rule matches a mention.
 test_overnight_deny_merge_basename() {
   fixture denymb '{"merge_command": "scripts/merge.sh <pr>"}'
   mkdir -p "$P/scripts"; printf '#!/bin/sh\n' > "$P/scripts/merge.sh"; chmod +x "$P/scripts/merge.sh"
   ( cd "$P" && git add -A && git -c user.name=t -c user.email=t@t commit -q -m m ) >/dev/null 2>&1
   run_start --dry-run
   assert_eq 0 "$RS_STATUS" "a valid merge_command passes"
-  assert_contains "$RS_OUT" "'Bash(\*merge.sh\*)'" "the merge program is denied by basename"
+  assert_not_contains "$RS_OUT" "merge\.sh\*)'" "no deny rule names the merge script"
+  assert_not_contains "$RS_OUT" "'Bash(\*" "no deny rule starts with * (a ledger line is never refused by a rule)"
   assert_contains "$RS_OUT" "'Bash(gh api \*pulls/\*/merge\*)'" "the merge endpoint is denied"
+  for c in 'scripts/merge.sh 2189' 'git add scripts/merge.sh' 'git commit -m \"fix merge.sh\"' 'bash -n scripts/merge.sh' \
+           'studio-state ledger \"Stop: merge.sh x\"'; do
+    printf '{"tool_name":"Bash","tool_input":{"command":"%s"}}' "$c" > "$TMP/mb.in"
+    ( cd "$P" && STUDIO_UNIT_TAG=t sh "$REPO_ROOT/studios/game-dev/hooks/godot-guard.sh" ) < "$TMP/mb.in" > "$TMP/mb.out" 2>&1
+    case "$c" in
+      'scripts/merge.sh 2189') assert_contains "$TMP/mb.out" '"permissionDecision":"deny"' "a unit running the merge script is refused" ;;
+      *) assert_eq "" "$(cat "$TMP/mb.out")" "a unit may name it: $c" ;;
+    esac
+  done
 }
 # dr DIR [ARGS] — deny-rules from DIR; stdout dr.out, stderr dr.err, exit DR_STATUS.
 dr() {
@@ -1956,7 +1969,7 @@ test_overnight_deny_rules_basic() {
   assert_eq 0 "$DR_STATUS" "deny-rules exits 0 in a project"
   assert_eq "$(grep -Evc '^[[:space:]]*(#|$)' "$DENY_SRC")" "$(grep -c . "$TMP/dr.out")" "every rule printed once"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "{default_branch} expanded from origin/HEAD"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "{merge_basename} is the first word's basename"
+  assert_not_contains "$TMP/dr.out" 'merge\.sh' "no rule names the merge script (#113: the guard hook refuses a run)"
   assert_not_contains "$TMP/dr.out" '{' "no placeholder left"
   assert_eq "" "$(cat "$TMP/dr.err")" "no notes when both values exist"
 }
@@ -1966,30 +1979,25 @@ test_overnight_deny_rules_no_origin_head() {
   assert_eq 0 "$DR_STATUS" "no origin/HEAD still exits 0"
   assert_not_contains "$TMP/dr.out" 'git push \* {default_branch}' "no raw placeholder"
   assert_not_contains "$TMP/dr.out" '^Bash(git push \* )$' "no rule with an empty branch"
-  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -v '{default_branch}' | grep -vc '{merge_basename}')" \
+  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -vc '{default_branch}')" \
     "$(grep -c . "$TMP/dr.out")" "only placeholder-free rules remain"
   assert_contains "$TMP/dr.err" 'deny-rules: no origin/HEAD in .* rules using {default_branch} dropped' "one note for {default_branch}"
-  assert_contains "$TMP/dr.err" 'rules using {merge_basename} dropped' "one note for {merge_basename}"
-  assert_eq 2 "$(grep -c . "$TMP/dr.err")" "exactly one note per dropped placeholder"
+  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "exactly one note"
 }
-test_overnight_deny_rules_merge_basename() {
+test_overnight_deny_rules_no_merge_command() {
   fixture drm
   dr "$P"
   assert_eq 0 "$DR_STATUS" "no merge_command still exits 0"
-  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -vc '{merge_basename}')" \
-    "$(grep -c . "$TMP/dr.out")" "only the {merge_basename} rule is dropped"
-  assert_contains "$TMP/dr.err" 'no merge_command in .*config.json .* rules using {merge_basename} dropped' "one note naming the config"
-  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "no {default_branch} note when origin/HEAD is set"
+  assert_eq "$(grep -Evc '^[[:space:]]*(#|$)' "$DENY_SRC")" "$(grep -c . "$TMP/dr.out")" "every rule printed: none depends on merge_command"
+  assert_eq "" "$(cat "$TMP/dr.err")" "no note"
 }
 test_overnight_deny_rules_dir() {
   fixture drd '{"merge_command": "scripts/merge.sh <pr>"}'; mkdir -p "$TMP/elsewhere"
   dr "$TMP/elsewhere" --dir "$P"
   assert_eq 0 "$DR_STATUS" "--dir works from another directory"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "values come from --dir, not the cwd"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "merge_command read from the work root's config"
   dr "$TMP/elsewhere" --dir="$P/docs"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "--dir=PATH form, a subdirectory resolves to the work root"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "merge_command read from the work root's config"
 }
 test_overnight_deny_rules_outside_git() {
   mkdir -p "$TMP/plain"
@@ -3938,7 +3946,7 @@ run_tests test_overnight_setup_preflight_single test_overnight_tools_after_setup
   test_overnight_models_by_unit test_overnight_check_unit test_overnight_adopt_config_refusals test_overnight_config_refusals_v2 \
   test_overnight_default_branch_required test_overnight_deny_merge_basename \
   test_overnight_run_usd_default_uncapped \
-  test_overnight_deny_rules_basic test_overnight_deny_rules_no_origin_head test_overnight_deny_rules_merge_basename \
+  test_overnight_deny_rules_basic test_overnight_deny_rules_no_origin_head test_overnight_deny_rules_no_merge_command \
   test_overnight_deny_rules_dir test_overnight_deny_rules_outside_git test_overnight_deny_rules_empty_file \
   test_overnight_deny_rules_usage test_overnight_deny_rules_match_launch \
   test_overnight_origin_written test_overnight_origin_absent_without_variable test_overnight_origin_refused \

@@ -8,31 +8,86 @@
 #       and auto mode may deny it and then every later Bash call (phoenix
 #       kan-1496 T1, 2026-10-09);
 #   (a) a raw headless boot (--path/--headless with no exiting option).
+# Inside an overnight unit (STUDIO_UNIT_TAG set; the runner exports it for
+# every unit session) it also refuses
+#   (m) a run of the project's merge script (merge_command's, #113): the
+#       runner lands the story itself. Only a run: naming the script (git
+#       add, a commit message, a ledger line, bash -n, cat) is allowed.
 # The detector is ../bin/godot-cmd.awk (shared with studio-brief); this file
 # builds the message: one sentence per verdict present, in the order b, c,
-# a, then the use line. The c sentence names the retry,
-# `studio-gate godot -- <segment>`, the segment cut and JSON-escaped by the
-# detector, so the output is always valid JSON.
+# m, a, then the use line when b, c or a is there. The c sentence names the
+# retry, `studio-gate godot -- <segment>`, the segment cut and JSON-escaped
+# by the detector, so the output is always valid JSON.
 #
-# Exit 0 on every path and print nothing to allow: a parse problem, or a
-# missing detector, never blocks a call. No jq, no python, no lib/.
+# Exit 0 on every path and print nothing to allow: a parse problem, a
+# missing detector or an unreadable config never blocks a call. No jq, no
+# python, no lib/.
 trap 'exit 0' EXIT
 det="$(dirname "$0")/../bin/godot-cmd.awk"
 [ -f "$det" ] || exit 0
 input="$(cat 2>/dev/null || true)"
 [ -n "${input:-}" ] || exit 0
-out="$(printf '%s' "$input" | LC_ALL=C awk -v mode=json -v out=hook -f "$det" 2>/dev/null)" || exit 0
+
+# cfg_files — CF: the readable .studio/config.json files a key is looked up
+# in, one per line, in order: the git top level's, $STUDIO_START_DIR's, the
+# main worktree's (studio-setup's order). One git rev-parse; outside git only
+# $STUDIO_START_DIR's.
+cfg_files() {
+  CF=""; _cf_t=""; _cf_c=""
+  if _cf_r="$(git rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>/dev/null)"; then
+    _cf_t="${_cf_r%%
+*}"; _cf_c="${_cf_r#*
+}"; _cf_c="${_cf_c%/*}"
+  fi
+  for _cf_d in "$_cf_t" "${STUDIO_START_DIR:-}" "$_cf_c"; do
+    [ -n "$_cf_d" ] && [ -r "$_cf_d/.studio/config.json" ] || continue
+    CF="$CF$_cf_d/.studio/config.json
+"
+  done
+}
+# cfg_script KEY — the script KEY's command line runs: the first non-empty
+# "KEY": "…" string of the CF files (first match), its first word, or, after
+# sh|bash|zsh|dash|env|exec, the first later word that is not an option or
+# an assignment; one pair of single quotes removed. Nothing when unset, or
+# when the word holds a character outside A-Za-z0-9._/+- (fail open; it is
+# passed to awk -v and into JSON). S3 reads gate_command through it too.
+cfg_script() {
+  _cs_v=""
+  while IFS= read -r _cs_f; do
+    [ -n "$_cs_f" ] || continue
+    _cs_v="$(sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_cs_f" 2>/dev/null | head -n 1)"
+    [ -z "$_cs_v" ] || break
+  done <<EOF
+$CF
+EOF
+  set -f; set -- $_cs_v; set +f
+  case "${1:-}" in
+    sh|bash|zsh|dash|env|exec|*/sh|*/bash|*/zsh|*/dash|*/env)
+      shift; while [ "$#" -gt 0 ]; do case "$1" in -*|*=*) shift ;; *) break ;; esac; done ;;
+  esac
+  _cs_w="${1:-}"
+  case "$_cs_w" in \'*\') _cs_w="${_cs_w#\'}"; _cs_w="${_cs_w%\'}" ;; esac
+  case "$_cs_w" in ''|*[!A-Za-z0-9._/+-]*) return 0 ;; esac
+  printf '%s\n' "$_cs_w"
+}
+
+M=""
+if [ -n "${STUDIO_UNIT_TAG:-}" ]; then cfg_files; M="$(cfg_script merge_command)"; fi
+out="$(printf '%s' "$input" | LC_ALL=C awk -v mode=json -v out=hook -v ms="$M" -f "$det" 2>/dev/null)" || exit 0
 [ -n "$out" ] || exit 0
 cls="$(printf '%s\n' "$out" | sed -n 1p)"
 seg="$(printf '%s\n' "$out" | sed -n 2p)"
 _b="game-dev: refused a hand-built GUT run (gut_cmdln): it skips the gate lock that keeps Godot runs one at a time across lanes, and without -gdir= it runs the whole suite."
 _c="game-dev: refused an unwrapped Godot script/import run: outside the gate it skips the lock, the run cap and gate.times, and auto mode may deny it and every later Bash call. Run it as: studio-gate godot -- $seg"
+_m="game-dev: refused running the project's merge script \`$M\` (merge_command) inside an overnight unit: the runner lands the story itself once the unit ends. Commit and push the work and record the rest with studio-state ledger; naming the script in a command, a commit message or a ledger line is allowed."
 _a="game-dev: refused a raw headless Godot command (--path or --headless without -s, --import, --export, --version or --quit): it boots the main scene and never exits."
 _use="Run a test file with studio-test --file <tests/unit/x.gd> (repeatable), the suite with studio-test, the game with studio-run."
 msg=""
 case "$cls" in *b*) msg="$_b" ;; esac
 case "$cls" in *c*) msg="${msg:+$msg\\n}$_c" ;; esac
+case "$cls" in *m*) [ -z "$M" ] || msg="${msg:+$msg\\n}$_m" ;; esac
 case "$cls" in *a*) msg="${msg:+$msg\\n}$_a" ;; esac
 [ -n "$msg" ] || exit 0
-printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$msg\\n$_use"
+case "$cls" in *[bca]*) msg="$msg\\n$_use" ;; esac
+printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$msg"
 exit 0
