@@ -1046,6 +1046,12 @@ test_machine_dir_read_only_fails_open() {
   lanes_bg r "$LR" -- sh "$LANES_GATE" studio-run -- sh -c 'exec sh "$0"' "$LANES_STUB"
   assert_eq 0 "$(lanes_done r)" "a light entry that cannot be written never hangs a gate"
   assert_contains "$TMP/err.r" '^gate: machine dir .*/lightfile-machine cannot be written — running without a machine slot$' "one line says so"
+  # Round 3: a read-only dir holding a dead owner's mutex link never spins.
+  _rl="$TMP/ro-link-machine"; mkdir -p "$_rl/heavy"; ln -s 999999 "$_rl/heavy.mutex"; chmod 555 "$_rl"; STUDIO_MACHINE_DIR="$_rl"
+  lanes_go u2; lanes_suite u2 "$LR"
+  assert_eq 0 "$(lanes_done u2)" "a read-only dir with a leftover mutex link never hangs a gate"
+  assert_contains "$TMP/err.u2" '^gate: machine dir .*/ro-link-machine cannot be written — running without a machine slot$' "one line says so"
+  chmod 755 "$_rl"
 }
 # 5: first come, first served — a want holds back only runs that began waiting after it.
 test_machine_want_first_come_first_served() {
@@ -1084,6 +1090,65 @@ test_machine_nested_windowed_says_so() {
   assert_eq "windowed:nested" "$(gt_row "$PC/.studio/gate.times" probe | awk '{ print $6 }')" "its row is marked nested"
 }
 
+# Review round 3 (#115).
+# 1: under contention for the machine mutex (0.1 s polls, many waiters) no gate
+# reads a vanished link or slot dir as "cannot be written" and fails open.
+test_machine_contention_never_fails_open() {
+  lanes_repo cta; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_suite h "$PA"; lanes_wait_mark '^s h '
+  for _k in 1 2 3 4 5 6; do
+    lanes_repo "ct$_k"; lanes_heavy "$LR" 1; lanes_go "w$_k"; lanes_suite "w$_k" "$LR"
+  done
+  lanes_repo ctw1; lanes_go W1; lanes_win W1 "$LR"
+  lanes_repo ctw2; lanes_go W2; lanes_win W2 "$LR"
+  for _k in 1 2 3 4 5 6; do lanes_wait_err "w$_k" 'waiting for a machine slot'; done
+  lanes_wait_err W1 'windowed: waiting'; lanes_wait_err W2 'windowed: waiting'
+  next_second; next_second   # let them contend for the mutex for a while
+  assert_eq 0 "$(awk '$1 == "s" && $2 != "h" { n++ } END { print n + 0 }' "$LANES_MARKS")" "nobody ran inside the holder's run"
+  lanes_go h
+  for _t in h w1 w2 w3 w4 w5 w6 W1 W2; do assert_eq 0 "$(lanes_done "$_t")" "$_t exits 0"; done
+  _open=0; _over=0
+  for _t in w1 w2 w3 w4 w5 w6 W1 W2; do
+    ! grep -q 'cannot be written' "$TMP/err.$_t" || _open=$((_open + 1))
+    for _u in h w1 w2 w3 w4 w5 w6 W1 W2; do
+      [ "$_t" = "$_u" ] || [ "$(lanes_overlap "$_t" "$_u")" = no ] || _over=$((_over + 1))
+    done
+  done
+  assert_eq 0 "$_open" "no waiter printed a false 'cannot be written'"
+  assert_eq 0 "$_over" "heavy_slots 1, and windows: no two runs ever overlapped"
+}
+# 2: an exclusive caller waiting for the machine keeps its project reservation (D5):
+# a later shareable caller in its project never overtakes it.
+test_machine_exclusive_keeps_reservation() {
+  lanes_repo era; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo erx; PX="$LR"; lanes_heavy "$PX" 1
+  lanes_suite h "$PA"; lanes_wait_mark '^s h '
+  lanes_go X; lanes_x X "$PX"; lanes_wait_err X 'waiting for a machine slot'
+  next_second
+  lanes_go Y; lanes_suite Y "$PX"
+  lanes_wait_err Y 'waiting for'
+  assert_eq 0 "$(starts Y)" "the later shareable caller waits"
+  lanes_go h
+  assert_eq "0 0 0" "$(lanes_done h) $(lanes_done X) $(lanes_done Y)" "all exit 0"
+  assert_eq "h X Y" "$(awk '$1 == "s" { printf "%s%s", s, $2; s = " " }' "$LANES_MARKS")" "the waiting exclusive caller runs before the later one"
+}
+# 4: a machine mutex held by a stuck owner never keeps the project lane: after a
+# few seconds the waiter gives the lane back, so a nested gate in its project runs.
+test_machine_stuck_mutex_frees_the_lane() {
+  lanes_repo sm; P="$LR"
+  sh -c 'sleep 30; :' studio-gate >/dev/null 2>&1 & _fp=$!
+  mkdir -p "$STUDIO_MACHINE_DIR/heavy/0"; printf '%s\n' "$_fp" > "$STUDIO_MACHINE_DIR/heavy/0/pid"
+  ln -s "$_fp" "$STUDIO_MACHINE_DIR/heavy.mutex"
+  lanes_go X; lanes_x X "$P"
+  lanes_wait_err X "waiting for the machine's mutex"
+  assert_contains "$TMP/err.X" "^gate: waiting for the machine's mutex (pid $_fp) — the project lane is free meanwhile\$" "one line names the stuck owner"
+  lanes_go Z
+  lanes_bg Z "$P" -- env STUDIO_GATE_MACH_HELD="$_fp" sh "$LANES_GATE" z -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  assert_eq 0 "$(lanes_done Z)" "a gate nested under the stuck owner's slot gets the project lane"
+  kill "$_fp" 2>/dev/null; wait "$_fp" 2>/dev/null
+  assert_eq 0 "$(lanes_done X)" "once the owner is gone the waiter runs"
+}
+
 TESTS_EXCLUSIVE="test_lanes_waiting_messages test_lanes_signal_after_command_keeps_rc \
   test_lanes_short_cap_reruns_in_main test_lanes_short_cap_under_run_cap_is_124 test_lanes_short_cap_term_ignorer \
   test_lanes_late_signal_no_rerun_line test_lanes_short_cap_equal_run_cap_is_124 test_gate_learned_cap_fires \
@@ -1115,6 +1180,7 @@ test_machine_two_projects_share_one_slot() {
   assert_eq 1 "$([ "$(wait_col "$PB" studio-test)" -ge 1 ] && echo 1 || echo 0)" "b's row counts the slot wait in wait s"
   assert_eq "" "$(slots)" "every slot is given back"
   assert_eq "" "$(ls -A "$PB/.studio/gate.slotwait" 2>/dev/null)" "the slotwait entry is gone (the shared dir stays)"
+  assert_eq "" "$(ls "$PA"/.studio/gate.run.* "$PB"/.studio/gate.run.* 2>/dev/null)" "no run marker is left after a normal exit"
 }
 
 test_machine_two_heavy_slots_run_together() {
@@ -1163,12 +1229,19 @@ test_machine_dead_holder_reclaimed() {
   printf '%s\n' "$_np" > "$STUDIO_MACHINE_DIR/heavy/1/pid"
   printf '1 probe /x\n' > "$STUDIO_MACHINE_DIR/heavy.wantw/999998"
   mkdir -p "$LR/.studio/gate.slotwait"; printf '1 studio-test u\n' > "$LR/.studio/gate.slotwait/999997"
+  # Round 3: a mutex whose owner pid is live but no studio-gate (a reused pid), and a
+  # run marker a SIGKILLed gate left, are stale too.
+  ln -s "$_np" "$STUDIO_MACHINE_DIR/heavy.mutex"
+  : > "$LR/.studio/gate.run.999996"
   lanes_go s; lanes_suite s "$LR"
-  assert_eq 0 "$(lanes_done s)" "a dead, a non-gate and a pidless holder and a dead want do not block"
+  assert_eq 0 "$(lanes_done s)" "a dead, a non-gate and a pidless holder, a dead want and a reused-pid mutex do not block"
   assert_not_contains "$TMP/err.s" 'machine slot' "it never waited"
+  assert_not_contains "$TMP/err.s" 'mutex' "it never waited on the reused-pid mutex"
   assert_eq "" "$(slots)" "every stale slot was reclaimed, and its own given back"
   assert_missing "$STUDIO_MACHINE_DIR/heavy.wantw/999998" "the dead want is dropped"
   assert_missing "$LR/.studio/gate.slotwait/999997" "a dead waiter's slotwait entry is dropped"
+  assert_missing "$LR/.studio/gate.run.999996" "a dead gate's run marker is dropped"
+  assert_eq "" "$(ls "$LR"/.studio/gate.run.* 2>/dev/null)" "and this gate's own marker is gone after its exit"
   kill "$_np" 2>/dev/null; wait "$_np" 2>/dev/null
 }
 
@@ -1217,4 +1290,5 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_want_blocks_for_a_bounded_time \
   test_machine_no_hold_and_wait test_machine_nested_grandchild test_machine_setup_budget_skips_the_wait \
   test_machine_dir_read_only_fails_open test_machine_want_first_come_first_served test_machine_windowed_waits_for_a_light_run \
-  test_machine_nested_windowed_says_so
+  test_machine_nested_windowed_says_so \
+  test_machine_contention_never_fails_open test_machine_exclusive_keeps_reservation test_machine_stuck_mutex_frees_the_lane

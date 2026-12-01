@@ -143,6 +143,9 @@ timed_gate() {
   { set -m; } 2>/dev/null
   sh "$HERE/studio-gate" setup -- sh -c "$1" > "$3" 2>&1 < /dev/null &
   _tg=$!
+  # A marker a SIGKILLed gate with this reused pid left is not this run's start
+  # (the gate drops it too, before it admits anything).
+  rm -f "$STATE_ROOT/.studio/gate.run.$_tg"
   trap 'tg_signal 2' INT
   trap 'tg_signal 15' TERM
   trap 'tg_signal 1' HUP

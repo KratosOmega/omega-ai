@@ -312,7 +312,10 @@ stories as parallel lanes of dependency chains:
   `studio-run` included, waits until it ends. While it waits, no gate run that
   arrives after it starts (first come, first served), for at most
   `STUDIO_GATE_WANTW_MAX_SECONDS` (default 900). A run waiting for the machine
-  never holds its project's gate lock meanwhile. A gate
+  never holds its project's gate lock meanwhile; an exclusive one keeps its
+  reservation, so a later shareable run of its project does not overtake it,
+  but shareable runs waiting for the machine are not first in, first out.
+  `status` shows each gate waiting for a machine slot. A gate
   nested inside another project's gate run never waits on its parent. So the
   skills never wait for a low load.
   `start` and `--dry-run` warn when other runs are live on the machine, with

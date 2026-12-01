@@ -41,6 +41,15 @@ approval page in `artifacts/`.
   - The shared slotwait dir is never removed.
   - A nested `--windowed` gate says it has no window of its own, and its row's lane is `windowed:nested`.
   - Tests: `test_machine_no_hold_and_wait`, `test_machine_nested_grandchild`, `test_machine_setup_budget_skips_the_wait`, `test_machine_dir_read_only_fails_open`, `test_machine_want_first_come_first_served`, `test_machine_windowed_waits_for_a_light_run`, `test_machine_nested_windowed_says_so` (gate_lanes), and a reused pid in `test_lanes_status_gate_wait` (overnight_lanes).
+- Review round 3:
+  - No false fail-open under contention. "Cannot be written" is decided only by a real write probe (`.probe.<pid>`); a mutex link or slot dir that vanished after a failed create (another gate's release) is busy, and the gate retries.
+  - An exclusive caller waiting for the machine keeps its `gate.wantx` reservation (D5); shareable machine waiters are not FIFO.
+  - A gate that fails open drops its want.
+  - The machine mutex's stale rule is `live_gate`, so a reused pid no longer counts as its owner. A busy mutex holds the project lane for at most ~5 s, then the lane goes back; a read-only dir with a leftover link fails open.
+  - `.studio/gate.run.<pid>` markers of dead or non-gate pids are dropped at gate start, and `timed_gate` drops its own pid's leftover.
+  - `status` shows each gate waiting for a machine slot.
+  - Tests: `test_machine_contention_never_fails_open`, `test_machine_exclusive_keeps_reservation`, `test_machine_stuck_mutex_frees_the_lane`, additions to `test_machine_dead_holder_reclaimed`, `test_machine_dir_read_only_fails_open` and `test_machine_two_projects_share_one_slot` (gate_lanes), and the waiter's gate line in `test_lanes_status_gate_wait` (overnight_lanes).
+  - Known gap, pre-existing: a `studio-setup` run under a short-lane parent gate gets no run marker (the nested gate execs without one), so its timer, as before #115, does not start until the command ends.
 - Unchanged: the project lanes (main lane, short slot, `gate.wantx`); queueing a new run behind a live one (#115 item 3's second half, a non-goal); the installed copy (nothing is installed; the live runs keep the old gate until the operator reinstalls).
 
 ### 2026-11-30 — A whole suite that outgrew the gate cap runs as the project's sharded gate, or stops before it starts (#112)

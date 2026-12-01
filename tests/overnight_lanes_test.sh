@@ -3558,6 +3558,9 @@ test_lanes_status_gate_wait() {
   printf '%s studio-test %s\n' "$(( $(date +%s) - 6000 ))" "$_tag" > "$P/.studio/gate.slotwait/$_npid"
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/st.out" 2>&1
   assert_contains "$TMP/st.out" "^    1-A-T1 · [0-9]*[sm] · .* · gate wait 11m$" "the unit's rows (600 s) and its live gate's slot wait now (60 s); another unit's rows, a dead waiter's entry and a reused pid's are not counted"
+  # Round 3: the gate line shows the live waiter (the lock alone reads free).
+  assert_contains "$TMP/st.out" "^gate: studio-test waiting for a machine slot (pid $_wpid) for 1m, unit .*1-A-T1\$" "the gate line names the waiting gate"
+  assert_eq 1 "$(grep -c 'waiting for a machine slot' "$TMP/st.out")" "and only the live one"
   kill "$_wpid" "$_npid" 2>/dev/null; wait "$_wpid" "$_npid" 2>/dev/null
   rm -f "$P/.studio/gate.slotwait/$_wpid" "$P/.studio/gate.slotwait/999999" "$P/.studio/gate.slotwait/$_npid"
   : > "$SCEN/release-gw"

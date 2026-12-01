@@ -57,8 +57,11 @@
 #   others back (one `gate: windowed: waited …` line) and keeps waiting.
 # Every mode waits while another live run holds heavy.windowed. No hold-and-wait:
 # a caller whose machine entry is blocked gives its project lane back and queues
-# again (its slotwait entry, `since` and want keep its place), so a nested gate
-# can always take the lane its parent waits on. A gate under a machine holder
+# again (its slotwait entry, `since` and want keep its place; an exclusive
+# caller also keeps its gate.wantx reservation, D5; shareable machine waiters
+# are not FIFO), so a nested gate can always take the lane its parent waits on;
+# a machine mutex still busy after ~5 s (a stuck owner) also sends the lane
+# back. A gate under a machine holder
 # (STUDIO_GATE_MACH_HELD, which every gate passes on to its command, or
 # STUDIO_GATE_HELD: a live studio-gate in another project holding a slot, a light
 # entry or the marker) takes no machine entry and never waits for one; a nested
@@ -71,7 +74,8 @@
 # starts with both held; .studio/gate.run.<pid> marks that start (studio-setup's
 # timer keys off it), and the run cap's timer starts there; the row's wait counts
 # both waits. A machine dir that cannot be created or written (the mutex link,
-# a slot, the marker or a light entry): one line, and the run goes on without a
+# a slot, the marker or a light entry; decided by a real write probe, never by a
+# link or dir another gate's release made vanish): one line, and the run goes on without a
 # machine entry. The cap retry and the demoted re-run give the machine entry
 # back with the lane.
 # Overnight units: with STUDIO_UNIT_TAG set, this script registers as
@@ -197,6 +201,14 @@ if [ -n "${STUDIO_GATE_HELD:-}" ] && alive "$STUDIO_GATE_HELD" \
   [ "$WINDOWED" = 0 ] || printf "gate: windowed: nested under pid %s's gate — no window of its own\n" "$STUDIO_GATE_HELD" >&2
   exec "$@"
 fi
+# Run markers a SIGKILLed gate left (unit_reap can KILL one) are dropped: a
+# reused pid would otherwise start studio-setup's budget at once. Our own pid's
+# leftover goes too: this gate has started nothing yet.
+rm -f "$RUNMARK"
+for _rm in "$ROOT"/.studio/gate.run.*; do
+  [ -f "$_rm" ] || continue
+  live_gate "${_rm##*.}" || rm -f "$_rm"
+done
 
 # Static facts (§7): computed once, never per poll.
 _gc="$(gate_classify "$@")"; ARGV_CLS="${_gc% *}"; KIND="${_gc#* }"
@@ -237,7 +249,7 @@ fi
 # Wait bookkeeping across requeues (no hold-and-wait, below): SW_SINCE, when this
 # attempt first found the machine blocked; SW_N its blocked polls; SW_SAID, the
 # want's bound line printed.
-SW_SINCE=""; SW_N=0; SW_SAID=0
+SW_SINCE=""; SW_N=0; SW_SAID=0; MX_STUCK=0
 PHYS=""
 if [ "$CLS" = short ]; then
   MODE=any
@@ -293,14 +305,28 @@ mutex_drop() {
 }
 
 # ---- Machine slots (#115) -----------------------------------------------
-# The machine's reclaim mutex: the same symlink rule as the project's.
-# Status: 0 taken; 1 busy (a live owner, or a dead one just removed); 3 the link
-# cannot be made at all (no link there: the machine dir is not writable).
+# mach_writable DIR — DIR is a directory we can create a file in: a real probe
+# (.probe.<pid>, a dot file no entry loop reads), never inferred from a link or
+# dir that vanished after a failed create (another gate's release does that).
+mach_writable() {
+  [ -d "$1" ] && ( : > "$1/.probe.$$" ) 2>/dev/null && rm -f "$1/.probe.$$"
+}
+# The machine's reclaim mutex: the same symlink rule as the project's; a stale
+# owner is one live_gate refuses (dead, or a reused pid that is no studio-gate).
+# Status: 0 taken; 1 busy (an owner, or one that came and went: retry); 3 the
+# machine dir cannot be written (a real probe says so).
 mmutex_take() {
   if ln -s "$$" "$MMUTEX" 2>/dev/null; then HAVE_MMUTEX=1; return 0; fi
-  [ -L "$MMUTEX" ] || return 3
-  _mm="$(readlink "$MMUTEX" 2>/dev/null)"
-  if [ -n "$_mm" ] && ! alive "$_mm" && [ "$(readlink "$MMUTEX" 2>/dev/null)" = "$_mm" ]; then rm -f "$MMUTEX"; fi
+  if [ -L "$MMUTEX" ]; then
+    _mm="$(readlink "$MMUTEX" 2>/dev/null)"
+    if [ -n "$_mm" ] && ! live_gate "$_mm" && [ "$(readlink "$MMUTEX" 2>/dev/null)" = "$_mm" ]; then
+      rm -f "$MMUTEX" 2>/dev/null
+      # A stale link that cannot be removed: the dir is read-only.
+      if [ -L "$MMUTEX" ] && ! mach_writable "$MACH"; then return 3; fi
+    fi
+    return 1
+  fi
+  mach_writable "$MACH" || return 3
   return 1
 }
 mmutex_drop() { if [ "$HAVE_MMUTEX" = 1 ]; then rm -f "$MMUTEX"; fi; HAVE_MMUTEX=0; }
@@ -337,7 +363,7 @@ mach_stale() {
 # WANTW_MAX); a windowed caller also waits for an older want.
 slot_try() {
   mmutex_take; _st_m=$?
-  [ "$_st_m" = 0 ] || return $(( _st_m == 3 ? 3 : 2 ))
+  [ "$_st_m" = 0 ] || { [ "$_st_m" = 3 ] && return 3; return 2; }
   SB_WHO=""; SB_PID=""; SB_PROJ=""; SB_NOTE=""; _st_any=""; _st_win=""; _st_lt=""; _st_ww=""
   _st_now="$(date +%s)"; _st_me="${SW_SINCE:-$_st_now}"
   for _sd in "$HEAVY"/*; do
@@ -372,7 +398,9 @@ slot_try() {
     windowed)
       if [ -z "$_st_any" ] && [ -z "$_st_win" ] && [ -z "$_st_lt" ] && [ -z "$_st_ww" ]; then
         if ! mkdir "$WINMARK" 2>/dev/null; then
-          [ -d "$WINMARK" ] || { mmutex_drop; return 3; }
+          # Only a real probe says the dir cannot be written; else retry (busy).
+          mach_writable "$MACH" || { mmutex_drop; return 3; }
+          mmutex_drop; return 2
         else
           mach_entry "$WINMARK"; OWN_WIN=1
           _i=0; while [ "$_i" -lt "$HEAVY_N" ]; do slot_mk "$_i"; _i=$((_i + 1)); done
@@ -384,8 +412,13 @@ slot_try() {
       if [ -z "$_st_win" ] && [ -z "$_st_ww" ]; then
         _i=0; while [ "$_i" -lt "$HEAVY_N" ]; do
           if slot_mk "$_i"; then mmutex_drop; return 0; fi
-          # No dir there after a failed mkdir: the slots cannot be written.
-          [ -d "$HEAVY/$_i" ] || { mmutex_drop; return 3; }
+          # No dir there after a failed mkdir: its holder just renamed it aside
+          # (a release takes no mutex), or the dir cannot be written. Only a real
+          # probe decides the second; the first is retried once in place.
+          if [ ! -d "$HEAVY/$_i" ]; then
+            mach_writable "$HEAVY" || { mmutex_drop; return 3; }
+            if slot_mk "$_i"; then mmutex_drop; return 0; fi
+          fi
           _i=$((_i + 1))
         done
       fi ;;
@@ -394,6 +427,8 @@ slot_try() {
         if mkdir -p "$LIGHT" 2>/dev/null && ( printf '%s %s %s\n' "$_st_now" "$WHO" "$ROOT" > "$LIGHT/$$" ) 2>/dev/null; then
           OWN_LIGHT=1; mmutex_drop; return 0
         fi
+        # A light entry that cannot be written is unwritable only by a real probe.
+        if mach_writable "$LIGHT"; then mmutex_drop; return 2; fi
         mmutex_drop; return 3
       fi ;;
   esac
@@ -428,7 +463,8 @@ slot_release() {
 # without a machine entry (fail open; never a silent hang).
 mach_open() {
   printf 'gate: machine dir %s cannot be %s — running without a machine slot\n' "$MACH" "$1" >&2
-  MACH_ON=0; rm -f "$SLOTWAIT/$$"
+  # A want left behind would hold every new run back for WANTW_MAX.
+  MACH_ON=0; rm -f "$SLOTWAIT/$$" "$WANTW/$$"
 }
 # mach_enter — once the project lane is ours (either lane): one try to enter the
 # machine. 0: entered, or not needed (nested, fail open). 1: blocked, and the
@@ -449,20 +485,31 @@ mach_enter() {
       live_gate "$_p" || rm -f "$_f"
     done
   fi
-  _me_busy=0
+  # A busy mutex is held for milliseconds: retried in place, but for at most
+  # ~5 s while holding the project lane; past that (a stuck owner) the lane goes
+  # back too and the wait carries on in the requeue path.
+  # Once the mutex proved stuck (MX_STUCK), each later attempt tries it once.
+  _me_busy=0; _me_mx=0; _me_lim=$((5 * GATE_TPS)); [ "$MX_STUCK" = 0 ] || _me_lim=1
   while :; do
     slot_try; _me_r=$?
     case "$_me_r" in
-      0) rm -f "$SLOTWAIT/$$"; return 0 ;;
+      0) MX_STUCK=0; rm -f "$SLOTWAIT/$$"; return 0 ;;
       3) mach_open written; return 0 ;;
-      1) break ;;
+      1) MX_STUCK=0; break ;;
     esac
     _me_busy=$((_me_busy + 1))
-    if [ $((_me_busy % (60 * GATE_TPS))) -eq 0 ]; then
-      printf "gate: waiting for the machine's mutex (pid %s)\n" "$(readlink "$MMUTEX" 2>/dev/null || echo '?')" >&2
-    fi
+    if [ "$_me_busy" -ge "$_me_lim" ]; then _me_mx=1; MX_STUCK=1; break; fi
     sleep "$GATE_POLL"
   done
+  if [ "$_me_mx" = 1 ]; then
+    [ -n "$SW_SINCE" ] || SW_SINCE="$(date +%s)"
+    if [ $((SW_N % (60 * GATE_TPS))) -eq 0 ]; then
+      printf "gate: waiting for the machine's mutex (pid %s) — the project lane is free meanwhile\n" \
+        "$(readlink "$MMUTEX" 2>/dev/null || echo '?')" >&2
+    fi
+    SW_N=$((SW_N + 1))
+    return 1
+  fi
   if [ -z "$SW_SINCE" ]; then
     SW_SINCE="$(date +%s)"
     # The shared dir is never removed, so a concurrent writer never loses it.
@@ -889,7 +936,7 @@ row_lane() {
 # from the first evaluated poll (I1). After 60 s of busy polls only (a stuck
 # mutex owner) the line is printed anyway, naming the main lock's holder.
 while :; do
-  T_REQ="$(date +%s)"; waited=0; SAID=0; EVALD=0; SW_SINCE=""; SW_N=0; SW_SAID=0
+  T_REQ="$(date +%s)"; waited=0; SAID=0; EVALD=0; SW_SINCE=""; SW_N=0; SW_SAID=0; MX_STUCK=0
   [ -z "$LOAD_WAIT" ] || load_wait
   BLK_WHO=""; BLK_PID=""; BLK_NOTE=""; BLK_STUCK=""; REASON=""
   # The project lane, then the machine (#115); a machine that is blocked gives
@@ -916,6 +963,12 @@ while :; do
     # poll that admitted it.
     [ "$LANE" = short ] || [ "$CLS" != short ] || [ "$DEMOTED" = 1 ] || LAST_REASON="$REASON"
     mach_enter && break
+    # An exclusive caller keeps its project reservation (D5) while it waits for
+    # the machine: admission removed its gate.wantx entry, so it goes back
+    # before the lane does. Shareable machine waiters are not FIFO.
+    if [ "$CLS" = exclusive ] && [ ! -f "$WANTX/$$" ]; then
+      mkdir -p "$WANTX" 2>/dev/null && ( printf '%s %s\n' "$(date +%s)" "$WHO" > "$WANTX/$$" ) 2>/dev/null
+    fi
     lane_release
     sleep "$GATE_POLL"
   done
