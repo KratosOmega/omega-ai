@@ -3018,11 +3018,13 @@ If the first `grep` prints 0, the user-scope MCP file is elsewhere for this Clau
 - [ ] **Step 2: Doctor**
 
 Run: `./doctor.sh game-dev`
-Expected: `plugin:       game-dev 0.1.0   skills 12  agents 10  hooks present`; both required plugins `ok <version>`; `delegations:` with `superpowers: 8 of 8 resolved` and `godot-prompter: <M> of <M> resolved` (M is the number of `godot-prompter:` lines in `requires.txt`; both counts equal) and no `MISSING` line; `engine:       godot4 at /Applications/Godot_mono.app/Contents/MacOS/Godot`; `mcp:          godot registered`; `shim on PATH: yes`; `leakage: none`; exit 0.
+Expected: `plugin:       game-dev 0.1.0   skills 11  agents 10  hooks present`; both required plugins `ok <version>`; `delegations:` with `superpowers: 8 of 8 resolved` and `godot-prompter: <M> of <M> resolved` (M is the number of `godot-prompter:` lines in `requires.txt`; both counts equal) and no `MISSING` line; `engine:       godot4 at /Applications/Godot_mono.app/Contents/MacOS/Godot`; `mcp:          godot registered`; `shim on PATH: yes`; `leakage: none`; exit 0.
 
 If a `MISSING` line appears, the upstream plugin renamed a skill: fix `requires.txt` and the referencing agent or skill, and re-run.
 
-- [ ] **Step 3: The toolkit against a real project**
+- [x] **Step 3: The toolkit against a real project**
+
+Done 2026-09-16 (PROGRESS.md, the 2026-09-16 entry).
 
 In a small Godot 4 project with a `CharacterBody2D` player (create one in the editor if none exists; install GUT with the `Install:` line from `studios/game-dev/engines/godot/GUIDE.md`):
 
