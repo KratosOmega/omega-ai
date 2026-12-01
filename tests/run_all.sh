@@ -44,7 +44,7 @@ table() {
   cat <<'EOF'
 # suite                      shards  floor
 overnight_lanes_test         8       1714
-overnight_test               4       1844
+overnight_test               4       1851
 gate_lanes_test              1       226
 isolate_test                 1       131
 toolkit_test                 1       351
@@ -53,7 +53,7 @@ overnight_ids_test           1       91
 gate_times_test              1       22
 install_test                 1       475
 studio_setup_test            1       61
-hook_test                    1       720
+hook_test                    1       722
 run_all_test                 1       98
 studio_test                  1       862
 state_test                   1       245
