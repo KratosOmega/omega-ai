@@ -321,6 +321,13 @@ usage: $SELF_ABS start [--dry-run | --detach] [<manifest>] | status [--run <slug
                      the run lock and status answers (it waits up to 300 s;
                      a runner that exits ends the wait); else it prints the
                      plain command.
+                     In direct mode the setup check is tied to
+                     origin/<Target>, the default branch. A push to it during
+                     the check (15–20 min) makes the child refuse with
+                     "origin/<Target> moved since start --detach checked it".
+                     Re-run start --detach, start in the foreground, or
+                     use integration mode, where only the run pushes its
+                     Target.
   deny-rules [--dir <path>]
                      print the deny rules a unit would get for the project at
                      <path> (default: here), one per line; notes on stderr for
@@ -453,7 +460,9 @@ A manifest run has two modes (Mode: in docs/runs/<slug>.md); sessions never
 merge in either, the runner lands:
   integration  each shipped story is merged by the runner into integration/<slug>
                (a --no-ff merge commit); then one full gate and one draft PR
-               integration -> main. Nothing is merged into main, and the final
+               integration -> main, or into the branch an optional
+               Final base: <branch> header names (integration only; it must
+               exist on origin). Nothing is merged into main, and the final
                PR is never merged by the run.
   direct       each shipped story is merged into main by the runner through
                config merge_command <pr> (the project's own gate), one landing

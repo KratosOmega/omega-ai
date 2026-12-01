@@ -101,6 +101,7 @@ session (it is on `PATH` only inside a `claude-gd` session).
 
      Mode: direct                 # or: integration
      Target: <default>            # integration: integration/<slug>
+     Final base: <branch>         # optional (integration only): the final PR's base; omit for the default branch
      Docs: -
      Goal: <one line: what the run delivers>
 
@@ -109,6 +110,7 @@ session (it is on `PATH` only inside a `claude-gd` session).
      | <id>  | <Branch> | <ticket or -> | - | - | <ids or -> |
      ```
 
+     Write `Final base:` only when the user named a branch the run must land in, other than the default branch; it must exist on origin. Without it, the final PR goes into the default branch. Leave the line out otherwise.
    - Write the pointer: `printf '%s\n' docs/runs/<slug>.md > .studio/run`.
      Commit the manifest and the lane count on `run/<slug>`: `git add docs/runs/<slug>.md .studio/config.json .studio/ledger/<id>.md …`, then, only when it succeeded, `git commit -m "docs(run): <slug> manifest"` (two calls; every story's ledger, so the source lines are committed) — a dirty `config.json` or ledger would stop each story's first unit at execute §0's clean-tree check.
    - Check *Does not fit* now, before any planning stage.
@@ -166,10 +168,11 @@ session (it is on `PATH` only inside a `claude-gd` session).
      — ledgered from the run worktree, never from the main checkout (`studio-state ledger` writes the ledger of the checkout the shell is in).
    - Each story, not-started and half-done alike, in the run worktree (on `run/<slug>`), never in a story worktree: `studio-state init`; `set spec <spec>`; `set plan <plan>` (from `next`'s `spec=` and `plan=`); `set task 0/<N>` (`N` = `awk '/^## Backlog/ { exit } /^### Task [0-9]/ { n++ } END { print n + 0 }' <plan>` — the tasks above `## Backlog` only, since a task the producer cut keeps its heading there — run here where the plan exists — a story worktree's `check --rebuild` then takes `N` from the story file and never needs the plan); then the spec-slug ledger's `spec approved <spec>`, `plan approved <plan>`, `Decisions swept <id>` and this plan's `spike T<n> pass|fail <plan>` lines are re-ledgered through `studio-state ledger "<text after the date>"`, so each carries today's date.
      They land in the run worktree's `.studio/ledger/<id>.md` — the file the runner's preflight reads, and the one it requires clean — and are committed on `run/<slug>` below.
-   - **Not started** (no branch): in the run worktree, `set stage plan`, `set branch -`.
+   - **Not started** (no branch): Before `set branch -`, check `git worktree list --porcelain`. When the row's Branch is checked out in a worktree other than the run worktree (a design worktree made the branch during design), the story is not *not started*: seed it by the half-done path below with that Branch. Its step 1 uses that worktree as it is, and its step 3's `set branch <Branch>` lets the lane's `studio-state worktree` find it (exit 0). With `branch -` the lane could not enter it: `studio-state worktree` exits 1 and `git worktree add` is refused while another worktree has the branch, and the runner's preflight refuses such a story.
+     Otherwise, in the run worktree: `set stage plan`, `set branch -`.
    - **Half-done** (an existing branch, `T<n> complete` lines, possibly `final review done`, `shipped`, or already merged):
      1. Create the story's worktree at the path execute §0 uses, `<STATE_ROOT>/.claude/worktrees/<Branch with / → ->`: `git worktree add --no-track <path> <Branch>` (only on origin: `git worktree add --no-track -b <Branch> <path> origin/<Branch>`); an existing worktree of that branch is used as it is.
-        When another checkout holds `<Branch>`, stop with "switch that checkout off <Branch> first".
+        When the main checkout holds `<Branch>`, stop with "switch that checkout off <Branch> first".
      2. When the branch has `.studio/ledger/<spec slug>.md` and no `.studio/ledger/<id>.md`: `git mv` it to `.studio/ledger/<id>.md` and commit `chore(studio): ledger keyed by story`.
      3. In that worktree, only: `set branch <Branch>`, `set stage execute`, then for an adopted story `studio-adopt seed <id>` (add `--base <sha>` when inspect was given one; after step 3.2's re-key and before `studio-state check --rebuild`: seed refuses a pointer with no branch, so `set branch` comes first), then `studio-state check --rebuild` (the "each story" lines already ran in this checkout) — seed writes the story's `T<n> complete` lines from the SDD ledger (a not-started adopted story has no seed: execute §0 records its base); the rebuild keeps `N` from the seeded `task 0/<N>` and sets the longest contiguous run of `T<n> complete` lines.
         A failed seed stops here: when `studio-adopt seed <id>` exits non-zero, print its stderr line and stop; never run `studio-state check --rebuild`, `next` or the start after it (a rebuild of an unseeded adopted story refuses anyway).
@@ -178,11 +181,11 @@ session (it is on `PATH` only inside a `claude-gd` session).
         An open bundle-2 PR into `main` in an integration run is named in `report.md`, never closed.
      Seeding never commits the spec or the plan onto a story branch: execute §0 syncs them from the run's `Docs:` revision under the lane.
    - Then, without `STUDIO_STORY`: `studio-state reset --keep-ledger` — `STATE.md` goes back to idle and the spec ledger survives for the epic's next plan.
-   - Integration: create `integration/<slug>` on origin when `git ls-remote --exit-code --heads origin integration/<slug>` fails: `git push origin origin/<default>:refs/heads/integration/<slug>`.
+   - Integration: create `integration/<slug>` on origin when `git ls-remote --exit-code --heads origin integration/<slug>` fails: `git push origin origin/<default>:refs/heads/integration/<slug>` (with a `Final base:`, `git push origin origin/<Final base>:refs/heads/integration/<slug>` instead).
    - Fill each row's Spec and Plan cells, then `git add docs/runs/<slug>.md .studio/config.json <specs> <plans> .studio/ledger/<id>.md …` (every story's ledger, half-done ones included), `git commit -m "docs(run): <slug> planned"`, `git push -u origin run/<slug>`.
      Write that commit's sha (`git rev-parse HEAD`) as `Docs:`, then commit `docs(run): <slug> docs <short sha>` and push `run/<slug>` again.
 4. **Readiness checklist.** Print it; every line must pass:
-   - `studio-overnight start --dry-run <manifest>` exits 0 (the runner's own preflight: the manifest, `Docs:` on `origin/run/<slug>`, each plan's `Story:`, `Spec:` lines and `## Decisions`, each story's state and ledger, `claude-gd`, `gh auth status`, the deny list, config, `merge_command` in direct mode, no conflicting live or stopped run (slug, story, branch), no story id another story already used (`check-id`'s rules), the start checkout's `.studio/run` naming this manifest, every adopted story with a branch seeded on it);
+   - `studio-overnight start --dry-run <manifest>` exits 0 (the runner's own preflight: the manifest, `Docs:` on `origin/run/<slug>`, each plan's `Story:`, `Spec:` lines and `## Decisions`, each story's state and ledger, `claude-gd`, `gh auth status`, the deny list, config, `merge_command` in direct mode, no conflicting live or stopped run (slug, story, branch), no story id another story already used (`check-id`'s rules), the start checkout's `.studio/run` naming this manifest, every adopted story with a branch seeded on it, no not-started story whose Branch a worktree has checked out);
    - every `Spike:` task of a story at stage `plan` has a ledgered pass: the dry run prints no `spike T<n>` warning with `overnight.spike_check: "refuse"` the dry run refuses instead. For a gap, run the spike as `game-dev:plan` §6 steps 2-3 say, in the run worktree with `STUDIO_STORY=<id>`. On a pass, commit the plan's measured input and `.studio/ledger/<id>.md`, cut `Docs:` again as step 3's last bullet does, and run the checklist again. On a fail, the story does not run: set its spec back to draft and revise it with the user (`/game-dev:brainstorm <slug>/<id>`);
    - the baseline test run is green — `studio-test`, exit 0, run in the run worktree after `worktree_setup`;
    - the engine binary resolves — `studio-test` or `GODOT_PATH`;
