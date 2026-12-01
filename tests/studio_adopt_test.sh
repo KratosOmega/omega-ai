@@ -887,7 +887,7 @@ live_lock() {
   DUMMY=$!
   printf 'pid=%s\nrun=%s\nstarted=x\n' "$DUMMY" "$TMP/run1" > "$P/.studio/overnight.lock"
 }
-live_done() { pkill -P "$DUMMY" 2>/dev/null; kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null; return 0; }
+live_done() { end_dummy "$DUMMY"; }
 
 test_sync_live_run_refusal() {
   sync_repo lr
