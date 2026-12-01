@@ -913,6 +913,81 @@ test_lanes_short_cap_equal_run_cap_is_124() {
   assert_not_contains "$TMP/err.v" 'main lane' "no hand-off line"
 }
 
+# Review fixes (#115): a windowed run excludes every gate run on the machine,
+# whatever its project's N or lane; a nested gate in another project never
+# waits on its own parent; studio-run takes no slot; a want blocks others for
+# at most STUDIO_GATE_WANTW_MAX_SECONDS; a dead waiter's slotwait is dropped.
+test_machine_windowed_excludes_every_run() {
+  lanes_repo xa; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo xb; PB="$LR"; lanes_heavy "$PB" 3; B="$(lanes_wt B)"; lanes_heavy "$B" 3
+  lanes_repo xc; PC="$LR"; lanes_heavy "$PC" 3
+  lanes_win W "$PA"; lanes_wait_mark '^s W '
+  _wp="$(cat "$TMP/pid.W")"
+  assert_eq "$_wp" "$(cat "$STUDIO_MACHINE_DIR/heavy.windowed/pid" 2>/dev/null)" "the windowed holder owns the machine-wide marker"
+  lanes_go h; lanes_go v; lanes_go S
+  lanes_suite h "$PB"
+  lanes_vitest v "$B"
+  lanes_bg S "$PC" -- sh "$LANES_GATE" setup -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  lanes_wait_err h 'waiting for a machine slot'
+  lanes_wait_err v 'waiting for a windowed run'
+  lanes_wait_err S 'waiting for a windowed run'
+  assert_contains "$TMP/err.h" '^gate: waiting for a machine slot — probe in xa (pid [0-9][0-9]*, windowed)$' "a heavy run of a project with a larger N waits"
+  assert_contains "$TMP/err.v" '^gate: waiting for a windowed run — probe in xa (pid [0-9][0-9]*, windowed)$' "a short-lane check waits"
+  assert_contains "$TMP/err.S" '^gate: waiting for a windowed run — probe in xa (pid [0-9][0-9]*, windowed)$' "who setup waits"
+  assert_eq "0 0 0" "$(starts h) $(starts v) $(starts S)" "nothing runs inside the window"
+  lanes_go W
+  assert_eq 0 "$(lanes_done W)" "the windowed run exits 0"
+  assert_eq "0 0 0" "$(lanes_done h) $(lanes_done v) $(lanes_done S)" "then the rest run"
+  assert_eq "no no no" "$(lanes_overlap W h) $(lanes_overlap W v) $(lanes_overlap W S)" "none overlapped the window"
+  assert_missing "$STUDIO_MACHINE_DIR/heavy.windowed" "the marker goes with the run"
+  assert_eq "" "$(ls "$STUDIO_MACHINE_DIR/heavy.light" 2>/dev/null)" "no light entry is left"
+}
+
+test_machine_nested_other_project_no_deadlock() {
+  lanes_repo na; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo nc; PC="$LR"; lanes_heavy "$PC" 1
+  lanes_go o; lanes_go w
+  lanes_bg o "$PA" -- sh "$LANES_GATE" outer -- sh -c 'cd "$1" && exec sh "$2" inner -- sh "$3"' sh "$PC" "$LANES_GATE" "$LANES_STUB"
+  assert_eq 0 "$(lanes_done o)" "a gate nested in another project runs under its parent's slot"
+  assert_eq 1 "$(starts o)" "the inner command ran"
+  assert_not_contains "$TMP/err.o" 'waiting' "and never waited on its own parent"
+  lanes_bg w "$PA" -- sh "$LANES_GATE" --windowed outer -- sh -c 'cd "$1" && exec sh "$2" inner -- sh "$3"' sh "$PC" "$LANES_GATE" "$LANES_STUB"
+  assert_eq 0 "$(lanes_done w)" "under a windowed holder too"
+  assert_not_contains "$TMP/err.w" 'waiting' "no wait for its own window"
+}
+
+test_machine_studio_run_takes_no_slot() {
+  lanes_repo ra; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo rb; PB="$LR"; lanes_heavy "$PB" 1
+  lanes_suite h "$PA"; lanes_wait_mark '^s h '
+  lanes_go r
+  lanes_bg r "$PB" -- sh "$LANES_GATE" studio-run -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  assert_eq 0 "$(lanes_done r)" "studio-run runs while the one slot is held"
+  assert_eq yes "$(lanes_overlap h r)" "beside the heavy run"
+  lanes_go h; assert_eq 0 "$(lanes_done h)" "the heavy run exits 0"
+}
+
+test_machine_want_blocks_for_a_bounded_time() {
+  lanes_repo ta; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo tb; PB="$LR"
+  lanes_repo tc; PC="$LR"; lanes_heavy "$PC" 2
+  STUDIO_GATE_WANTW_MAX_SECONDS=8; export STUDIO_GATE_WANTW_MAX_SECONDS
+  lanes_suite h1 "$PA"; lanes_wait_mark '^s h1 '
+  lanes_win W "$PB"; lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.wantw/*"
+  lanes_go h2; lanes_suite h2 "$PC"
+  lanes_wait_err h2 'windowed, waiting'
+  assert_eq 0 "$(starts h2)" "a fresh want holds a new heavy run back"
+  lanes_wait_mark '^s h2 '
+  assert_eq 1 "$(starts h2)" "past the bound, the heavy run takes the free slot"
+  lanes_wait_err W 'no longer holding back'
+  assert_contains "$TMP/err.W" '^gate: windowed: waited [0-9][0-9]* s for every machine slot — no longer holding back other runs; still waiting$' "the windowed waiter says so once"
+  assert_eq 0 "$(starts W)" "and keeps waiting"
+  unset STUDIO_GATE_WANTW_MAX_SECONDS
+  lanes_go h1; lanes_go W
+  assert_eq "0 0 0" "$(lanes_done h1) $(lanes_done h2) $(lanes_done W)" "all exit 0"
+  assert_eq "no no" "$(lanes_overlap W h1) $(lanes_overlap W h2)" "the window still overlapped nothing"
+}
+
 TESTS_EXCLUSIVE="test_lanes_waiting_messages test_lanes_signal_after_command_keeps_rc \
   test_lanes_short_cap_reruns_in_main test_lanes_short_cap_under_run_cap_is_124 test_lanes_short_cap_term_ignorer \
   test_lanes_late_signal_no_rerun_line test_lanes_short_cap_equal_run_cap_is_124 test_gate_learned_cap_fires \
@@ -991,11 +1066,13 @@ test_machine_dead_holder_reclaimed() {
   printf '999999\n' > "$STUDIO_MACHINE_DIR/heavy/0/pid"
   printf '%s\n' "$_np" > "$STUDIO_MACHINE_DIR/heavy/1/pid"
   printf '1 probe /x\n' > "$STUDIO_MACHINE_DIR/heavy.wantw/999998"
+  mkdir -p "$LR/.studio/gate.slotwait"; printf '1 studio-test u\n' > "$LR/.studio/gate.slotwait/999997"
   lanes_go s; lanes_suite s "$LR"
   assert_eq 0 "$(lanes_done s)" "a dead, a non-gate and a pidless holder and a dead want do not block"
   assert_not_contains "$TMP/err.s" 'machine slot' "it never waited"
   assert_eq "" "$(slots)" "every stale slot was reclaimed, and its own given back"
   assert_missing "$STUDIO_MACHINE_DIR/heavy.wantw/999998" "the dead want is dropped"
+  assert_missing "$LR/.studio/gate.slotwait/999997" "a dead waiter's slotwait entry is dropped"
   kill "$_np" 2>/dev/null; wait "$_np" 2>/dev/null
 }
 
@@ -1039,4 +1116,6 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_gate_retry_under_load_passes test_gate_retry_times_out_twice test_gate_retry_not_when_idle_or_no_room \
   test_gate_retry_not_after_a_signal \
   test_machine_two_projects_share_one_slot test_machine_two_heavy_slots_run_together test_machine_windowed_takes_every_slot \
-  test_machine_dead_holder_reclaimed test_machine_short_lane_untouched test_machine_dir_unwritable_fails_open
+  test_machine_dead_holder_reclaimed test_machine_short_lane_untouched test_machine_dir_unwritable_fails_open \
+  test_machine_windowed_excludes_every_run test_machine_nested_other_project_no_deadlock test_machine_studio_run_takes_no_slot \
+  test_machine_want_blocks_for_a_bounded_time
