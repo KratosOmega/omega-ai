@@ -1,0 +1,20 @@
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E1","name":"Bash","input":{"command":"cd d && studio-test"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E2","name":"Bash","input":{"command":"sh /x/bin/studio-gate t -- godot --headless"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E3","name":"Bash","input":{"command":"\"$S/studio-test\" --file a.gd"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E4","name":"Bash","input":{"command":"env A=1 studio-run --seconds 10"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E5","name":"Bash","input":{"command":"timeout 600 studio-test"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E6","name":"Bash","input":{"command":"echo hi\nstudio-test --file a.gd"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E7","name":"Bash","input":{"command":"bash -c 'cd d && studio-test'"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E8","name":"Bash","input":{"command":"(cd d; nice -n 5 /usr/bin/env -u X studio-setup gate) 2>&1 | tail -n 5"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E9","name":"Bash","input":{"command":"X=1 exec studio-gate t -- sh -c true"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E10","name":"Bash","input":{"command":"x=\"$(studio-test --file a.gd)\""}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E11","name":"Bash","input":{"command":"x=`studio-test`"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E12","name":"Bash","input":{"command":"out=\"`cd d && studio-run --seconds 5`\"; echo \"$out\""}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N1","name":"Bash","input":{"command":"grep studio-test x"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N2","name":"Bash","input":{"command":"echo \"run studio-test\""}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N3","name":"Bash","input":{"command":"cat bin/studio-gate"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N4","name":"Bash","input":{"command":"vim studio-run"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N5","name":"Bash","input":{"command":"echo 'a; studio-test'"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N6","name":"Bash","input":{"command":"echo \"x\\\" ; studio-test\""}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N7","name":"Bash","input":{"command":"ls /x/studio-gate-old"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N8","name":"Bash","input":{"command":"echo '$(studio-test) and `studio-test`'"}}]}}

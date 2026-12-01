@@ -117,6 +117,9 @@ for act in "$@"; do
                   mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$!" ;;
     stalegate)    ( : ) & _sg=$!; wait "$_sg"
                   mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$_sg" ;;
+    # reusedgate: an entry whose pid is live but is no studio-gate (a reused pid).
+    reusedgate)   sleep 300 & echo "$!" > "$CALLS/reused.pid"
+                  mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$!" ;;
     ignoreterm)   trap '' TERM ;;
     hang)         while :; do sleep 1; done ;;
     orphan)       printf '%s\n' 'Background tasks still running after 600s; terminating. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.' >&2 ;;
@@ -3664,6 +3667,22 @@ test_overnight_open_calls() {
   assert_eq "Bash: sleep 999" "$(sh "$RUNNER" activity --open "$TMP/ocphantom.jsonl")" "an answered subagent's inner calls are not open"
   assert_eq "" "$(sh "$RUNNER" activity --open-gate "$TMP/ocphantom.jsonl")" "nor gate calls: the hung sleep can stall"
 }
+# #63 item 2: the idle check spares only a command that RUNS a gate verb (an anchored
+# command word), never one that only mentions it. One fixture row per verdict:
+# toolu_E<n> exempt, toolu_N<n> not.
+test_overnight_idle_exemption_anchored() {
+  F="$REPO_ROOT/tests/fixtures/overnight-open-gate.jsonl"; _n=0
+  while IFS= read -r _row; do
+    _n=$((_n + 1))
+    { printf '%s\n' '{"type":"system","subtype":"init"}'; printf '%s\n' "$_row"; } > "$TMP/og.jsonl"
+    _want=""; case "$_row" in *'"id":"toolu_E'*) _want=gate ;; esac
+    _id="$(printf '%s' "$_row" | sed 's/.*"id":"toolu_\([EN][0-9]*\)".*/\1/')"
+    assert_eq "$_want" "$(sh "$RUNNER" activity --open-gate "$TMP/og.jsonl")" "row $_id: $( [ -n "$_want" ] && echo exempt || echo 'not exempt')"
+  done < "$F"
+  assert_eq 20 "$_n" "every fixture row ran"
+  grep '"toolu_E6"' "$F" | { printf '%s\n' '{"type":"system","subtype":"init"}'; cat; } > "$TMP/og-nl.jsonl"
+  assert_eq 1 "$(sh "$RUNNER" activity --open "$TMP/og-nl.jsonl" | grep -c .)" "a multi-line command still lists as one flattened line"
+}
 PRD_FIX="$REPO_ROOT/tests/fixtures/overnight-permission-denied.jsonl"
 PRD_CMD='/Applications/Godot_mono.app/Contents/MacOS/Godot --headless --path . --script res://tools/web_tools_importer.gd 2>&1 | tail -5'
 # #66 R5 + Review Focus 5: the note activity --denied prints is the one run_unit appends.
@@ -3753,11 +3772,20 @@ test_overnight_idle_spares_gate_call() {
   scenario "emit $TMP/plain.jsonl; gatereg; hang"
   idle_on 3 1 10; run_start; idle_off
   assert_eq "timed out" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a gate registered under the unit's tag exempts it"
-  # A2 minor 2: an entry whose gate is dead exempts nothing.
+}
+# #63 item 4 (A2 minor 2): a gate registration whose pid is dead, or now runs
+# something other than studio-gate, exempts nothing (live_gates).
+test_overnight_idle_dead_gate_registration() {
+  stall_log "$TMP/plain.jsonl" "sleep 999"
   fixture spare3 '{ "overnight": { "retries": 0 } }'
   scenario "emit $TMP/plain.jsonl; stalegate; hang"
   idle_on 3 1 12; run_start; idle_off
   assert_eq "stalled" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a stale registration (dead gate) does not exempt it"
+  fixture spare4 '{ "overnight": { "retries": 0 } }'
+  scenario "emit $TMP/plain.jsonl; reusedgate; hang"
+  idle_on 3 1 12; run_start; idle_off
+  assert_eq "stalled" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a registration whose pid now runs something other than studio-gate does not exempt it"
+  kill -9 "$(cat "$CALLS/reused.pid" 2>/dev/null)" 2>/dev/null
 }
 # AC5: 0 turns it off; bad values are refused.
 test_overnight_idle_off_and_refusals() {
@@ -3969,8 +3997,11 @@ FAKE
 # exclusive-scan: test_overnight_idle_default_seams out (d) the 5 s session must outlast nothing: at the 20 min default no idle check can fire, and load only lengthens the run
 # exclusive-scan: test_overnight_unit_caps out (static) reads the caps the stub recorded from its environment; no clock
 # exclusive-scan: test_overnight_open_calls out (d) a false hit: "--seconds 5" is text in a fixture log line; activity only parses the log
+# exclusive-scan: test_overnight_watchdog_rechecks_before_kill out (d) the 3 s cap only has to arrive: the hook kills the parent at the deadline however late, and each wait after it is an event wait with a 60 s guard
+# exclusive-scan: test_overnight_watchdog_ps_failure_keeps_cap out (d) the 3 s cap only has to fire on a hung session; a late cap gives the same timed out
+# exclusive-scan: test_overnight_idle_dead_gate_registration in (d) the same idle 3 s / poll 1 s window as test_overnight_idle_spares_gate_call: the stub must emit and register before it closes
 TESTS_EXCLUSIVE="test_overnight_hold_on_feature_stop test_overnight_stop_held_by_operator test_overnight_overhead test_overnight_timeout test_overnight_inhibitor test_overnight_claim_without_run_dir test_inbox_lock_busy test_overnight_sighup_while_held test_overnight_sigterm test_overnight_sigint test_overnight_stop_beats_resume test_overnight_resume_wins_at_deadline \
-  test_overnight_idle_stall test_overnight_idle_spares_gate_call test_overnight_stall_holds_with_until_command \
+  test_overnight_idle_stall test_overnight_idle_spares_gate_call test_overnight_idle_dead_gate_registration test_overnight_stall_holds_with_until_command \
   test_overnight_deadline_small_session"
 TESTS_REAL_CLOCK="test_overnight_kill_after_grace test_overnight_sighup test_inbox_lock_released_on_signal test_overnight_hold_default_poll"
 # The knobs run at their production value in the real-clock and exclusive tests; every
@@ -3987,7 +4018,8 @@ before_each() {
 }
 run_tests test_overnight_setup_preflight_single test_overnight_tools_after_setup test_overnight_help_setup_preflight \
   test_overnight_fixture_copy_equals_build test_overnight_fixture_failed_build_not_reused \
-  test_overnight_open_calls test_overnight_denied_scan test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_open_calls test_overnight_idle_exemption_anchored test_overnight_denied_scan test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_idle_dead_gate_registration \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \
   test_overnight_watchdog_exits_when_reparented test_overnight_watchdog_idle_off_still_polls test_overnight_watchdog_rechecks_before_kill \
   test_overnight_teardown_ends_nap test_overnight_watchdog_ps_failure_keeps_cap \

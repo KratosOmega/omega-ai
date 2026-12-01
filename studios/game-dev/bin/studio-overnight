@@ -1595,7 +1595,8 @@ unit_activity() {
 # (Agent/Task: `<type> · "<description>"`; Bash: `Bash: <command>`; a file
 # tool: its file name; Grep/Glob: the pattern; else the tool name), newlines
 # and tabs flattened, cut to 120 chars. `gate`: prints `gate` when an open
-# Bash call's FULL command runs a gate-routed verb (never the cut text).
+# Bash call's FULL command runs a gate-routed verb (never the cut text): an
+# anchored command word, not a mention (#63; gate_cmd).
 # A call inside a subagent (its line's parent_tool_use_id) whose Agent/Task
 # call, or any call above that, is answered is over, answered or not.
 # `denied`: `<n>\t<command>` for the classifier's permission_denied events (#66 R5) — see deny_note.
@@ -1607,10 +1608,91 @@ open_calls() {
       re = "\"" k "\":\"([^\"\\\\]|\\\\.)*\""
       if (!match(s, re)) return ""
       v = substr(s, RSTART + length(k) + 4, RLENGTH - length(k) - 5)
-      gsub(/\\n/, " ", v); gsub(/\\t/, " ", v); gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v)
+      gsub(/\\n/, "\n", v); gsub(/\\t/, "\t", v); gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v)
       return v
     }
     function cut(s, n) { return length(s) > n ? substr(s, 1, n - 1) "…" : s }
+    # unq(X): X with its quotes and backslashes removed (the word as the shell would run it).
+    function unq(x) { gsub(/["\047\\]/, "", x); return x }
+    # words(S, W): S split into W[1..n] at blanks outside quotes (quotes kept); returns n.
+    function words(s, w,   n, i, c, q, cur, inw) {
+      n = 0; q = ""; cur = ""; inw = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q == "" && (c == " " || c == "\t")) { if (inw) { w[++n] = cur; cur = ""; inw = 0 }; continue }
+        inw = 1; cur = cur c
+        if (q == "") { if (c == "\047" || c == "\"") q = c; else if (c == "\\") cur = cur substr(s, ++i, 1) }
+        else if (c == q) q = ""
+        else if (q == "\"" && c == "\\") cur = cur substr(s, ++i, 1)
+      }
+      if (inw) w[++n] = cur
+      return n
+    }
+    # sub_end(S, I): the index of the ) or backtick that closes the substitution opening at I.
+    function sub_end(s, i,   n, k, c, dp, q) {
+      n = length(s)
+      if (substr(s, i, 1) == "`") {
+        for (k = i + 1; k <= n; k++) { c = substr(s, k, 1); if (c == "\\") k++; else if (c == "`") return k }
+        return n }
+      dp = 1; q = ""
+      for (k = i + 2; k <= n; k++) {
+        c = substr(s, k, 1)
+        if (q != "") { if (c == q) q = ""; else if (q == "\"" && c == "\\") k++; continue }
+        if (c == "\\") { k++; continue }
+        if (c == "\047" || c == "\"") { q = c; continue }
+        if (c == "(") dp++
+        else if (c == ")" && --dp == 0) return k
+      }
+      return n
+    }
+    # gate_cmd(S, D): 1 when a segment of S (split outside quotes at ; & | ( ) and newline) runs a
+    # gate verb. A command substitution, $(...) or backticks, bare or inside double quotes, runs
+    # its body: the body is followed one level down (D < 3) and stands as one plain word.
+    function gate_cmd(s, d,   i, c, q, seg, j, o) {
+      q = ""; seg = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "\047" && (c == "`" || (c == "$" && substr(s, i + 1, 1) == "("))) {
+          o = (c == "`") ? 1 : 2; j = sub_end(s, i)
+          if (d < 3 && gate_cmd(substr(s, i + o, j - i - o), d + 1)) return 1
+          seg = seg "S"; i = j; continue }
+        if (q != "") { seg = seg c; if (c == q) q = ""; else if (q == "\"" && c == "\\") seg = seg substr(s, ++i, 1); continue }
+        if (c == "\\") { seg = seg c substr(s, ++i, 1); continue }
+        if (c == "\047" || c == "\"") { q = c; seg = seg c; continue }
+        if (index(";&|()\n", c)) { if (gate_seg(seg, d)) return 1; seg = ""; continue }
+        seg = seg c
+      }
+      return gate_seg(seg, d)
+    }
+    # gate_seg(S, D): skip NAME=value words and the wrappers, then one shell with its options
+    # (following -c STR one level down, D < 3); exempt iff the basename of the next word is a gate verb.
+    function gate_seg(s, d,   w, n, i, b) {
+      n = words(s, w); i = 1
+      while (i <= n) {
+        b = unq(w[i]); sub(/.*\//, "", b)
+        if (w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || b == "exec" || b == "command" || b == "nohup") { i++; continue }
+        if (b == "time") { i++; if (w[i] == "-p") i++; continue }
+        if (b == "env") { i++
+          while (i <= n && (w[i] ~ /^-/ || w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (w[i] ~ /^-[uCS]$/) i++; i++ }
+          continue }
+        if (b == "nice") { i++; if (w[i] == "-n") i += 2; else if (w[i] ~ /^-n?[0-9]+$/) i++; continue }
+        if (b == "timeout" || b == "gtimeout") { i++
+          while (i <= n && w[i] ~ /^-/) { if (w[i] ~ /^-[sk]$/) i++; i++ }
+          i++; continue }
+        break
+      }
+      if (i > n) return 0
+      b = unq(w[i]); sub(/.*\//, "", b)
+      if (b ~ /^(sh|bash|dash|zsh)$/) {
+        for (i++; i <= n && w[i] ~ /^[-+]/; i++) {
+          if (w[i] ~ /^[-+]o$/) { i++; continue }
+          if (w[i] ~ /^-[A-Za-z]*c[A-Za-z]*$/) return (i < n && d < 3) ? gate_cmd(unq(w[i + 1]), d + 1) : 0
+        }
+        if (i > n) return 0
+        b = unq(w[i]); sub(/.*\//, "", b)
+      }
+      return b ~ /^studio-(test|run|setup|gate)$/
+    }
     # gone(ID): ID or a subagent call it ran under (any depth) is answered.
     function gone(id,   d) {
       for (d = 0; id != "" && d < 50; d++) { if (id in closed) return 1; id = par[id] }
@@ -1654,7 +1736,7 @@ open_calls() {
       }
       for (i = n; i >= 1; i--) {
         if (gone(cid[i])) continue
-        if (mode == "gate") { if (cfull[i] ~ /studio-(test|run|setup|gate)/) { print "gate"; exit } ; continue }
+        if (mode == "gate") { if (gate_cmd(cfull[i], 0)) { print "gate"; exit } ; continue }
         s = ctxt[i]; gsub(/[\t\r\n]/, " ", s); print cut(s, 120)
       }
     }' "$1" 2>/dev/null

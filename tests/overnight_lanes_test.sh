@@ -5810,6 +5810,7 @@ FAKEGIT
 # exclusive-scan: test_lanes_land_lock_reclaim out (d) the second story finishes on a release file set once the dead holder's lock exists, an event; the one-second value is a poll interval
 # exclusive-scan: test_lanes_direct_merge_timeout_after_merge_lands in (d) a spec seed: the hung merge must outlast a session limit of a few seconds
 # exclusive-scan: test_lanes_direct_merge_timeout_term_ignored in (d) a spec seed: the TERM-ignoring merge must be cut by a session limit of a few seconds plus a short grace
+# exclusive-scan: test_lanes_merge_wait_watchdog_reparent out (d) the 1 s poll is a seam, not a window: event waits on the merge pid, the wpid and the watchdog exit, each with a minute ceiling
 # exclusive-scan: test_lanes_report_on_lane_crash out (d) the grace value is no window: the test kills the lane and its session itself, then waits on the runner with a ceiling of a minute
 # exclusive-scan: test_lanes_detach_child_exit_fast_under_long_cap out (a) the 60 s bound only tells the child's exit from the 300 s cap: the child exits at once, the window ends on the next 0.2 s poll, and the foreground checks take seconds even under load
 # exclusive-scan: test_lanes_detach_poll_rejects_bad_value out (d) a false hit: the flagged value is the one the runner refuses at start, before any clock runs
