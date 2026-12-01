@@ -873,6 +873,23 @@ STOP_HUMAN_CATS="taste scope perm env human"
 # STOP_SRC, STOP_LABEL (story_units: the stopping unit's label when its
 # stage was execute; every launch resets it), SIG_STAGE (the after-snapshot),
 # UNIT_DENY_NOTE, _rs_srep and STOP_REPAIRS. Writes nothing.
+# stop_human REASON — 0 when a Stop reason names a human-owned category:
+# after leading white space and `*`, a bracket group that holds one of
+# STOP_HUMAN_CATS as a word (any case: `[env]`, `[Taste/scope]`,
+# `[human-decision]`), followed by the end or by any character that is not
+# a letter, digit or `_` (`[env] x`, `[env]: x`, `[env]—x`, `[env][perm] x`,
+# `**[env]** x`). `[env]_x`, `[taste]x` and `[environment] x` name none.
+stop_human() {
+  _sh_r="$(printf '%s' "$1" | sed 's/^[[:space:]*]*//' | cut -c1-60 | tr 'A-Z' 'a-z')"
+  case "$_sh_r" in "["*"]"*) ;; *) return 1 ;; esac
+  _sh_a="${_sh_r#*]}"
+  case "$_sh_a" in ""|[!a-z0-9_]*) ;; *) return 1 ;; esac
+  _sh_g="${_sh_r#\[}"; _sh_g="${_sh_g%%]*}"
+  for _sh_w in $(printf '%s' "$_sh_g" | tr -c 'a-z0-9_' ' '); do
+    case " $STOP_HUMAN_CATS " in *" $_sh_w "*) return 0 ;; esac
+  done
+  return 1
+}
 stop_repairable() {
   [ "${_rs_srep:-0}" -lt "${STOP_REPAIRS:-0}" ] || return 1                          # 1
   [ "${ENDING%% \[permission-route — *}" = "${STOP_ENDING:-}" ] || return 1         # 2
@@ -883,11 +900,17 @@ stop_repairable() {
   [ "${SIG_STAGE:-}" = execute ] || return 1                                         # 4a
   [ -z "${UNIT_DENY_NOTE:-}" ] || return 1                                           # 5
   _xr_r="${STOP_ENDING#stop: }"
-  # 6: any case, then a space, a colon or a dash (- – —): `[env]: x` and `[ENV] x` name env.
-  _xr_lc="$(printf '%s' "$_xr_r" | cut -c1-12 | tr 'A-Z' 'a-z')"
-  for _xr_c in $STOP_HUMAN_CATS; do
-    case "$_xr_lc" in "[$_xr_c] "*|"[$_xr_c]:"*|"[$_xr_c]-"*|"[$_xr_c]–"*|"[$_xr_c]—"*) return 1 ;; esac   # quoted: a literal bracket
-  done
+  ! stop_human "$_xr_r" || return 1                                                  # 6
+  # 6, round 2: any human-owned Stop the same unit wrote decides, whichever
+  # line new_stop picked (the snapshot sorts them, so not the newest).
+  if [ -f "$UNIT_DIR/stops.before" ] && [ -f "$UNIT_DIR/stops.after" ]; then
+    _xr_n="$(comm -13 "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after" | sed 's/^- [0-9-]* Stop: //; s/	[0-9]*$//')"
+    while IFS= read -r _xr_x; do
+      [ -z "$_xr_x" ] || ! stop_human "$_xr_x" || return 1
+    done <<XR_EOF
+$_xr_n
+XR_EOF
+  fi
   case "$_xr_r" in                                                                   # 7
     "gate red — "*|"gate timed out"*|"gate repair red — "*|"land repair red — "*|"sync repair red — "*|\
     "gate repair out of time — "*|"land repair out of time — "*|"sync repair out of time — "*|"debug repair out of time — "*|\
@@ -927,7 +950,7 @@ stop_repair() {
   snapshot "$UNIT_DIR/stops.after"
   take_new_stop "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after"
   _dr_a="$(ledger_of "$FEATURE_DIR" | grep -c '^- [0-9-]* Repair: stop — ')"
-  if [ -n "$NEW_STOP" ]; then row "$n" debug-repair stop; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"; return 1; fi
+  if [ -n "$NEW_STOP" ]; then row "$n" debug-repair stop; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"; dr_requeue; return 1; fi
   if [ "$_dr_a" -gt "$_dr_b" ]; then
     row "$n" debug-repair progress; story_write "$1" running
     [ -z "$_dr_note" ] || carry_queue "$_dr_l" "$_dr_note"
@@ -942,8 +965,13 @@ stop_repair() {
   esac
   # A halt that ended the unit (or arrived while it ran) names the story's end.
   ! lane_halt || ENDING="$(lane_halt_reason)"
+  dr_requeue
   return 1
 }
+# dr_requeue — round 2, fix 2: a failed debug repair that holds leaves the
+# stopped unit's runner note (_dr_note) pending again for the unit a resume
+# runs: the repair session may have taken the copy carry_hold queued.
+dr_requeue() { [ -z "$_dr_note" ] || ! holdable || carry_queue "$_dr_l" "$_dr_note"; }
 
 # ---- The sync check (#39 AC24-26; D28-D34) ----
 # unit_pre LABEL — the sync check before a task unit and the final-review

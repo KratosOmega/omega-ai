@@ -2381,8 +2381,10 @@ story_units() {
     take_new_stop "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after"
     if [ -n "$NEW_STOP" ]; then
       row "$n" "$_base$suffix" stop; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"
-      # #69: the label a debug repair names (lanes); only a unit that began at stage execute.
-      [ "$_stage" != execute ] || STOP_LABEL="$_base"
+      # #69: the label a debug repair names (lanes); only a unit that began at
+      # stage execute and did not move its task (round 2: a Stop after the task
+      # was done is not that task's).
+      [ "$_stage" != execute ] || [ "$SIG" != "$_before" ] || STOP_LABEL="$_base"
       [ "$SIG" != "$_before" ] || carry_hold "$_base"; return 0
     fi
     # #91: a unit that would be done or progress must have its work on origin.

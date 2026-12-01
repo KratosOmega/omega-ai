@@ -2160,10 +2160,14 @@ test_lanes_stop_repairable_table() {
       [ "$_g" = "$1" ] || printf 'want %s got %s: [%s] %s/%s/%s/%s/[%s]/%s/%s\n' "$1" "$_g" "$2" \
         "$STOP_LABEL" "$STOP_SRC" "$SRT_ISO" "$SIG_STAGE" "$UNIT_DENY_NOTE" "$_rs_srep" "$STOP_REPAIRS"
     }
-    for r in "boom" "[bug] boom" "[taste]x" " [taste] x" "t boom" "e x" "[*] x" "x [env] y" "[env]_x"; do c yes "$r"; done
+    for r in "boom" "[bug] boom" "[taste]x" "t boom" "e x" "[*] x" "x [env] y" "[env]_x" "[environment] x"; do c yes "$r"; done
     for k in taste scope perm env human; do c no "[$k] x"; done
     # Review fix 6: any case, then a space, a colon or a dash.
     for r in "[Taste] x" "[ENV] x" "[env]: x" "[env]:x" "[env]- x" "[env]–x" "[env]—x" "[Scope]— x"; do c no "$r"; done
+    # Round 2, fix 3: leading space or `*`, any non-word character or the end
+    # after the bracket, and a group naming a category among other words.
+    for r in " [taste] x" "$(printf '[env]\tx')" "[human]" "[env], x" "[env]. x" "[env][perm] x" \
+             "[taste/scope] x" "[human-decision] x" " [env] x" "**[env]** x"; do c no "$r"; done
     for r in "gate red — x" "gate timed out — x" "gate timed out" "gate repair red — x" "land repair red — x" \
              "sync repair red — x" "gate repair out of time — done a; left b" "land repair out of time — x" \
              "sync repair out of time — x" "debug repair out of time — done a; left b" "push rejected — x" \
@@ -2201,6 +2205,41 @@ test_lanes_stop_repair_then_lands() {
 }
 # Review fix 7: the T<n> rerun after a successful debug repair gets the
 # runner note of the stopped unit again (the repair session took the first).
+# Round 2, fix 2: a failed repair (its session took the queued runner note)
+# leaves the stopped unit's note pending again for the unit a resume runs.
+test_lanes_stop_repair_failed_keeps_note() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srfn integration A:-
+  lholds_on 120
+  printf 'auto\nlastwords next I will reset the scan; stop boom\n' > "$SCEN/A"; printf 'inbox; noop\n' > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair made no progress — after boom until " "the failed repair holds"
+  assert_contains "$CALLS/3.inbox" "RUNNER NOTE (previous attempt of T2)" "the repair session took the first note"
+  _nf="$(grep -l '^scope: note$' "$(last_lanes_dir)"/inbox/A/[0-9]*.msg 2>/dev/null | head -n 1)"
+  assert_contains "${_nf:-/dev/null}" "^task: T2$" "a runner note for T2 is pending again"
+  assert_contains "${_nf:-/dev/null}" "last words: next I will reset the scan" "with the stopped unit's last words"
+  sr_held_end "the run ends"
+}
+# Round 2, fix 4: a unit that finished its task and then stopped is not the
+# task's stop: no debug repair, so the next task never gets its note.
+test_lanes_stop_repair_after_task_done_holds() {
+  LANES_TASKS=3; export LANES_TASKS
+  lanes_fixture srdone integration A:-
+  printf 'auto\ncheckpoint boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "the stop after T2 completed ends the story"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+# Round 2, fix 6b: two Stops in one unit, one of them human-owned: the
+# human one decides, whatever order the snapshot sorts them in.
+test_lanes_stop_repair_two_stops_human_decides() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture sr2s integration A:-
+  printf 'auto\nstop [human] need art; stop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: " "the story stops"
+}
 test_lanes_stop_repair_rerun_gets_note() {
   LANES_TASKS=2; export LANES_TASKS
   lanes_fixture srnote integration A:-
@@ -6368,7 +6407,8 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_bound_resume_one_more test_lanes_partial_counts_toward_bound test_lanes_partly_pushed_is_partial test_lanes_uncapped_commit_is_partial \
   test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_partial_successor_gets_checkpoint \
   test_lanes_stop_repairs_zero_today test_lanes_stop_repairable_table \
-  test_lanes_stop_repair_then_lands test_lanes_stop_repair_rerun_gets_note test_lanes_stop_repair_direct_mode test_lanes_stop_repair_human_category_holds \
+  test_lanes_stop_repair_then_lands test_lanes_stop_repair_rerun_gets_note test_lanes_stop_repair_direct_mode \
+  test_lanes_stop_repair_failed_keeps_note test_lanes_stop_repair_after_task_done_holds test_lanes_stop_repair_two_stops_human_decides test_lanes_stop_repair_human_category_holds \
   test_lanes_stop_repair_fixed_text_holds test_lanes_stop_repair_never_chains test_lanes_stop_repair_non_task_unit \
   test_lanes_stop_repair_skips_denied_unit test_lanes_stop_repair_plan_stage_holds test_lanes_stop_repair_then_gate_red \
   test_lanes_stop_repair_gate_repair_stop_holds test_lanes_stop_repair_no_progress_holds test_lanes_stop_repair_timed_out_holds \
