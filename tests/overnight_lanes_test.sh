@@ -4381,10 +4381,10 @@ test_lanes_stop_capped_holds_with_note() {
   lanes_fixture cksn integration A:-
   lholds_on 120
   printf 'auto
-wtfile x.gd; lastwords next I will ask; stop need art; sleep 30
+wtfile x.gd; lastwords next I will ask; stop [human] need art; sleep 30
 ' > "$SCEN/A"
   cap_on; lanes_bg; wait_for 'is_held A' 60; cap_off
-  assert_contains "$(last_lanes_dir)/stories/A" "^held stop: need art until " "the feature Stop: holds"
+  assert_contains "$(last_lanes_dir)/stories/A" "^held stop: \[human\] need art until " "the feature Stop: holds"
   _nf="$(grep -l '^scope: note$' "$(last_lanes_dir)"/inbox/A/[0-9]*.msg 2>/dev/null | head -n 1)"
   assert_contains "${_nf:-/dev/null}" "^task: T2$" "a runner note for T2 is pending"
   assert_contains "${_nf:-/dev/null}" "uncommitted: .*x\.gd.*; last words: next I will ask" "with the uncommitted file and the last words"
