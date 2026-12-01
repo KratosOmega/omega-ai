@@ -18,7 +18,7 @@ set -u
 
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SELF_DIR/overnight-runs.sh"
-TMPD="$(mktemp -d)"
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/studio-adopt.XXXXXX")" || { echo "studio-adopt: cannot create a temp dir under ${TMPDIR:-/tmp}" >&2; exit 2; }
 trap 'rm -rf "$TMPD"' EXIT
 TAB="$(printf '\t')"
 BRANCH=""; DEFAULT=""; TARGET=""; ID=""
