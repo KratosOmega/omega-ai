@@ -4586,6 +4586,17 @@ test_lanes_finish_push_each_time_stops() {
   assert_eq "stopped no progress on finish" "$(rec A)" "the finish's retries run out"
   assert_eq "noprog|noprog" "$(ucol 3 7)|$(ucol 4 7)" "each finish unit is no progress"
 }
+# #118 round 3, 3c: a final-review unit that pushes commits is partial, and
+# max_units_per_task of them end the story `no finish on final-review`.
+test_lanes_final_review_partial_bound() {
+  LANES_CONFIG='{"overnight": {"max_units_per_task": 2}}'; export LANES_CONFIG
+  lanes_fixture frpb integration A:-
+  printf 'auto\nwtcommit f1.gd; pushwt; noop\nwtcommit f2.gd; pushwt; noop\nauto\n' > "$SCEN/A"
+  cap_on 600; run_lanes start "$MFP"; cap_off
+  assert_eq "A-final-review|partial|A-final-review-retry|partial" "$(ucol 2 2)|$(ucol 2 7)|$(ucol 3 2)|$(ucol 3 7)" "two partial final-review units"
+  case "$(rec A)" in "stopped no finish on final-review after 2 units — checkpoint: "*) _frp=ok ;; *) _frp="$(rec A)" ;; esac
+  assert_eq ok "$_frp" "the bound ends the story"
+}
 # #114: a partial unit's successor gets the checkpoint in its runner note.
 test_lanes_partial_successor_gets_checkpoint() {
   LANES_TASKS=2; export LANES_TASKS
@@ -6437,7 +6448,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_stop_repair_skips_denied_unit test_lanes_stop_repair_plan_stage_holds test_lanes_stop_repair_then_gate_red \
   test_lanes_stop_repair_gate_repair_stop_holds test_lanes_stop_repair_no_progress_holds test_lanes_stop_repair_timed_out_holds \
   test_lanes_stop_repair_stalled_holds test_lanes_stop_repair_cap_across_resume test_lanes_stop_repair_budget \
-  test_lanes_finish_push_each_time_stops \
+  test_lanes_finish_push_each_time_stops test_lanes_final_review_partial_bound \
   test_lanes_fallback_note_without_checkpoint test_lanes_stop_capped_holds_with_note test_lanes_checkpoint_judged_in_own_checkout \
   test_lanes_next_adopted_planned test_lanes_context_preflight test_lanes_check_unit_first test_lanes_adopt_sync_fail_holds test_lanes_setup_fail_holds test_lanes_setup_fail_final_red test_lanes_setup_silent_fail_final_red test_lanes_setup_fail_path_specials test_lanes_direct_setup_fail_note test_lanes_setup_gets_start_dir test_lanes_run_config_reaches_every_worktree test_lanes_final_repair_sees_run_config test_lanes_setup_preflight_requires_a_run test_lanes_gate_command_final test_lanes_gate_command_finish_red_repair test_lanes_report_adopted_lines test_lanes_adopt_seeded_runs_rest test_lanes_adopt_round_trip \
   test_lanes_per_run_lock_paths test_lanes_excludes_before_lock test_lanes_two_runs_each_own_lock \

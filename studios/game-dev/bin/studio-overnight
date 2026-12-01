@@ -2163,24 +2163,24 @@ ckpt_moved() {
   [ "$_cm1" != "$(printf '%s\n' "$_cm0" | ws_norm)" ]
 }
 # capped_count LABEL — §4: this run's capped units (units.tsv column 9 is 1)
-# of LABEL's task, retries included.
-capped_count() { task_rows 9 1 "$1"; }
+# of LABEL's task, retries included, counted apart for the units that ran at
+# stage plan and the rest (round 3, 3a): the set the unit just ended is in.
+capped_count() { task_rows 9 1 "$1" "$( [ "${_stage:-}" = plan ] && echo plan || echo exec)"; }
 # task_units LABEL — #114: this run's units of LABEL's task, whatever their
 # outcome (partial, noprog, capped, stalled, orphaned; retries included; a
 # repair unit has a label of its own), for max_units_per_task; the units
 # that ran at stage plan (plan.units: number and label) left out.
-task_units() {
-  [ -f "$UNIT_DIR/units.tsv" ] || { echo 0; return 0; }
-  awk -F'\t' -v l="${CUR_ID:+$CUR_ID-}$1" -v pf="$UNIT_DIR/plan.units" '
-    BEGIN { while ((getline x < pf) > 0) { split(x, a, "\t"); skip[a[1] "\t" a[2]] = 1 } }
-    ($2 == l || $2 == l "-retry") && !(($1 "\t" $2) in skip) { k++ } END { print k + 0 }' "$UNIT_DIR/units.tsv"
-}
-# task_rows COL VALUE LABEL — this run's units.tsv rows of LABEL's task
+task_units() { task_rows "" "" "$1" exec; }
+# task_rows COL VALUE LABEL SET — this run's units.tsv rows of LABEL's task
 # (LABEL or LABEL-retry, ID- prefixed in a lane) whose column COL is VALUE
-# (every row of the task when COL is empty).
+# (every row of the task when COL is empty), among the units that ran at
+# stage plan (SET plan: plan.units, number and label) or the rest (exec).
 task_rows() {
   [ -f "$UNIT_DIR/units.tsv" ] || { echo 0; return 0; }
-  awk -F'\t' -v c="$1" -v v="$2" -v l="${CUR_ID:+$CUR_ID-}$3" '(c == "" || $c == v) && ($2 == l || $2 == l "-retry") { k++ } END { print k + 0 }' "$UNIT_DIR/units.tsv"
+  awk -F'\t' -v c="$1" -v v="$2" -v l="${CUR_ID:+$CUR_ID-}$3" -v set="$4" -v pf="$UNIT_DIR/plan.units" '
+    BEGIN { while ((getline x < pf) > 0) { split(x, a, "\t"); pl[a[1] "\t" a[2]] = 1 } }
+    (c == "" || $c == v) && ($2 == l || $2 == l "-retry") && ((($1 "\t" $2) in pl) == (set == "plan")) { k++ }
+    END { print k + 0 }' "$UNIT_DIR/units.tsv"
 }
 # last_words JSONL — the session's last top-level assistant text (a subagent's
 # lines carry a parent_tool_use_id and are left out), escapes undone enough to
@@ -2349,11 +2349,14 @@ on_exit() {
 # (unit_commits, unit_pushed: one pushed is enough), counts toward
 # task_timeouts and never toward retries; an uncapped one (#114, narrowing
 # #106's D2) is `partial` when it pushed commits of its own or moved its
-# label's checkpoint (ckpt_moved), else (and always when stalled or
-# orphaned) it counts toward retries. A `partial` unit resets retries. Every
-# unit of a task or the final review counts toward max_units_per_task; on
-# one unit the task_timeouts ending wins (C2), then a spent retry's own
-# ending. After a task or final-review unit that
+# label's checkpoint (ckpt_moved), else it counts toward retries. Only a
+# task or final-review unit that began at stage execute is ever `partial`:
+# a check, finish or plan-stage unit stays under retries (capped: its
+# task_timeouts count; a plan-stage unit's capped units are counted apart),
+# and a stalled or orphaned unit, capped or not, keeps its outcome. A
+# `partial` unit resets retries. Every unit of a task or the final review
+# that ran at stage execute counts toward max_units_per_task; on one unit
+# the task_timeouts ending wins (C2), then a spent retry's own ending. After a task or final-review unit that
 # did not finish its task, the runner's fallback note (carry_note) is queued
 # for the next unit: always before a retry, and on a holdable ending (a Stop:,
 # origin_check's stop, a directive not recorded, no progress, the bound)
@@ -2416,16 +2419,18 @@ story_units() {
     # too when it pushed commits of its own or moved its checkpoint; else it
     # is no progress.
     # A stalled or orphaned unit is never partial, capped or not (review
-    # fixes 2, 5): it keeps its outcome and names its cause. The uncapped
-    # rule holds only for a task or the final review (round 2, fix 1): a
-    # check or finish unit stays under retries.
+    # fixes 2, 5): it keeps its outcome and names its cause. Nor is a unit
+    # that began at stage plan (round 3; label_for names it T1): it stays
+    # under retries (uncapped) or its own capped count. The uncapped rule
+    # holds only for a task or the final review (round 2, fix 1): a check or
+    # finish unit stays under retries.
     _su_pw=0; if [ "$(unit_commits "$_su_h0")" -gt 0 ] && unit_pushed "$_su_h0"; then _su_pw=1; fi
     _out="$(unit_outcome)"
     if [ "$UNIT_CAPPED" = 1 ]; then
-      case "$_out" in stalled|orphaned) ;; *) [ "$_su_pw" = 0 ] || { _out=partial; noprog=0; } ;; esac
+      case "$_out:$_stage" in stalled:*|orphaned:*|*:plan) ;; *) [ "$_su_pw" = 0 ] || { _out=partial; noprog=0; } ;; esac
     else
-      case "$_out:$_base" in
-        stalled:*|orphaned:*) noprog=$((noprog + 1)) ;;
+      case "$_out:$_stage:$_base" in
+        stalled:*|orphaned:*|*:plan:*) noprog=$((noprog + 1)) ;;
         *:T[0-9]*|*:final-review)
           if [ "$_su_pw" = 1 ] || ckpt_moved "$_base"; then _out=partial; noprog=0; else noprog=$((noprog + 1)); fi ;;
         *) noprog=$((noprog + 1)) ;;
