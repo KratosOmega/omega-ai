@@ -2602,7 +2602,7 @@ test_lanes_status_per_story() {
   wait_for 'chain_unit_now 1 && [ -s "$(last_lanes_dir)/claims/2/lane" ]' 60
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/st.out"; st=$?
   : > "$SCEN/release-stat"
-  wait_pid_or_fail "$RPID" 60 "the run ends"
+  wait_pid_or_fail "$RPID" 180 "the run ends"   # a hang guard: release to exit takes 30-65 s under load (#78)
   assert_eq 0 "$st" "status exits 0 during a run"
   # The run's block follows the project's sessions line (#39 AC10, D15).
   assert_eq "A B C" "$(awk '!/^ / && !/^progress:/ && !/^sessions:/ { if (++r > 3) exit; printf "%s%s", s, $1; s=" " }' "$TMP/st.out")" "stories in manifest order"
@@ -3151,9 +3151,7 @@ status_from() { ST_RC=0; ( cd "$1" && sh "$RUNNER" status ) > "$TMP/st.out" 2>&1
 test_lanes_left_gate_reaped() {
   lanes_fixture orphan integration A:-
   printf 'bggate 100; noop\ngate 1\n' > "$SCEN/A"
-  _t0="$(date +%s)"
   run_lanes start "$MFP"
-  _secs=$(( $(date +%s) - _t0 ))
   _gp="$(cat "$CALLS/bggate.pid" 2>/dev/null)"
   assert_eq 0 "$LS_STATUS" "A lands after its left-behind gate is ended"
   assert_status 1 "the left-behind gate's command is gone" -- kill -0 "${_gp:-999999}"
@@ -3162,7 +3160,12 @@ test_lanes_left_gate_reaped() {
   assert_missing "$P/.studio/gate.units" "every unit's gate registry is cleared"
   assert_contains "$LS_ERR" "left a gate running after it ended (pid [0-9]*) — ended it" "the runner says it ended the gate"
   assert_eq 1 "$(grep -c '^s A ' "$CALLS/gate.iv" 2>/dev/null)" "the retry's own gate ran"
-  assert_eq yes "$([ "$_secs" -lt 60 ] && echo yes || echo "no ($_secs s)")" "the retry never waited behind the 100 s gate"
+  # The retry's own gate (gate.times: epoch who hold rc wait lane class unit) is the
+  # green row tagged with the retry unit; its wait column says it never queued behind
+  # the left-behind gate. The whole run's wall time is not asserted: load stretches it (#78).
+  _rw="$(awk '$8 ~ /-A-T1-retry$/ && $4 == 0 { print $5 }' "$P/.studio/gate.times" 2>/dev/null)"
+  assert_eq 1 "$(printf '%s\n' "$_rw" | grep -c .)" "exactly one green gate row of the retry"
+  assert_eq 1 "$([ "${_rw:-x}" -lt 30 ] 2>/dev/null && echo 1 || echo 0)" "the retry's own gate queued below the 30-second bound (wait $_rw)"
   assert_contains "$(last_lanes_dir)/lanes/1/units.tsv" "	A-T1	0	[^	]*	[^	]*	0	noprog	" "the unit that left the gate made no progress"
   assert_contains "$CALLS/1.fullenv" "^STUDIO_UNIT_TAG=overnight-demo-[0-9-]*-1-1-A-T1$" "each session carries its unit tag"
 }
