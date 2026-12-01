@@ -95,8 +95,9 @@ bg_end() { _be=0; while kill -0 "$1" 2>/dev/null && [ "$_be" -lt 1200 ]; do slee
 # holder — a live process whose argv names run_all.sh (a symlink to sleep): pid in $_hp.
 holder() { mkdir -p "$TMP/holder"; ln -sf "$(command -v sleep)" "$TMP/holder/run_all.sh"
   "$TMP/holder/run_all.sh" 300 & _hp=$!; }
-# own_lk PID [HOST] — a run_all owner file for PID in $LK (made).
-own_lk() { mkdir -p "$LK"; printf 'label=other\npid=%s\nstarted=2026-10-21T01:00:00Z\nhost=%s\ncwd=/x\n' "$1" "${2:-$HOSTN}" > "$LK/owner"; }
+# own_lk PID [HOST] [EPOCH] — a run_all owner file for PID in $LK (made); EPOCH adds epoch=.
+own_lk() { mkdir -p "$LK"; printf 'label=other\npid=%s\nstarted=2026-10-21T01:00:00Z\nhost=%s\ncwd=/x\n' "$1" "${2:-$HOSTN}" > "$LK/owner"
+  [ -z "${3:-}" ] || printf 'epoch=%s\n' "$3" >> "$LK/owner"; }
 dead_pid() { sh -c 'exit 0' & _dp=$!; wait "$_dp"; echo "$_dp"; }
 HOSTN="$(hostname -s 2>/dev/null)"; [ -n "$HOSTN" ] || HOSTN="$(uname -n)"
 # lk_suite NAME [BODY] — reset, one fixture suite NAME_test (1 assertion) and its table row.
@@ -438,12 +439,40 @@ test_run_all_lock_takes_over_dead_pid() {
   assert_contains "$TMP/td1.out" "took over a stale heavy-suite lock (pid $_d is not running run_all.sh)" "and says so"
   assert_eq 0 "$(cnt "$TMP/td1.out" "waiting for the heavy-suite lock")" "without waiting"
   assert_missing "$LK" "the lock is released after"
-  sleep 300 & _sp=$!; own_lk "$_sp"
+  # A reused pid: a live process that is not run_all.sh and started after the lock was taken.
+  sleep 300 & _sp=$!; own_lk "$_sp" "$HOSTN" "$(( $(date +%s) - 100 ))"
   ur_ra td2 TEST_NO_LOCK= RUN_ALL_LOCK_POLL=0.2
   kill "$_sp" 2>/dev/null; wait "$_sp" 2>/dev/null
-  assert_eq 0 "$RC" "a live pid that is not run_all.sh is stale too"
+  assert_eq 0 "$RC" "a pid reused after the lock was taken is stale too"
   assert_contains "$TMP/td2.out" "took over a stale heavy-suite lock (pid $_sp is not running run_all.sh)" "and is taken over"
   assert_missing "$LK" "released after"
+}
+# A holder pid that kill -0 cannot signal (EPERM: pid 1, another user's) still exists, and one
+# that started before the lock is not a reuse: neither is stale, though its argv is not run_all.sh.
+test_run_all_lock_live_older_pid_waits() {
+  lk_suite lo; ufrepo lo; own_lk 1 "$HOSTN" "$(date +%s)"; cp "$LK/owner" "$TMP/lo.owner"
+  ur_bg lo TEST_NO_LOCK= RUN_ALL_LOCK_POLL=0.2
+  wait_out "$TMP/lo.out" "waiting for the heavy-suite lock"
+  assert_contains "$TMP/lo.out" "held by other (pid 1," "an older live pid (EPERM to signal) is waited on"
+  sleep 1
+  assert_eq "" "$(cmp "$TMP/lo.owner" "$LK/owner" 2>&1)" "and never taken over"
+  rm -f "$LK/owner"; rmdir "$LK"
+  bg_end "$_ra"; assert_eq 0 "$_x" "the run goes on after the release"
+  _sp=""; sleep 300 & _sp=$!; own_lk "$_sp"; cp "$LK/owner" "$TMP/lo2.owner"
+  ur_bg lo2 TEST_NO_LOCK= RUN_ALL_LOCK_POLL=0.2
+  wait_out "$TMP/lo2.out" "waiting for the heavy-suite lock"
+  sleep 1
+  assert_eq "" "$(cmp "$TMP/lo2.owner" "$LK/owner" 2>&1)" "a live non-run_all pid with no epoch= (it cannot be dated) is waited on, not taken over"
+  rm -f "$LK/owner"; rmdir "$LK"; kill "$_sp" 2>/dev/null; wait "$_sp" 2>/dev/null
+  bg_end "$_ra"; assert_eq 0 "$_x" "the run goes on after the release"
+}
+test_run_all_lock_poll_zero_refused() {
+  lk_suite pz; ufrepo pz
+  ur_ra pz TEST_NO_LOCK= RUN_ALL_LOCK_POLL=0
+  assert_eq 2 "$RC" "RUN_ALL_LOCK_POLL=0 is refused (a zero poll would spin)"
+  assert_contains "$TMP/pz.out" "RUN_ALL_LOCK_POLL must be a positive number" "with the reason"
+  ur_ra pz2 TEST_NO_LOCK= RUN_ALL_LOCK_POLL=0.0
+  assert_eq 2 "$RC" "and so is 0.0"
 }
 test_run_all_lock_other_host_waits() {
   lk_suite oh; ufrepo oh; _d="$(dead_pid)"; own_lk "$_d" elsewhere; cp "$LK/owner" "$TMP/oh.owner"
@@ -524,6 +553,7 @@ XEOF
   assert_eq 1 "$(printf '%s\n' "$_o" | grep -c '^started=[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$')" "started: UTC ISO-8601"
   assert_eq "host=$HOSTN" "$(printf '%s\n' "$_o" | grep '^host=')" "host: this host"
   assert_eq "cwd=$(pwd -P)" "$(printf '%s\n' "$_o" | grep '^cwd=')" "cwd: the run's"
+  assert_eq 1 "$(printf '%s\n' "$_o" | grep -c '^epoch=[0-9][0-9]*$')" "epoch: the start in epoch seconds (to tell a reused pid)"
   assert_missing "$LK" "gone after the run"
   rm -f "$TMP"/of.*; ur_ra of2 TEST_NO_LOCK= TEST_LOCK_LABEL=x
   assert_eq "label=x" "$(grep '^label=' "$TMP/of.x" 2>/dev/null)" "TEST_LOCK_LABEL names the holder"
@@ -583,7 +613,7 @@ run_tests test_run_all_green_parallel test_run_all_red_suite_fails_gate \
   test_run_all_test_helpers_hermetic test_run_all_duplicate_table_row \
   test_run_all_empty_exclusive_list_queues_no_job \
   test_run_all_lock_waits_and_names_holder test_run_all_lock_takes_over_dead_pid \
-  test_run_all_lock_other_host_waits test_run_all_lock_ownerless_waits test_run_all_lock_legacy_owner_waits \
+  test_run_all_lock_other_host_waits test_run_all_lock_live_older_pid_waits test_run_all_lock_poll_zero_refused test_run_all_lock_ownerless_waits test_run_all_lock_legacy_owner_waits \
   test_run_all_lock_takeover_respects_mutex test_run_all_lock_released_on_signal test_run_all_lock_released_on_die \
   test_run_all_lock_owner_format test_run_all_lock_skipped_partial_and_no_lock test_run_all_lock_skipped_outside_git \
   test_run_all_jobs_inherit_no_lock
