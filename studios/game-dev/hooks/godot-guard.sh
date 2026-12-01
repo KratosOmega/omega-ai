@@ -93,11 +93,12 @@ cfg_script() {
 }
 
 # G: the gate script, in every session (one sed, no git);
-# M: the merge script, inside a unit only.
+# M: the merge script, inside a unit only. top and pwd let the detector
+# resolve a relative script path against the call's cwd.
 cfg_files
 cfg_script gate_command; G="$CS"
 M=""; [ -z "${STUDIO_UNIT_TAG:-}" ] || { cfg_script merge_command; M="$CS"; }
-out="$(printf '%s' "$input" | LC_ALL=C awk -v mode=json -v out=hook -v gs="$G" -v ms="$M" -f "$det" 2>/dev/null)" || exit 0
+out="$(printf '%s' "$input" | LC_ALL=C awk -v mode=json -v out=hook -v gs="$G" -v ms="$M" -v top="${_cf_t:-}" -v pwd="${PWD:-}" -f "$det" 2>/dev/null)" || exit 0
 [ -n "$out" ] || exit 0
 cls="$(printf '%s\n' "$out" | sed -n 1p)"
 seg="$(printf '%s\n' "$out" | sed -n 2p)"

@@ -1236,7 +1236,8 @@ mg_proj() {
 # when given and not -, STUDIO_START_DIR when given; exit 0 asserted; stdout
 # $TMP/ap.out, stderr $TMP/ap.err.
 mg_guard() {
-  ptu_in Bash "{\"command\":\"$2\"}" > "$TMP/gg.in"; _gst=0
+  # The payload's cwd is DIR, as Claude Code sends the session's cwd.
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$(cd "$1" && pwd -P)" "$2" > "$TMP/gg.in"; _gst=0
   ( cd "$1" || exit 9; unset STUDIO_UNIT_TAG STUDIO_START_DIR
     [ "${3:--}" = - ] || { STUDIO_UNIT_TAG="$3"; export STUDIO_UNIT_TAG; }
     [ -z "${4:-}" ] || { STUDIO_START_DIR="$4"; export STUDIO_START_DIR; }
@@ -1261,8 +1262,8 @@ test_guard_merge_denied() {
            'cd /x && \"$PWD/.github/scripts/merge.sh\" 7'; do
     mg_guard "$MQ" "$c" u1; assert_m_denied "denied in a unit: $c"
   done
-  # Review fix: matching is on the path tail, so the script's own dir (./merge.sh) fails open.
-  mg_guard "$MQ/.github/scripts" './merge.sh 2189' u1; assert_allowed "from the script's dir the bare name is not the configured path (fail open)"
+  # Review fix 2: a relative path resolves against the call's cwd, so the script's own dir is no bypass.
+  mg_guard "$MQ/.github/scripts" './merge.sh 2189' u1; assert_m_denied "cwd .github/scripts: ./merge.sh is the script"
 }
 test_guard_merge_allowed() {
   mg_proj a "$MG_VAL"
@@ -1334,10 +1335,27 @@ test_guard_merge_heredoc_body() {
   _many="$(awk 'BEGIN { for (i = 0; i < 3000; i++) printf "$( "; }')"
   mg_guard "$MQ" "echo \\\"$_many\\\"" u1; assert_allowed "3000 unclosed \$( fail open"
 }
+# Review fix 2: relative paths resolve against the call's cwd, and cd segments
+# move it; an unresolvable cd fails closed for the script's basename only.
+test_guard_merge_cwd_and_cd() {
+  mg_proj cd "$MG_VAL"; mkdir -p "$MQ/other" "$MQ/web-tools"; : > "$MQ/other/merge.sh"
+  for c in 'cd .github/scripts && ./merge.sh 1' 'cd .github/scripts; ./merge.sh 1' '(cd .github/scripts; sh merge.sh 1)' \
+           '(cd .github/scripts && ./merge.sh 1)' 'cd .github && cd scripts && ./merge.sh 1' 'cd web-tools && ../.github/scripts/merge.sh 1' \
+           'cd \"$D\" && ./merge.sh 1' 'cd $(git rev-parse --show-toplevel)/x && ./merge.sh 1' 'cd ~/x && sh merge.sh' 'pushd .github/scripts && ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "cd then the script: $c"
+  done
+  mg_guard "$MQ/web-tools" '../.github/scripts/merge.sh 1' u1; assert_m_denied "cwd web-tools: ../.github/scripts/merge.sh"
+  for c in 'cd other && ./merge.sh 1' 'cd other && sh merge.sh' '(cd .github/scripts); ./merge.sh 1' 'cd \"$D\" && ./build.sh' \
+           'cd .github/scripts && cat merge.sh' 'cd .github/scripts && git add merge.sh' 'cd .github/scripts && bash -n merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "not the script: $c"
+  done
+  mg_guard "$MQ/other" './merge.sh 1' u1; assert_allowed "cwd other: an unrelated merge.sh"
+  mg_guard "$MQ/.github/scripts" 'git commit -m \"$(cat <<'"'"'EOF'"'"'\n./merge.sh is fixed\nEOF\n)\"' u1; assert_allowed "commit text naming it from its dir"
+}
 # Matching is on the path tail; an interpreter word is never the script.
 test_guard_merge_paths_and_interpreters() {
   mg_proj p "$MG_VAL"
-  for c in 'web-tools/merge.sh 1' 'cd .github/scripts && ./merge.sh 1' 'merge.sh 1' 'command -v .github/scripts/merge.sh' 'command -V .github/scripts/merge.sh'; do
+  for c in 'web-tools/merge.sh 1' 'merge.sh 1' 'command -v .github/scripts/merge.sh' 'command -V .github/scripts/merge.sh'; do
     mg_guard "$MQ" "$c" u1; assert_allowed "not the configured path: $c"
   done
   for c in './.github/scripts/merge.sh 1' '/abs/clone/.github/scripts/merge.sh 1' 'command .github/scripts/merge.sh 1'; do
@@ -1362,7 +1380,7 @@ test_guard_merge_paths_and_interpreters() {
 gs_proj() { GQ="$TMP/gs $1"; mkdir -p "$GQ/.studio" "$GQ/.github/scripts"; ( cd "$GQ" && git init -q ) >/dev/null 2>&1
   printf '{\n  "gate_command": "%s"\n}\n' "$2" > "$GQ/.studio/config.json"; GQ="$(cd "$GQ" && pwd -P)"; }
 # gs_guard DIR JSON_CMD [START_DIR] — the guard with cwd DIR (and STUDIO_START_DIR), outside a unit; exit 0 asserted; stdout $TMP/ap.out.
-gs_guard() { ptu_in Bash "{\"command\":\"$2\"}" > "$TMP/gg.in"; _gst=0
+gs_guard() { printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$(cd "$1" && pwd -P)" "$2" > "$TMP/gg.in"; _gst=0
   ( cd "$1" || exit 9; unset STUDIO_UNIT_TAG STUDIO_START_DIR; [ -z "${3:-}" ] || { STUDIO_START_DIR="$3"; export STUDIO_START_DIR; }; sh "$GODOT_GUARD" ) \
     < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
   assert_eq 0 "$_gst" "the Godot guard exits 0"; }
@@ -1380,9 +1398,9 @@ test_guard_gate_script_denied() {
   assert_g_denied "redirected bare run" '\.github/scripts/run-tests\.sh > /tmp/g\.log 2>&1'
   assert_contains "$TMP/ap.out" 'gate script `.github/scripts/run-tests.sh` (gate_command)' "it names the script"
   gs_guard "$GQ" 'sh .github/scripts/run-tests.sh'; assert_g_denied "sh G" 'sh \.github/scripts/run-tests\.sh'
-  # Review fix: matching is on the path tail; from the script's own dir the bare name fails open.
+  # Review fix 2: a relative path resolves against the call's cwd and the command's cd segments.
   for c in './run-tests.sh' 'bash run-tests.sh' '. run-tests.sh'; do
-    gs_guard "$GQ/.github/scripts" "$c"; assert_allowed "from the script's dir: $c (fail open)"
+    gs_guard "$GQ/.github/scripts" "$c"; assert_g_denied "from the script's dir (the call's cwd): $c"
   done
   for c in 'bash .github/scripts/run-tests.sh' '. .github/scripts/run-tests.sh'; do
     gs_guard "$GQ" "$c"; assert_g_denied "from the root: $c"
@@ -1500,6 +1518,17 @@ test_guard_gate_heredoc_bodies() {
   done
   gs_guard "$GQ" "x=\\\"\$(cat <<${_q}EOF${_q}\\nit${_q}s\\nEOF\\n)\\\"; .github/scripts/run-tests.sh"; assert_g_denied "a run after the heredoc \"\$(…)\" is still g"
   gs_guard "$GQ" "echo \\\"\$(cat <<EOF\\nx\\nEOF\\ngodot -s a.gd)\\\""; assert_denied "a command after the heredoc, inside the \"\$(…)\", is followed"
+}
+test_guard_gate_cwd_and_cd() {
+  gs_proj cd .github/scripts/run-tests.sh; mkdir -p "$GQ/other"; : > "$GQ/other/run-tests.sh"
+  for c in 'cd .github/scripts && ./run-tests.sh' 'cd .github/scripts; ./run-tests.sh' '(cd .github/scripts; sh run-tests.sh)' \
+           'cd \"$D\" && ./run-tests.sh' 'sh -c \"cd .github/scripts && ./run-tests.sh\"' 'echo \"$(cd .github/scripts && ./run-tests.sh)\"'; do
+    gs_guard "$GQ" "$c"; assert_g_denied "cd then the gate script: $c"
+  done
+  for c in 'cd other && ./run-tests.sh' '(cd .github/scripts); ./run-tests.sh' 'cd \"$D\" && ./build.sh' 'cd .github/scripts && cat run-tests.sh'; do
+    gs_guard "$GQ" "$c"; assert_allowed "not the gate script: $c"
+  done
+  gs_guard "$GQ/other" './run-tests.sh'; assert_allowed "cwd other: an unrelated run-tests.sh"
 }
 test_guard_gate_paths_and_interpreters() {
   gs_proj ph .github/scripts/run-tests.sh
@@ -1685,9 +1714,9 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
   test_guard_reads_stdin_without_detector test_guard_unesc_bf_u \
-  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd \
   test_guard_gate_script_denied test_guard_gate_script_allowed test_guard_gate_command_sources test_guard_gate_fail_open test_guard_gate_unsafe_value \
-  test_guard_sh_c_recursion test_guard_quoted_subst_and_backticks test_guard_shell_options test_guard_md_mode_unchanged test_guard_gate_heredoc_bodies test_guard_gate_paths_and_interpreters \
+  test_guard_sh_c_recursion test_guard_quoted_subst_and_backticks test_guard_shell_options test_guard_md_mode_unchanged test_guard_gate_heredoc_bodies test_guard_gate_paths_and_interpreters test_guard_gate_cwd_and_cd \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \

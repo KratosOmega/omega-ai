@@ -1,7 +1,7 @@
 # godot-cmd.awk — the game-dev studio's Godot command detector, shared by
 # hooks/godot-guard.sh (#59 R4, #66 R1) and studio-brief (#66 R4). Data, not
 # a command: run it as
-#   LC_ALL=C awk -v mode=json|md [-v out=rows|hook|rewrite] [-v nonl=1] [-v gs=SCRIPT] [-v ms=SCRIPT] -f godot-cmd.awk [FILE]
+#   LC_ALL=C awk -v mode=json|md [-v out=rows|hook|rewrite] [-v nonl=1] [-v gs=SCRIPT] [-v ms=SCRIPT] [-v top=DIR -v pwd=DIR] -f godot-cmd.awk [FILE]
 # LC_ALL=C makes length/substr count bytes under every awk (macOS awk always
 # does; gawk does only in the C locale).
 #
@@ -38,8 +38,14 @@
 # a cluster holds c, e or m. Options are the words starting - or + up to the
 # first other word (-- ends them; a shell's -o or +o cluster takes the next
 # word). command -v / -V X only looks X up. Before the Godot checks, when
-# that word names (hit: it is the path, or ends in /<path>, a leading ./
-# dropped; a bare name matches only a script at the repo root)
+# that word names the script (names): a relative path resolves against the
+# call's cwd (the payload's "cwd", else pwd), moved by the command's own
+# cd/pushd segments (a ( … ) subshell's cd ends with it; a queued nested text
+# starts where it was queued), and must be top/<path>; an absolute one
+# matches by tail (it is the path or ends in /<path>); a bare first word is a
+# PATH lookup and matches only a root-level script. A cd whose target cannot
+# be known ($…, `…`, ~, -, popd), or a $VAR/… path, fails closed: any path
+# with the script's basename names it. The scripts:
 #   g  gs (the project's gate script, relative to the repo root, #60; set by
 #      the hook in every session);
 #   m  ms (the project's merge script, #113; set by the hook only inside an
@@ -84,6 +90,7 @@ BEGIN {
   NL = 0; NS = 0
   MB = ms; while (substr(MB, 1, 2) == "./") MB = substr(MB, 3)
   GB = gs; while (substr(GB, 1, 2) == "./") GB = substr(GB, 3)
+  TOP = top; sub(/\/+$/, "", TOP)
 }
 { L[++NL] = $0 }
 END {
@@ -122,17 +129,24 @@ function json_main(   s, i, re, raw, cmd, qi) {
   if (!match(s, re)) return
   raw = substr(s, RSTART, RLENGTH); sub(/^"command"[ \t]*:[ \t]*"/, "", raw); raw = substr(raw, 1, length(raw) - 1)
   cmd = unesc(raw)
-  if (tolower(cmd) !~ /godot/ && (MB == "" || !index(cmd, MB)) && (GB == "" || !index(cmd, GB))) return
+  # Prefilter by basename: a relative ./x run from its own dir holds only that.
+  if (tolower(cmd) !~ /godot/ && (MB == "" || !index(cmd, bn(MB))) && (GB == "" || !index(cmd, bn(GB)))) return
   # #63 item 3: the texts parse() and check() queued (sh -c strings, "$(…)"
   # and backtick bodies) are parsed after the outer text, to depth 3.
+  # The call's cwd (the payload's "cwd", else the hook's -v pwd): relative
+  # script paths resolve against it, and cd segments move it (CWD "" = unknown).
+  CWD = pwd
+  if (match(s, /"cwd"[ \t]*:[ \t]*"([^"\\]|\\.)*"/)) { CWD = substr(s, RSTART, RLENGTH); sub(/^"cwd"[ \t]*:[ \t]*"/, "", CWD); CWD = unesc(substr(CWD, 1, length(CWD) - 1)) }
+  if (substr(CWD, 1, 1) != "/") CWD = ""
+  CWD = norm(CWD); CSD = 0
   DEPTH = 0; NQ = 0; parse(cmd, 1, 1)
   for (qi = 1; qi <= NQ; qi++)
-    if (tolower(QT[qi]) ~ /godot/ || (GB != "" && index(QT[qi], GB)) || (MB != "" && index(QT[qi], MB))) { DEPTH = QD[qi]; parse(QT[qi], 1, 1) }
+    if (tolower(QT[qi]) ~ /godot/ || (GB != "" && (index(QT[qi], GB) || index(QT[qi], bn(GB)))) || (MB != "" && (index(QT[qi], MB) || index(QT[qi], bn(MB))))) { DEPTH = QD[qi]; CWD = QC[qi]; CSD = 0; parse(QT[qi], 1, 1) }
   if (out == "hook") emit_hook(); else emit_rows()
 }
 # enqueue T — queue T, a nested command text, one level deeper (json only;
 # deeper than 3 is ignored: fail open).
-function enqueue(t) { if (DEPTH < 3 && t ~ /[^ \t\n]/) { NQ++; QT[NQ] = t; QD[NQ] = DEPTH + 1 } }
+function enqueue(t) { if (DEPTH < 3 && t ~ /[^ \t\n]/) { NQ++; QT[NQ] = t; QD[NQ] = DEPTH + 1; QC[NQ] = CWD } }
 # subst_end S FROM — where the ) closing a $( whose body starts at FROM is,
 # quotes and nested parentheses tracked and heredoc bodies (<<X, <<-X,
 # <<'X', <<"X") skipped whole; 0 when unclosed, or past a budget of 200000
@@ -361,6 +375,9 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
     if (c == "&" && (substr(cmd, k - 1, 1) == ">" || substr(cmd, k - 1, 1) == "<" || substr(cmd, k + 1, 1) == ">")) {
       if (!inw) ws_ = k; cur = cur c; inw = 1; we_ = k; continue
     }
+    # json: a ( ... ) subshell's cd does not outlive it.
+    if (mode == "json" && c == "(") { endcmd(); CST[++CSD] = CWD; continue }
+    if (mode == "json" && c == ")") { endcmd(); if (CSD > 0) CWD = CST[CSD--]; continue }
     if (c == ";" || c == "&" || c == "|" || c == "\n" || c == "(" || c == ")") { endcmd(); continue }
     if (c == " " || c == "\t") { flush(); continue }
     if (!inw) ws_ = k
@@ -383,10 +400,11 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, r) {
     break
   }
   if (i > nw) return
+  if (mode == "json" && (w[i] == "cd" || w[i] == "pushd" || w[i] == "popd")) { cd_to(i); return }
   if (mode == "json") {
     r = run_word(i)
-    if (r && hit(w[r], GB)) { add_seg("g", i); return }
-    if (r && hit(w[r], MB)) { add_seg("m", i); return }
+    if (r && names(w[r], GB, r > i)) { add_seg("g", i); return }
+    if (r && names(w[r], MB, r > i)) { add_seg("m", i); return }
   }
   b = w[i]; sub(/.*\//, "", b); b = tolower(b)
   if (b !~ /^godot/ && w[i] !~ /^\$\{?(GODOT|GODOT_PATH|GODOT_BIN)\}?$/) return
@@ -414,6 +432,43 @@ function hit(x, p,   lx, lp) {
   while (substr(x, 1, 2) == "./") x = substr(x, 3)
   lx = length(x); lp = length(p)
   return p != "" && (x == p || (lx > lp && substr(x, lx - lp) == "/" p))
+}
+# norm P — absolute path P with . and .. segments and repeated / folded; "" stays "".
+function norm(p,   n, a, o, k, m) {
+  if (p == "") return ""
+  n = split(p, a, "/"); m = 0
+  for (k = 1; k <= n; k++) {
+    if (a[k] == "" || a[k] == ".") continue
+    if (a[k] == "..") { if (m > 0) m--; continue }
+    o[++m] = a[k]
+  }
+  p = ""; for (k = 1; k <= m; k++) p = p "/" o[k]
+  return p == "" ? "/" : p
+}
+# cd_to I — word I is cd, pushd or popd: move CWD to its target. A target
+# that cannot be known (none, ~, -, $…, `…`, popd) makes CWD unknown ("").
+function cd_to(i,   j, t) {
+  if (w[i] == "popd") { CWD = ""; return }
+  for (j = i + 1; j <= nw && w[j] ~ /^-./; j++) ;
+  t = (j <= nw) ? w[j] : ""
+  if (t == "" || t == "-" || t ~ /^~/ || index(t, "$") || index(t, "`") || CWD == "" && substr(t, 1, 1) != "/") { CWD = ""; return }
+  CWD = (substr(t, 1, 1) == "/") ? norm(t) : norm(CWD "/" t)
+}
+# names X P ARG — word X runs the configured script P (repo-root relative).
+# ARG: X is a shell's or source's script argument (searched in the cwd);
+# otherwise a bare first word is a PATH lookup and names only a root-level P.
+# An absolute X matches by tail (hit); a relative one resolves against CWD
+# and must be TOP/P (by tail when TOP is unknown or not its prefix). With
+# CWD unknown it fails closed on P's basename.
+function names(x, p, arg,   f) {
+  if (p == "") return 0
+  if (substr(x, 1, 1) == "/") return hit(x, p)
+  if (substr(x, 1, 1) == "$") return hit(x, p) || bn(x) == bn(p)   # $VAR/…: the base is unknown, fail closed
+  if (!arg && index(x, "/") == 0) return hit(x, p)
+  if (CWD == "") return bn(x) == bn(p)
+  f = norm(CWD "/" x)
+  if (TOP != "" && substr(f, 1, length(TOP) + 1) == TOP "/") return f == TOP "/" p
+  return hit(f, p)   # top unknown, or the cwd spelled through a symlink: by tail
 }
 function run_word(i,   b, j, t, sc, sh) {
   b = bn(w[i])
