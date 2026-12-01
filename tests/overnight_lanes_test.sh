@@ -82,13 +82,16 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   cost <usd>      the result event's total_cost_usd (default 1)
 #   nocost          no result event (the runner estimates the unit's cost)
 #   sleep <s>       sleep s seconds
-#   waitfor <path>  poll up to 60 s for <path> to exist and be non-empty
+#   waitfor <path>  poll up to 60 s (by the clock) for <path> to exist and be non-empty
 #                   (e.g. a peer run's landed.tsv); the unit then goes on
 #   waitexist <path> as waitfor, but an empty file counts (a stop file, a
 #                   release file). In waitfor, waitafter and waitexist paths
 #                   @RUN@ stands for $STUDIO_RUN_DIR. A wait that reaches its
-#                   ceiling (STUB_WAIT_TICKS, default 600 ticks of 0.1 s)
-#                   appends its path to $CALLS/wait.timeout.
+#                   ceiling (STUB_WAIT_SECONDS, default 60, an epoch deadline;
+#                   STUB_WAIT_TICKS=n is an alias for (n + 9) / 10 seconds when
+#                   STUB_WAIT_SECONDS is unset) appends its path to
+#                   $CALLS/wait.timeout. bggate's wait for its pid file uses
+#                   the same ceiling.
 #   gate <s>        studio-gate studio-test around a sleep of s seconds,
 #                   logging `s|e <story> <epoch>` lines to $CALLS/gate.iv
 #   bggate <s>      studio-gate studio-test around a sleep of s seconds,
@@ -189,6 +192,11 @@ if [ "${1:-}" = "--version" ]; then
   echo "2.1.287 (Claude Code)"; exit 0
 fi
 id="${STUDIO_STORY:-}"; prompt="${2:-}"
+# The ceiling of every wait below, in seconds of wall clock (an epoch deadline, not a tick count).
+if [ -n "${STUB_WAIT_SECONDS:-}" ]; then _sws="$STUB_WAIT_SECONDS"
+elif [ -n "${STUB_WAIT_TICKS:-}" ]; then _sws=$(( (STUB_WAIT_TICKS + 9) / 10 )); else _sws=60; fi
+# swait TEST PATH — poll every 0.1 s until `[ TEST PATH ]` holds or the ceiling passes.
+swait() { _wd=$(( $(date +%s) + _sws )); while [ ! "$1" "$2" ] && [ "$(date +%s)" -le "$_wd" ]; do sleep 0.1; done; }
 case "$prompt" in
   *--gate-repair*) kind="$id.gate" ;;
   *--land*) case "${STUDIO_REPAIR:-}" in sync:*) kind="$id.sync" ;; *) kind="$id.land" ;; esac ;;
@@ -344,11 +352,11 @@ for act in "$@"; do
     "cost "*)         cost="${act#cost }" ;;
     nocost)           cost="" ;;
     "sleep "*)        sleep "${act#sleep }" ;;
-    "waitfor "*)      _wf="$(printf '%s' "${act#waitfor }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -s "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "waitfor "*)      _wf="$(printf '%s' "${act#waitfor }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -s "$_wf"
                       [ -s "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
-    "waitexist "*)    _wf="$(printf '%s' "${act#waitexist }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -e "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "waitexist "*)    _wf="$(printf '%s' "${act#waitexist }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -e "$_wf"
                       [ -e "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
     "gate "*)         s="${act#gate }"
                       sh "$(dirname "$STUB_STATE_BIN")/studio-gate" studio-test -- sh -c \
@@ -359,7 +367,7 @@ for act in "$@"; do
                       # shells are), left running when the session ends.
                       perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh "$(dirname "$STUB_STATE_BIN")/studio-gate" studio-test -- \
                         sh -c "echo \$\$ > '$CALLS/bggate.pid'; sleep $s" < /dev/null > /dev/null 2>&1 &
-                      _bi=0; while [ ! -s "$CALLS/bggate.pid" ] && [ "$_bi" -lt 600 ]; do sleep 0.1; _bi=$((_bi + 1)); done ;;
+                      swait -s "$CALLS/bggate.pid" ;;
     "emit "*)         cat "${act#emit }" ;;
     "stop "*)         terminal=1; w="$(story_wt)"
                       ( [ -z "$w" ] || cd "$w"; st ledger "Stop: ${act#stop }" ) ;;
@@ -435,8 +443,8 @@ for act in "$@"; do
     "push_main "*)    push_to main "${act#push_main }" ;;
     "dirty "*)        w="$(story_wt)"; : > "$w/${act#dirty }" ;;
     "mark "*)         echo 1 > "${act#mark }" ;;
-    "waitafter "*)    _wf="$(printf '%s' "${act#waitafter }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -s "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "waitafter "*)    _wf="$(printf '%s' "${act#waitafter }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -s "$_wf"
                       [ -s "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
     localcommit)      w="$(story_wt)"; git -C "$w" commit -q --allow-empty -m "local: not pushed" ;;
     rmwt)             w="$(story_wt)"; git worktree remove --force "$w" ;;
@@ -5649,11 +5657,16 @@ test_stub_waitexist_and_run_token() {
   assert_eq 1 "$([ $(( $(date +%s) - _sw_t0 )) -lt 5 ] && echo 1 || echo 0)" "waitexist on an existing empty file returns at once"
   assert_missing "$_sw/calls/wait.timeout" "an existing empty file is no timeout"
   printf 'waitexist @RUN@/gone; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/gone" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "a missing path hits its ceiling and is recorded, @RUN@ expanded"
+  # STUB_WAIT_TICKS stays an alias (ticks / 10, rounded up, in seconds) while no STUB_WAIT_SECONDS is set.
+  printf 'waitexist @RUN@/gone2; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
+  ( cd "$_sw" && STUB_WAIT_TICKS=5 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+      sh "$FAKE/claude" -p go ) > /dev/null 2>&1
+  assert_eq "$_sw/run/gone2" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "the STUB_WAIT_TICKS alias still sets the ceiling"
   printf 'waitfor @RUN@/x; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/x" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "waitfor still needs a non-empty file; an empty one is recorded at its ceiling"
   printf 'noop; waitafter @RUN@/y\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"; echo done > "$_sw/run/y"
@@ -5661,7 +5674,7 @@ test_stub_waitexist_and_run_token() {
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_missing "$_sw/calls/wait.timeout" "waitafter on a non-empty file (@RUN@ expanded) is no timeout"
   rm -f "$_sw/run/y"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/y" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "waitafter on a missing file hits its ceiling and is recorded, @RUN@ expanded"
 }
