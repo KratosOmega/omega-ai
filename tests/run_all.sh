@@ -28,8 +28,9 @@
 # The heavy-suite lock: a full run (no TEST_SUITES) takes <git common dir>/heavy-suite.lock/
 # before it starts, so full runs on one machine take turns, and waits (never refuses) while
 # another run holds it, naming the holder. The owner file is key=value lines (label, pid,
-# started, host, cwd). A holder on this host whose pid no longer runs run_all.sh is stale and
-# taken over; a lock with no owner file, a hand-made one, or another host's is waited on.
+# started, host, cwd, epoch). A holder on this host whose pid is gone, or was reused by a
+# process that started after the lock, is stale and taken over; a lock with no owner file, a
+# hand-made one, another host's, or a live holder that cannot be dated is waited on.
 # Never mkdir it by hand. Partial runs and run_affected.sh never take it.
 # Exit: 0 green · 1 a check failed · 2 usage or table error · 128+N on INT/TERM/HUP.
 set -u
@@ -44,14 +45,25 @@ in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
 # ---- the heavy-suite lock (LOCK, LOCK_HELD, LOCK_LABEL, HOST; see the header)
 # lk_get KEY TEXT — the value of the first KEY= line of TEXT.
 lk_get() { printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n 1; }
-# lk_stale TEXT — an owner that can be checked and is gone: a pid= line, this host, and no
-# process with that pid whose argv names run_all.sh. ps, not kill -0 (EPERM on another
-# user's live pid).
+# lk_stale TEXT — an owner that can be checked (a pid= line, this host) and is gone: either no
+# process has that pid (kill -0 fails, and not with EPERM: a pid we may not signal still
+# exists), or the pid was reused: a live process whose argv does not name run_all.sh and that
+# started after the lock was taken (owner epoch= against ps etime). A live holder that cannot
+# be dated (no epoch=, no etime) or whose argv cannot be read is never stale.
 lk_stale() {
   _ls_p="$(lk_get pid "$1")"; posint "$_ls_p" || return 1
   [ "$(lk_get host "$1")" = "$HOST" ] || return 1
-  case "$(ps -o args= -p "$_ls_p" 2>/dev/null)" in *run_all.sh*) return 1 ;; esac
-  return 0
+  if ! _ls_k="$(LC_ALL=C kill -0 "$_ls_p" 2>&1)"; then
+    case "$_ls_k" in *ermit*) ;; *) return 0 ;; esac
+  fi
+  _ls_a="$(ps -o args= -p "$_ls_p" 2>/dev/null)"
+  case "$_ls_a" in ''|*run_all.sh*) return 1 ;; esac
+  _ls_e="$(lk_get epoch "$1")"; posint "$_ls_e" || return 1
+  _ls_t="$(ps -o etime= -p "$_ls_p" 2>/dev/null | awk '{ s = $1; d = 0
+    if (index(s, "-")) { split(s, a, "-"); d = a[1]; s = a[2] }
+    n = split(s, b, ":"); t = 0; for (i = 1; i <= n; i++) t = t * 60 + b[i]; print d * 86400 + t }')"
+  posint "$_ls_t" || [ "$_ls_t" = 0 ] || return 1
+  [ $(( $(date +%s) - _ls_t )) -ge "$_ls_e" ]
 }
 # lk_holder — the holder, as the waiting line names it.
 lk_holder() {
@@ -95,8 +107,8 @@ lk_acquire() {
     fi
     sleep "$LOCK_POLL"
   done
-  printf 'label=%s\npid=%s\nstarted=%s\nhost=%s\ncwd=%s\n' "$LOCK_LABEL" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    "$HOST" "$(pwd -P)" > "$LOCK/owner.$$" && mv "$LOCK/owner.$$" "$LOCK/owner" \
+  printf 'label=%s\npid=%s\nstarted=%s\nhost=%s\ncwd=%s\nepoch=%s\n' "$LOCK_LABEL" "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$HOST" "$(pwd -P)" "$(date +%s)" > "$LOCK/owner.$$" && mv "$LOCK/owner.$$" "$LOCK/owner" \
     || { rm -f "$LOCK/owner.$$"; rmdir "$LOCK" 2>/dev/null; die2 "cannot write $LOCK/owner"; }
   LOCK_HELD=1
 }
@@ -199,6 +211,7 @@ NOROW=""; for _s in $SEL; do in_list "$_s" "$ORDER" || { ORDER="$ORDER $_s"; NOR
 # traps below exits through the EXIT trap, which releases a held lock.
 LOCK=""; LOCK_HELD=0; LOCK_POLL="${RUN_ALL_LOCK_POLL:-5}"; LOCK_NOTE="${RUN_ALL_LOCK_NOTE:-300}"
 case "$LOCK_POLL" in ''|*[!0-9.]*|.*|*.|*.*.*) die2 "RUN_ALL_LOCK_POLL must be a positive number, got '$LOCK_POLL'" ;; esac
+case "$LOCK_POLL" in *[1-9]*) ;; *) die2 "RUN_ALL_LOCK_POLL must be a positive number, got '$LOCK_POLL'" ;; esac
 posint "$LOCK_NOTE" || die2 "RUN_ALL_LOCK_NOTE must be a positive integer, got '$LOCK_NOTE'"
 if [ "$PARTIAL" = 0 ] && [ -z "${TEST_NO_LOCK:-}" ] && [ -z "${RUN_ALL_TABLE:-}" ] && [ -z "${RUN_ALL_SUITES_DIR:-}" ]; then
   _lk_c="$(git -C "$SELF_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
