@@ -844,6 +844,8 @@ test_execute_debug_repair() {
   assert_contains "$E" 'Stop: \[human\] debug repair — <precondition>' "a missed precondition"
   assert_contains "$E" 'match across processes but differ within one' "the determinism triage recipe"
   assert_eq 1 "$(section_count "$E" '^## 12[.] ' 'Never ships, never lands')" "§12 never ships"
+  assert_contains "$E" '`land`, `sync`, `gate` or `debug`), committed as their red stop is' "§8 wrap-up names the debug repair's out-of-time stop"
+  assert_eq 1 "$(section_count "$E" '^## 12[.] ' 'Stop: debug repair out of time — done …; left …')" "§12 says what a debug repair does at wrap-up"
 }
 section_count() {
   awk -v h="$2" -v p="$3" '/^## / { s = ($0 ~ h) } s && index($0, p) { n++ } END { print n + 0 }' "$1"
@@ -866,7 +868,7 @@ test_execute_operator_messages() {
   assert_contains "$E" "committed with the unit's next ledger commit" "commit with the next ledger commit"
   assert_contains "$E" 'a red stop pushes nothing' "push only what the unit pushes"
   assert_contains "$E" 'is committed in a `chore(studio): ledger` commit before the unit ends' "the closing ledger commit"
-  assert_contains "$E" 'for what you build, record a `Stop:` with the conflict instead' "the conflict rule"
+  assert_contains "$E" 'for what you build, record a `Stop: \[scope\] …` with the conflict instead' "the conflict rule: a scope stop"
   assert_eq 2 "$(section_count "$E" '^## 0[.] ' '(see §8, Operator messages)')" "§0 points at the block twice (lane base line, (c))"
   assert_eq 1 "$(section_count "$E" '^## 7[.] ' '(see §8, Operator messages)')" "§7 points at the block"
   assert_eq 1 "$(section_count "$E" '^## 9[.] ' '(see §8, Operator messages)')" "§9 points at the block"

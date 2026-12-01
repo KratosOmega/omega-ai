@@ -2082,11 +2082,13 @@ test_lanes_stop_repairable_table() {
       [ "$_g" = "$1" ] || printf 'want %s got %s: [%s] %s/%s/%s/%s/[%s]/%s/%s\n' "$1" "$_g" "$2" \
         "$STOP_LABEL" "$STOP_SRC" "$SRT_ISO" "$SIG_STAGE" "$UNIT_DENY_NOTE" "$_rs_srep" "$STOP_REPAIRS"
     }
-    for r in "boom" "[bug] boom" "[Taste] x" "[taste]x" " [taste] x" "t boom" "e x" "[*] x" "x [env] y"; do c yes "$r"; done
+    for r in "boom" "[bug] boom" "[taste]x" " [taste] x" "t boom" "e x" "[*] x" "x [env] y" "[env]_x"; do c yes "$r"; done
     for k in taste scope perm env human; do c no "[$k] x"; done
+    # Review fix 6: any case, then a space, a colon or a dash.
+    for r in "[Taste] x" "[ENV] x" "[env]: x" "[env]:x" "[env]- x" "[env]–x" "[env]—x" "[Scope]— x"; do c no "$r"; done
     for r in "gate red — x" "gate timed out — x" "gate timed out" "gate repair red — x" "land repair red — x" \
              "sync repair red — x" "gate repair out of time — done a; left b" "land repair out of time — x" \
-             "sync repair out of time — x" "push rejected — x" \
+             "sync repair out of time — x" "debug repair out of time — done a; left b" "push rejected — x" \
              "worktree setup failed — exit 5" "adopt sync — T1: empty range" "check — x"; do c no "$r"; done
     for l in T1 T12 T12-retry; do c yes boom "$l"; done
     for l in "" T Tx T1x T1-retry-x final-review check finish debug-repair; do c no boom "$l"; done
@@ -2118,6 +2120,18 @@ test_lanes_stop_repair_then_lands() {
   assert_contains "$(last_lanes_dir)/report.md" "^| 3 | A-debug-repair | " "the report names the debug-repair unit"
   assert_contains "$(last_lanes_dir)/events.jsonl" '"state":"debug-repair"' "its story_state"
   assert_contains "$(last_lanes_dir)/events.jsonl" '"label":"debug-repair","model":"r-m"' "its unit_started"
+}
+# Review fix 7: the T<n> rerun after a successful debug repair gets the
+# runner note of the stopped unit again (the repair session took the first).
+test_lanes_stop_repair_rerun_gets_note() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srnote integration A:-
+  printf 'auto\nlastwords next I will reset the scan; stop boom\ninbox\nauto\nauto\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands"
+  assert_eq "1 A-T1 progress,2 A-T2 stop,3 A-debug-repair progress,4 A-T2 progress,5 A-final-review progress,6 A-finish done," "$(story_rows A)" "the rows"
+  assert_contains "$CALLS/4.inbox" "RUNNER NOTE (previous attempt of T2)" "the rerun gets the stopped unit's runner note"
+  assert_contains "$CALLS/4.inbox" "last words: next I will reset the scan" "with its last words"
 }
 test_lanes_stop_repair_direct_mode() {
   LANES_TASKS=2; LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_TASKS LANES_CONFIG
@@ -6171,7 +6185,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_bound_resume_one_more test_lanes_partial_counts_toward_bound test_lanes_partly_pushed_is_partial test_lanes_uncapped_commit_is_partial \
   test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_partial_successor_gets_checkpoint \
   test_lanes_stop_repairs_zero_today test_lanes_stop_repairable_table \
-  test_lanes_stop_repair_then_lands test_lanes_stop_repair_direct_mode test_lanes_stop_repair_human_category_holds \
+  test_lanes_stop_repair_then_lands test_lanes_stop_repair_rerun_gets_note test_lanes_stop_repair_direct_mode test_lanes_stop_repair_human_category_holds \
   test_lanes_stop_repair_fixed_text_holds test_lanes_stop_repair_never_chains test_lanes_stop_repair_non_task_unit \
   test_lanes_stop_repair_skips_denied_unit test_lanes_stop_repair_plan_stage_holds test_lanes_stop_repair_then_gate_red \
   test_lanes_stop_repair_gate_repair_stop_holds test_lanes_stop_repair_no_progress_holds test_lanes_stop_repair_timed_out_holds \

@@ -831,12 +831,14 @@ stop_repairable() {
   [ "${SIG_STAGE:-}" = execute ] || return 1                                         # 4a
   [ -z "${UNIT_DENY_NOTE:-}" ] || return 1                                           # 5
   _xr_r="${STOP_ENDING#stop: }"
-  for _xr_c in $STOP_HUMAN_CATS; do                                                  # 6
-    case "$_xr_r" in "[$_xr_c] "*) return 1 ;; esac      # quoted: a literal bracket, not a glob
+  # 6: any case, then a space, a colon or a dash (- – —): `[env]: x` and `[ENV] x` name env.
+  _xr_lc="$(printf '%s' "$_xr_r" | cut -c1-12 | tr 'A-Z' 'a-z')"
+  for _xr_c in $STOP_HUMAN_CATS; do
+    case "$_xr_lc" in "[$_xr_c] "*|"[$_xr_c]:"*|"[$_xr_c]-"*|"[$_xr_c]–"*|"[$_xr_c]—"*) return 1 ;; esac   # quoted: a literal bracket
   done
   case "$_xr_r" in                                                                   # 7
     "gate red — "*|"gate timed out"*|"gate repair red — "*|"land repair red — "*|"sync repair red — "*|\
-    "gate repair out of time — "*|"land repair out of time — "*|"sync repair out of time — "*|\
+    "gate repair out of time — "*|"land repair out of time — "*|"sync repair out of time — "*|"debug repair out of time — "*|\
     "push rejected — "*|"worktree setup"*|"adopt sync — "*|"check — "*) return 1 ;;
   esac
   return 0
@@ -857,6 +859,10 @@ stop_repair() {
   if lane_halt; then ENDING="$(lane_halt_reason)"; return 1; fi
   if run_budget_out; then ENDING="stop: run budget"; return 1; fi
   _dr_r="${STOP_ENDING#stop: }"; _dr_l="$STOP_LABEL"     # before run_unit resets STOP_LABEL
+  # Review fix 7: the stopped unit's runner note, as carry_hold built it (none
+  # when it wrote a checkpoint: studio-brief carries that). The repair session
+  # may take the queued copy, so the task's rerun gets it again below.
+  _dr_note=""; [ "$(ckpt_wrote "$_dr_l")" != 0 ] || _dr_note="$(carry_note 0 "$_dr_l")"
   story_write "$1" debug-repair
   snapshot "$UNIT_DIR/stops.before"
   _dr_b="$(ledger_of "$FEATURE_DIR" | grep -c '^- [0-9-]* Repair: stop — ')"
@@ -870,7 +876,11 @@ stop_repair() {
   take_new_stop "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after"
   _dr_a="$(ledger_of "$FEATURE_DIR" | grep -c '^- [0-9-]* Repair: stop — ')"
   if [ -n "$NEW_STOP" ]; then row "$n" debug-repair stop; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"; return 1; fi
-  if [ "$_dr_a" -gt "$_dr_b" ]; then row "$n" debug-repair progress; story_write "$1" running; return 0; fi
+  if [ "$_dr_a" -gt "$_dr_b" ]; then
+    row "$n" debug-repair progress; story_write "$1" running
+    [ -z "$_dr_note" ] || carry_queue "$_dr_l" "$_dr_note"
+    return 0
+  fi
   _dr_o="$(unit_outcome)"
   case "$_dr_o" in
     "timed out") row "$n" debug-repair "timed out"

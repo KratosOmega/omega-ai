@@ -1026,10 +1026,10 @@ runs exactly one unit, writes its state, commits, pushes, and ends the turn.
   (§4a rule 4 counts it); `git add .studio/ledger`;
   `git commit -m "chore(studio): checkpoint T<n>"`; push (`git push -u origin <branch>`, §8's push rule);
   end the turn. A final-review unit writes `final-review checkpoint: …` and
-  commits `chore(studio): checkpoint final-review`. Repair units (§9, §11)
+  commits `chore(studio): checkpoint final-review`. Repair units (§9, §11, §12)
   have no retry: they write
   `Stop: <kind> repair out of time — done …; left …` instead (`<kind>`:
-  `land`, `sync` or `gate`), committed as their red stop is. A check or
+  `land`, `sync`, `gate` or `debug`), committed as their red stop is. A check or
   finish unit commits and pushes its green fixes and ends the turn.
 - **Every stop** (§0's preconditions and isolation stops, §6's hard-stop
   list, §7 step 1's exit 2 and exit 3, a red gate under a lane, a failed push
@@ -1126,7 +1126,7 @@ is committed in a `chore(studio): ledger` commit before the unit ends
 pushed under the same rule (a rejected push: §8's push rule).
 
 **Conflicts.** If a message conflicts with the approved plan or spec,
-follow it for how you work; for what you build, record a `Stop:` with the conflict instead (§8's stop rule).
+follow it for how you work; for what you build, record a `Stop: [scope] …` with the conflict instead (§8's stop rule).
 
 After the unit, the runner checks that each `story`, `task` and `retire` message it
 delivered has its line in the feature ledger. An unrecorded one is delivered
@@ -1312,6 +1312,11 @@ replace it, and any miss is `Stop: [human] debug repair — <precondition>`.
   `studio-state ledger "Stop: [<category>] debug repair — <what was ruled out>; <the decision needed>"`,
   committed, with a human-owned category (`human` when no other fits). The
   runner never repairs a debug repair's own Stop.
+- **Wrap-up** (§0, The deadline): a fix that passed its failing tests is
+  committed and pushed with its `Repair: stop — …` line as above; otherwise
+  `studio-state ledger "Stop: debug repair out of time — done …; left …"`,
+  committed. The runner never repairs that Stop: the story holds with it,
+  and a resume runs the task unit again.
 - A git write whose stderr says `could not lock` or `cannot lock ref` is retried, as §0 and §7 do.
 - **Never ships, never lands:** no `shipped` line, no PR, no change to
   `stage` or `task`. This unit never merges, never pushes the target or

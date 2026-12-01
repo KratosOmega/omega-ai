@@ -240,7 +240,7 @@ block() {
     esac
   done
   printf '%s\n' "If a message conflicts with the approved plan or spec, follow it for how you" \
-    'work; for what you build, record a `Stop:` with the conflict instead.'
+    'work; for what you build, record a `Stop: [scope] …` with the conflict instead.'
 }
 
 BLOCKOUT="$(block)"
