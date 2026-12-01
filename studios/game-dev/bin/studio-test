@@ -16,8 +16,10 @@
 # - gate_covers_tests (project config, true|false, default false; read like
 #   gate_command, tree -> $STUDIO_START_DIR -> state root): when true and
 #   gate_command is set, the whole suite is `studio-setup gate` (one gate hold,
-#   who gate) and its status maps to studio-test's: 0, 124 and every status of
-#   128 or more (a signal: 137 is a KILL, never a red suite) pass through;
+#   who gate) and its status maps to studio-test's: 0 only with studio-setup's
+#   `gate_command: green` line (a 0 without it ran nothing: 2, a stop), 124 and
+#   every status of 128 or more (a signal: 137 is a KILL, never a red suite)
+#   pass through; no temp file for studio-setup's output: 2, nothing runs;
 #   studio-setup's own refusal before the command runs (exit 2: not a git
 #   worktree, a backslash in gate_command; its stderr line shows) is 2, which
 #   execute reads as a Stop with the printed message, never a fix round; any
@@ -63,13 +65,25 @@ if [ "$#" -eq 0 ]; then
   if [ "$_st_cov" = 1 ] && [ -z "${STUDIO_TEST_DELEGATED:-}" ]; then
     if [ -n "$(studio_cfg_by cfg_field gate_command "$_st_root")" ]; then
       printf 'studio-test: gate_covers_tests is set — the whole suite runs as gate_command (studio-setup gate)\n' >&2
-      _st_e="$(mktemp "${TMPDIR:-/tmp}/studio-test-gate.XXXXXX")" || _st_e=/dev/null
-      _st_rc=0; STUDIO_TEST_DELEGATED=1 sh "$_st_here/studio-setup" gate 2> "$_st_e" || _st_rc=$?
-      [ "$_st_e" = /dev/null ] || { cat "$_st_e" >&2; }
-      # A command that ran says `gate_command exit <n> — log …`; studio-setup's own refusal does not.
-      _st_ran=1; [ "$_st_e" = /dev/null ] || grep -q '^gate_command exit ' "$_st_e" || _st_ran=0
-      [ "$_st_e" = /dev/null ] || rm -f "$_st_e"
-      if [ "$_st_rc" -eq 0 ] || [ "$_st_rc" -eq 124 ] || [ "$_st_rc" -ge 128 ]; then exit "$_st_rc"; fi
+      # studio-setup's two streams go to temp files so the exit mapping can read
+      # them; with no temp file the suite does not run (fail closed: a stop).
+      _st_d="$(mktemp -d "${TMPDIR:-/tmp}/studio-test-gate.XXXXXX" 2>/dev/null)" && [ -d "$_st_d" ] || {
+        printf 'studio-test: cannot create a temp file under %s — the delegated suite did not run\n' "${TMPDIR:-/tmp}" >&2
+        exit 2
+      }
+      _st_rc=0; STUDIO_TEST_DELEGATED=1 sh "$_st_here/studio-setup" gate > "$_st_d/out" 2> "$_st_d/err" || _st_rc=$?
+      cat "$_st_d/out"; cat "$_st_d/err" >&2
+      # A command that ran says `gate_command exit <n> — log …` or `gate_command: green — log …`;
+      # studio-setup's own refusal, or a gate_command it resolved empty, says neither.
+      _st_ran=0; grep -q '^gate_command exit ' "$_st_d/err" && _st_ran=1
+      _st_green=0; grep -q '^gate_command: green' "$_st_d/out" && _st_green=1
+      rm -f "$_st_d/out" "$_st_d/err"; rmdir "$_st_d" 2>/dev/null
+      if [ "$_st_rc" -eq 0 ]; then
+        [ "$_st_green" = 0 ] || exit 0
+        printf 'studio-test: studio-setup gate ran nothing (no `gate_command: green` line) — not a green suite\n' >&2
+        exit 2
+      fi
+      if [ "$_st_rc" -eq 124 ] || [ "$_st_rc" -ge 128 ]; then exit "$_st_rc"; fi
       if [ "$_st_rc" -eq 2 ] && [ "$_st_ran" = 0 ]; then exit 2; fi
       exit 1
     fi
