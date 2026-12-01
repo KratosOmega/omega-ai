@@ -187,6 +187,7 @@ for the stderr form.
   hook.log                          hook and verb failures, one line each
   inbox/<story>/<id>.msg            a pending message
   inbox/<story>/delivered/<unit tag>/<id>.msg   claimed by that unit
+  inbox/<story>/relay/<unit tag>/<id>.msg       claimed by a subagent of that unit, not yet shown to its main session (holds the agent id)
   inbox/<story>/.lock/              the mkdir lock for ids
   control/<story>.hold | .resume | .stop        written by the verbs
   control/-.held                    single-plan: the held record
