@@ -1000,6 +1000,78 @@ test_lanes_manifest_header_refusals() {
   assert_contains "$LS_ERR" "no manifest at docs/runs/none.md" "names the path"
 }
 
+# ---- #81: the manifest's optional `Final base:` header ----
+# base_branch NAME — origin/NAME cut from origin/integration/demo plus one commit (base.txt); integration fixtures only.
+base_branch() {
+  ( _bb="$(mktemp -d "$TMP/base.XXXXXX")" && git clone -q "$(git -C "$P" remote get-url origin)" "$_bb/c" \
+    && cd "$_bb/c" && git checkout -q -b "$1" origin/integration/demo && printf '%s\n' "$1" > base.txt \
+    && git add base.txt && git commit -qm "$1: base.txt" && git push -q origin "$1" ) >/dev/null 2>&1
+}
+# mf_set_base VALUE — `Final base: VALUE` after Target: in $P/$MFP, committed and pushed on run/demo.
+mf_set_base() {
+  awk -v v="$1" '{ print } /^Target:/ { print "Final base: " v }' "$P/$MFP" > "$P/$MFP.new" && mv "$P/$MFP.new" "$P/$MFP"
+  ( cd "$P" && git commit -qam "manifest: Final base" && git push -q origin run/demo ) >/dev/null 2>&1
+}
+# No field: today's argv, report line, record and status (A1).
+test_lanes_final_base_absent_identical() {
+  lanes_fixture fbabs integration A:-
+  run_lanes start "$MFP"
+  assert_eq 0 "$LS_STATUS" "the run is done"
+  assert_eq 1 "$(grep -c '^pr list --head integration/demo --base main --state open --json number,url$' "$GH/calls")" "the PR lookup is into main"
+  assert_eq 1 "$(grep -c '^pr create --draft --base main --head integration/demo --title demo: the demo goal --body-file ' "$GH/calls")" "the draft PR is into main"
+  assert_contains "$(last_lanes_dir)/report.md" "^Final PR: https://gh.test/pr/1 (green)$" "the report line has no base"
+  assert_contains "$P/.studio/runs/demo/final" "^[0-9a-f]* https://gh.test/pr/1 green$" "a 3-field final record"
+  assert_eq 0 "$(cat "$CALLS"/*.fullenv 2>/dev/null | grep -c '^STUDIO_FINAL_BASE=')" "no unit gets STUDIO_FINAL_BASE"
+  ( cd "$P" && sh "$RUNNER" status ) > "$TMP/fbabs.st" 2>&1
+  assert_not_contains "$TMP/fbabs.st" "^final base: " "status names no final base"
+}
+test_lanes_final_base_missing_refused() {
+  lanes_fixture fbmiss integration A:-
+  mf_set_base feat/none
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "a Final base not on origin refuses"
+  assert_contains "$LS_ERR" "manifest: Final base: origin/feat/none does not exist (push it, or drop the field)" "names the branch and the fix"
+}
+test_lanes_final_base_direct_refused() {
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture fbdir direct A:-
+  mf_set_base feat/x
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "Final base with Mode direct refuses"
+  assert_contains "$LS_ERR" "manifest: Final base: is for Mode integration only (direct lands on the default branch)" "says why"
+}
+test_lanes_final_base_story_branch_refused() {
+  lanes_fixture fbsb integration A:-
+  base_branch feat/x; mf_set_base feat/x
+  sed -i.bak 's/^| A | A-b |/| A | feat\/x |/' "$P/$MFP"; rm -f "$P/$MFP.bak"
+  ( cd "$P" && git commit -qam "story on the base" && git push -q origin run/demo ) >/dev/null 2>&1
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "a story on the Final base refuses"
+  assert_contains "$LS_ERR" "manifest: A: branch feat/x is the default branch or the run's Target or the run's Final base — pick another" "names the story and the base"
+}
+test_lanes_final_base_bad_names_refused() {
+  _fbk=0
+  for _fbv in run/demo integration/demo progress/x 'a..b' '<branch>' '@{-1}' -x; do
+    _fbk=$((_fbk + 1))
+    lanes_fixture "fbbad-$_fbk" integration A:-
+    mf_set_base "$_fbv"
+    run_lanes start --dry-run "$MFP"
+    assert_eq 2 "$LS_STATUS" "Final base $_fbv refuses"
+    case "$_fbv" in
+      run/*|integration/*|progress/*)
+        assert_contains "$LS_ERR" "manifest: Final base: $_fbv is a run, integration or progress branch" "$_fbv: a machine branch" ;;
+      *) assert_contains "$LS_ERR" "manifest: Final base: '.*' is not a valid branch name" "$_fbv: not a branch name" ;;
+    esac
+  done
+  # Equal to the default branch: no field, even under direct.
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture fbbad-main direct A:-
+  mf_set_base 'main   # the default'
+  run_lanes start --dry-run "$MFP"
+  assert_eq 0 "$LS_STATUS" "Final base: main is no field"
+  assert_not_contains "$LS_ERR" "Final base" "and says nothing about it"
+}
+
 test_lanes_preflight_story_checks() {
   lanes_fixture pstory integration A:- B:-
   rm "$P/.studio/stories/B.md"
@@ -5851,6 +5923,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_detach_setup_preflight_runs_once test_lanes_detach_tools_after_setup test_lanes_setup_checked_env_binds_to_sha \
   test_lanes_one_lane_note_one_chain test_lanes_one_lane_note_max_lanes_1 test_lanes_no_note_two_chains test_lanes_split_siblings_planned \
   test_lanes_chain_rule test_lanes_manifest_refusals test_lanes_branch_default_or_target_refused test_lanes_conflicts_lock_without_start test_lanes_preflight_backlog_tasks test_lanes_manifest_header_refusals \
+  test_lanes_final_base_absent_identical test_lanes_final_base_missing_refused test_lanes_final_base_direct_refused test_lanes_final_base_story_branch_refused test_lanes_final_base_bad_names_refused \
   test_lanes_preflight_story_checks test_lanes_preflight_story_state test_lanes_preflight_spikes test_lanes_docs_unreachable \
   test_lanes_git_too_old test_lanes_sourced_only test_lanes_next \
   test_lanes_next_all_planned_and_ambiguous test_lanes_next_plan_before_autopilot \

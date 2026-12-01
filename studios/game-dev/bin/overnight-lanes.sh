@@ -45,7 +45,8 @@ mf_slug() {
 }
 
 # mf_load MANIFEST — parse the manifest: sets MF, MF_SLUG, MF_MODE,
-# MF_TARGET, MF_DOCS, MF_GOAL and writes $MF_ROWS (set by the caller), one
+# MF_TARGET, MF_DOCS, MF_GOAL, MF_BASE (the optional `Final base:`, else the
+# default branch; #81) and writes $MF_ROWS (set by the caller), one
 # TSV row per story: id branch ticket spec plan deps (deps comma-joined, no
 # spaces; empty for '-'). Returns 1 (after a refusal) when there is no file.
 mf_load() {
@@ -55,6 +56,7 @@ mf_load() {
   MF_SLUG="$(mf_slug)"
   MF_MODE="$(mf_header Mode)"; MF_TARGET="$(mf_header Target)"
   MF_DOCS="$(mf_header Docs)"; MF_GOAL="$(mf_header Goal)"
+  MF_BASE="$(mf_header 'Final base')"; [ -n "$MF_BASE" ] || MF_BASE="${DEFAULT_BRANCH:-}"
   awk -F'|' '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     /^\|/ {
@@ -212,9 +214,11 @@ mf_check() {
   # A branch whose / -> - form starts like a run's own branches would collide with them (#39).
   # A Branch that is the default branch or the Target: its story worktree
   # would be the main checkout, and a sync or landing would push to it.
+  # #81: or the run's Final base, which the final PR merges into.
+  _bf_x=""; [ "$MF_BASE" = "$DEFAULT_BRANCH" ] || _bf_x=" or the run's Final base"
   while IFS="$(printf '\t')" read -r _bf_id _bf_b _; do
-    if [ -n "$_bf_b" ] && { [ "$_bf_b" = "$DEFAULT_BRANCH" ] || [ "$_bf_b" = "$MF_TARGET" ]; }; then
-      refuse "manifest: $_bf_id: branch $_bf_b is the default branch or the run's Target — pick another"
+    if [ -n "$_bf_b" ] && { [ "$_bf_b" = "$DEFAULT_BRANCH" ] || [ "$_bf_b" = "$MF_TARGET" ] || [ "$_bf_b" = "$MF_BASE" ]; }; then
+      refuse "manifest: $_bf_id: branch $_bf_b is the default branch or the run's Target$_bf_x — pick another"
     fi
     case "$(printf '%s' "$_bf_b" | tr / -)" in
       run-*|integration-*|progress-*) refuse "manifest: $_bf_id: branch $_bf_b collides with a run, integration or progress branch (its / -> - form starts run-, integration- or progress-) — pick another" ;;
@@ -266,8 +270,9 @@ EOF_MC
   fi
   if [ "$MF_MODE" = integration ]; then
     git -C "$START_DIR" rev-parse -q --verify "refs/remotes/origin/integration/$MF_SLUG" >/dev/null \
-      || refuse "manifest: origin/integration/$MF_SLUG does not exist (create it from origin/$DEFAULT_BRANCH and push it)"
+      || refuse "manifest: origin/integration/$MF_SLUG does not exist (create it from origin/$MF_BASE and push it)"
   fi
+  mf_base_check
 
   # #56 R3: story ids are checked against the default branch fetched above;
   # a dangling origin/HEAD (its ref gone) would make every id look free.
@@ -352,6 +357,29 @@ EOF_MC
   done < "$MF_TMP/stories"
   mf_ready
   mf_overlap_warn
+}
+
+# mf_base_check — #81: the optional `Final base:` header. A value equal to the
+# default branch (or none) is no field. One refuse per failure; after mf_check's fetch.
+mf_base_check() {
+  [ "$MF_BASE" != "$DEFAULT_BRANCH" ] || return 0
+  if [ "$MF_MODE" = direct ]; then
+    refuse "manifest: Final base: is for Mode integration only (direct lands on the default branch)"; return 0
+  fi
+  # Charset first: check-ref-format --branch accepts <branch> and expands @{-1}.
+  case "$MF_BASE" in
+    -*|*..*|*[!A-Za-z0-9._/-]*)
+      refuse "manifest: Final base: '$MF_BASE' is not a valid branch name"; return 0 ;;
+  esac
+  if ! git check-ref-format --branch "$MF_BASE" >/dev/null 2>&1; then
+    refuse "manifest: Final base: '$MF_BASE' is not a valid branch name"; return 0
+  fi
+  case "$MF_BASE" in
+    integration/*|run/*|progress/*)
+      refuse "manifest: Final base: $MF_BASE is a run, integration or progress branch — name the branch the run lands in"; return 0 ;;
+  esac
+  git -C "$START_DIR" rev-parse -q --verify "refs/remotes/origin/$MF_BASE^{commit}" >/dev/null \
+    || refuse "manifest: Final base: origin/$MF_BASE does not exist (push it, or drop the field)"
 }
 
 # rd_truth — stdin's lines after its last `adopt reset` line (all of them when
@@ -1608,6 +1636,7 @@ lanes_load_run() {
     DEFAULT_BRANCH="$(git -C "$START_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)"
     DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
   fi
+  MF_BASE="$(mf_header 'Final base')"; [ -n "$MF_BASE" ] || MF_BASE="$DEFAULT_BRANCH"
   FINAL_PR=""; FINAL_COLOR=""; FINAL_NOTE=""; FINAL_RAN=0; FINAL_RC=1
   # A runner killed after its final step left RECORD/final: the PR it names
   # (while the record's head is still origin/<Target>'s) is the run's final PR.
