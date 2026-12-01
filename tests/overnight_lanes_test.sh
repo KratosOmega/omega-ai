@@ -53,14 +53,15 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   the most calls seen running at once.
 # - Scenario: line m of $SCEN/<id> (unit prompts), $SCEN/<id>.land
 #   (`--land`), $SCEN/<id>.sync (`--land` with STUDIO_REPAIR=sync:<ref>),
-#   $SCEN/<id>.gate (`--gate-repair`), $SCEN/progress
+#   $SCEN/<id>.gate (`--gate-repair`), $SCEN/<id>.debug (`--debug-repair`),
+#   $SCEN/progress
 #   (`--progress`) or $SCEN/final-repair
 #   (`/omega:integration repair`). A missing file or line means `auto`.
 # - A line is a `;`-separated list of actions, run in order. `auto` runs
 #   last unless the line names a terminal action (stop, noop, hang, exit,
 #   repair, fakerepair, gaterepair, syncrepair, checkpoint, progress); naming `auto`
 #   itself changes nothing. Post actions (push_target, push_main, dirty,
-#   localcommit, rmwt) run after auto or the terminal action, in order.
+#   localcommit, rmwt, stage) run after auto or the terminal action, in order.
 # - Actions:
 #   auto            one well-behaved unit, as execute §0/§8 would: §0 adds
 #                   the story worktree $TMP_WT/<Branch> (--no-track; from
@@ -105,6 +106,9 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #                   target`, commit, push
 #   fakerepair      terminal: ledgers `Repair: merged target` and commits it
 #                   in the story worktree; no merge, no push
+#   stoprepair      terminal (`--debug-repair`): in the story worktree, an
+#                   empty commit `fix(stop): fixed`, ledger `Repair: stop —
+#                   leaked state; reset it`, commit, push
 #   gaterepair      terminal (`--gate-repair`): in the story worktree, ledger
 #                   `Repair: gate — fixed`, commit, push
 #   checkpoint <reason> terminal: the unit completes its task as auto does
@@ -159,6 +163,7 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   dirty <f>       post: an untracked <f> in the story worktree
 #   localcommit     post: an empty commit in the story worktree, not pushed
 #   rmwt            post: removes the story worktree (the branch stays)
+#   stage <s>       post: `studio-state set stage <s>` in the cwd (as auto sets it)
 #   mergehook on|off  modifier: adds (on) or removes (off) a pre-merge-commit
 #                   hook that exits 1, in the common git dir
 #   probe           modifier: the story worktree's state now, as key=value
@@ -191,6 +196,7 @@ fi
 id="${STUDIO_STORY:-}"; prompt="${2:-}"
 case "$prompt" in
   *--gate-repair*) kind="$id.gate" ;;
+  *--debug-repair*) kind="$id.debug" ;;
   *--land*) case "${STUDIO_REPAIR:-}" in sync:*) kind="$id.sync" ;; *) kind="$id.land" ;; esac ;;
   *--progress*) kind=progress ;;
   *'/omega:integration repair'*) kind=final-repair ;;
@@ -377,7 +383,7 @@ for act in "$@"; do
                         && git commit -q --allow-empty -m "fix(sync): resolve $_ref" \
                         && st ledger "Synced: merged $_ref" \
                         && git add -A && git commit -q -m "docs(ledger): synced" && sg push -q origin HEAD ) >> "$CALLS/$n.log" 2>&1 ;;
-    "push_target "*|"push_main "*|"dirty "*|"mark "*|"waitafter "*|localcommit|rmwt) post="$post${post:+;}$act" ;;
+    "push_target "*|"push_main "*|"dirty "*|"mark "*|"waitafter "*|localcommit|rmwt|"stage "*) post="$post${post:+;}$act" ;;
     "mergehook "*)    _hd="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)/hooks"; mkdir -p "$_hd"
                       if [ "${act#mergehook }" = on ]; then printf '#!/bin/sh\nexit 1\n' > "$_hd/pre-merge-commit"; chmod +x "$_hd/pre-merge-commit"
                       else rm -f "$_hd/pre-merge-commit"; fi ;;
@@ -388,6 +394,9 @@ for act in "$@"; do
                           "$(if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then echo 1; else echo 0; fi)" ) > "$CALLS/$n.probe" ;;
     "checkpoint "*)   terminal=1; ( auto ) >&2
                       w="$(story_wt)"; ( cd "$w" && st ledger "Stop: ${act#checkpoint }" && commit_ledger checkpoint-stop && sg push -q origin "$BRANCH" ) ;;
+    stoprepair)       terminal=1; w="$(story_wt)"
+                      ( cd "$w" && git commit -q --allow-empty -m "fix(stop): fixed" && st ledger "Repair: stop — leaked state; reset it" \
+                        && commit_ledger debug-repair && sg push -q origin "$BRANCH" ) >&2 ;;
     gaterepair)       terminal=1; w="$(story_wt)"
                       ( cd "$w" && st ledger "Repair: gate — fixed" && commit_ledger gate-repair && sg push -q origin "$BRANCH" ) ;;
     gatelog)          w="$(story_wt)"
@@ -440,6 +449,7 @@ for act in "$@"; do
                       [ -s "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
     localcommit)      w="$(story_wt)"; git -C "$w" commit -q --allow-empty -m "local: not pushed" ;;
     rmwt)             w="$(story_wt)"; git worktree remove --force "$w" ;;
+    "stage "*)        st set stage "${act#stage }" ;;
   esac
 done
 printf '{"type":"system","subtype":"init"}\n'
@@ -2026,6 +2036,36 @@ test_lanes_gate_repair_halt() {
     assert_eq 3 "$(cat "$CALLS/m-A" 2>/dev/null)" "$act repair, then a stop: no fresh finish"
     assert_missing "$CALLS/wait.timeout" "no stub wait hit its ceiling"
   done
+}
+# ---- #69 S5: a task unit's Stop that names no human-owned category gets a debug repair ----
+# debug_calls — how many sessions ran an `execute --debug-repair` unit.
+debug_calls() { grep -l -- '--debug-repair' "$CALLS"/*.argv 2>/dev/null | wc -l | tr -d ' '; }
+# debug_call — the call number of the first debug-repair unit.
+debug_call() { grep -l -- '--debug-repair' "$CALLS"/*.argv 2>/dev/null | sed 's#.*/\([0-9]*\)\.argv#\1#' | sort -n | head -n 1; }
+# sr_norm DIR — what a stop_repairs-0 run shows, volatile fields masked:
+# records, unit rows, story_state/unit_* events, the report's ending and
+# its story-A unit rows.
+sr_norm() {
+  for _sn_id in A B; do printf 'rec %s: %s\n' "$_sn_id" "$(cat "$1/stories/$_sn_id" 2>/dev/null)"; done
+  printf 'rows: %s\n' "$(story_rows A)"
+  grep -E '"event":"(story_state|unit_started|unit_ended)"' "$1/events.jsonl" \
+    | sed -E 's/"(ts|run|unit|until)":"[^"]*",?//g; s/"usd":[^,}]*,?//g; s/"usd_est":[^,}]*,?//g; s/,}/}/'
+  grep -E '^(Ending|Not landed|Skipped)|^\| [0-9]+ \| A-' "$1/report.md" | sed -E 's/[0-9]+(\.[0-9]+)?/N/g'
+}
+# A1: with stop_repairs 0 a task unit's uncategorised Stop ends the story as
+# before S5 — records, rows, events and report match the golden written on
+# the runner before S5.
+test_lanes_stop_repairs_zero_today() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 0}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srzero integration A:- B:A
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  G="$REPO_ROOT/tests/fixtures/overnight-stop-repairs-zero.golden"
+  if [ "${TEST_SR_GOLDEN_WRITE:-}" = 1 ]; then sr_norm "$(last_lanes_dir)" > "$G"; fi
+  sr_norm "$(last_lanes_dir)" > "$TMP/srzero.out"
+  assert_eq "" "$(diff "$G" "$TMP/srzero.out")" "stop_repairs 0: records, rows, events and report as before S5"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "the task unit's stop ends the story"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
 }
 test_lanes_gate_repair_budget() {
   LANES_CONFIG='{"overnight": {"run_usd": 30, "session_usd": 25}}'; export LANES_CONFIG
@@ -5920,6 +5960,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_checkpoint_reaches_retry test_lanes_commit_then_killed_is_partial test_lanes_bound_holds_with_checkpoint \
   test_lanes_bound_resume_one_more test_lanes_partial_counts_toward_bound test_lanes_partly_pushed_is_partial test_lanes_uncapped_commit_is_partial \
   test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_partial_successor_gets_checkpoint \
+  test_lanes_stop_repairs_zero_today \
   test_lanes_fallback_note_without_checkpoint test_lanes_stop_capped_holds_with_note test_lanes_checkpoint_judged_in_own_checkout \
   test_lanes_next_adopted_planned test_lanes_context_preflight test_lanes_check_unit_first test_lanes_adopt_sync_fail_holds test_lanes_setup_fail_holds test_lanes_setup_fail_final_red test_lanes_setup_silent_fail_final_red test_lanes_setup_fail_path_specials test_lanes_direct_setup_fail_note test_lanes_setup_gets_start_dir test_lanes_run_config_reaches_every_worktree test_lanes_final_repair_sees_run_config test_lanes_setup_preflight_requires_a_run test_lanes_gate_command_final test_lanes_gate_command_finish_red_repair test_lanes_report_adopted_lines test_lanes_adopt_seeded_runs_rest test_lanes_adopt_round_trip \
   test_lanes_per_run_lock_paths test_lanes_excludes_before_lock test_lanes_two_runs_each_own_lock \
