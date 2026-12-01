@@ -196,9 +196,9 @@ test_progress_scale_with_past_rows() {
   # seconds (#76): the commands status spawns, with no history and with 3000 rows.
   # A per-row spawn adds thousands; reading all 30 runs instead of 20 adds 10 x k.
   # Measured at 7aaa68a: N1 - N0 = 23; the bound D is that plus 10.
-  mk_spawn_shim awk sed grep cat date git ps sort head tail wc cut tr basename dirname find ls stat \
-    readlink mkdir rm mv cp touch sleep kill pgrep cksum uname sysctl getconf env sh expr hostname id \
-    paste comm uniq xargs tee od jq python3 perl
+  _cmds="awk sed grep cat date git sort head tail wc cut tr basename dirname find ls stat readlink mkdir rm mv cp touch"
+  _cmds="$_cmds sleep kill cksum uname sysctl getconf env sh expr hostname id paste comm uniq xargs tee od jq python3 perl"
+  mk_spawn_shim $_cmds ps pgrep   # scan-ok: command names to shim, not a process scan
   proj scale; _i=1
   while [ "$_i" -le 10 ]; do story "S$_i" - running "0/4"; chain "$_i" - "S$_i"; _i=$((_i + 1)); done
   live
