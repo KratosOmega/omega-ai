@@ -104,7 +104,8 @@ function json_main(   s, i, re, raw, cmd) {
   if (!match(s, re)) return
   raw = substr(s, RSTART, RLENGTH); sub(/^"command"[ \t]*:[ \t]*"/, "", raw); raw = substr(raw, 1, length(raw) - 1)
   cmd = unesc(raw)
-  if (tolower(cmd) !~ /godot/ && (MB == "" || !index(cmd, MB))) return
+  # Prefilter by basename: a relative ./x run from its own dir holds only that.
+  if (tolower(cmd) !~ /godot/ && (MB == "" || !index(cmd, bn(MB)))) return
   # The call's cwd (the payload's "cwd", else the hook's -v pwd): relative
   # script paths resolve against it, and cd segments move it (CWD "" = unknown).
   CWD = pwd
