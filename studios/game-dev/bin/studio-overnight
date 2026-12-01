@@ -461,7 +461,7 @@ merge in either, the runner lands:
   integration  each shipped story is merged by the runner into integration/<slug>
                (a --no-ff merge commit); then one full gate and one draft PR
                integration -> main, or into the branch an optional
-               `Final base: <branch>` header names (integration only; it must
+               Final base: <branch> header names (integration only; it must
                exist on origin). Nothing is merged into main, and the final
                PR is never merged by the run.
   direct       each shipped story is merged into main by the runner through
