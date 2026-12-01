@@ -4,7 +4,7 @@
 # run itself: lane processes, each running its chains' stories one fresh
 # session per unit (story_units), then each story's landing.
 # Sourced by studio-overnight after its own helpers (say, sq, refuse, state,
-# cfg*, deny_rules, model_for, label_for, with_launch_args, print_launch,
+# cfg*, deny_rules, allow_rules, model_for, label_for, with_launch_args, print_launch,
 # run_unit, row, snapshot, story_units, acquire_run_lock, run_setup, unlock)
 # are defined and its preflight has run; it sources overnight-ids.sh itself
 # (story ids, #56: ids_check). Never run on its own. Reads studio state and
@@ -724,8 +724,9 @@ land_once_direct() {
 # repair made no progress [(orphaned: …)]` for neither — `stopped repair timed out (…)` when
 # the session cap ended it, `stopped repair stalled (no output for N min: …)`
 # when the idle watchdog did (#59) — the halt reason when the lane must stop) and
-# returns 1. Called after studio-gate has exited, so the repair's
-# own gate takes the gate lock itself (D17).
+# returns 1. Each ending carries the unit's permission-route note (#66 R5)
+# and, after deny-rule denials, the lead (#113). Called after studio-gate has
+# exited, so the repair's own gate takes the gate lock itself (D17).
 land_repair() {
   if lane_halt; then story_write "$1" "stopped $(lane_halt_reason)"; return 1; fi
   story_write "$1" repair
