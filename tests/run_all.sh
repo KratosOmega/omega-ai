@@ -272,14 +272,22 @@ launch() {
   printf '%s\n' "$!" > "$_d/pid"
   LIVE="$LIVE $1"; LAUNCHING=""
 }
+# left_ps PGID JOB — "pid ppid elapsed command" of each process in the job's group or naming
+# its dir, so the note names what a job left behind.
+left_ps() {
+  ps -A -o pid=,ppid=,pgid=,etime=,args= 2>/dev/null \
+    | awk -v g="$1" -v d="$LOGDIR/$2/" -v me="$$" '$1 != me && ($3 == g || index($0, d)) { $3 = ""; sub(/  /, " "); print }'
+}
 # reap PID JOB — the job has ended: wait for it, then KILL what it left behind, in its group
 # or escaped from it, so nothing of a finished job runs on into the exclusive phase or past
-# run_all (R4.5). Leftovers are noted in the job's log, not made red.
+# run_all (R4.5). Leftovers are noted in the job's log, each named, not made red.
 reap() {
-  wait "$1" 2>/dev/null; _left=0
+  wait "$1" 2>/dev/null; _left=0; _lps=""
+  if kill -0 "-$1" 2>/dev/null || pgrep -f "$(rx "$LOGDIR/$2/")" >/dev/null 2>&1; then _lps="$(left_ps "$1" "$2")"; fi
   if kill -0 "-$1" 2>/dev/null; then _left=1; kill -KILL "-$1" 2>/dev/null; fi
   if pgrep -f "$(rx "$LOGDIR/$2/")" >/dev/null 2>&1; then _left=1; sweep "$2"; fi
-  [ "$_left" = 0 ] || printf '\nrun_all: %s left processes running after it ended; killed them\n' "$2" >> "$LOGDIR/$2/log"
+  [ "$_left" = 0 ] || { printf '\nrun_all: %s left processes running after it ended; killed them\n' "$2"
+    [ -z "$_lps" ] || printf '%s\n' "$_lps" | sed 's/^ */  left: /'; } >> "$LOGDIR/$2/log"
 }
 # finish JOB REASON [quiet] — one summary row; print the job's block unless quiet.
 # A job is finished once (the done marker), even if a signal lands mid-pool.
