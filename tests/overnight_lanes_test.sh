@@ -4196,6 +4196,27 @@ test_lanes_ready_adopted_unseeded() {
   run_lanes start --dry-run "$MFP"
   assert_eq 0 "$LS_STATUS" "seeded: the dry run passes"
 }
+# #110: a design worktree that has the story branch checked out, while the story
+# is seeded as not started (branch -), leaves the lane no way in: refused.
+test_lanes_ready_design_worktree() {
+  lanes_fixture rdw integration A:-
+  _rdw="$TMP/design-rdw"; rm -rf "$_rdw"
+  git -C "$P" worktree add -q --no-track -b A-b "$_rdw" origin/main >/dev/null 2>&1
+  _rdw="$(cd "$_rdw" && pwd -P)"
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "a not-started story whose branch a worktree holds: refused"
+  assert_contains "$LS_ERR" "A: branch A-b is checked out in $_rdw, but the story is seeded as not started (branch -)" "names the story, branch and worktree"
+  assert_contains "$LS_ERR" "git worktree remove $_rdw" "and the fix"
+  ( cd "$P" && STUDIO_STORY=A sh "$STATE_BIN" set branch A-b ) >/dev/null 2>&1
+  run_lanes start --dry-run "$MFP"
+  assert_not_contains "$LS_ERR" "is checked out in" "seeded on its branch: the lane enters that worktree"
+  assert_eq 0 "$LS_STATUS" "and the dry run passes"
+  ( cd "$P" && STUDIO_STORY=A sh "$STATE_BIN" set branch - ) >/dev/null 2>&1
+  rm -rf "$_rdw"
+  run_lanes start --dry-run "$MFP"
+  assert_not_contains "$LS_ERR" "is checked out in" "a prunable entry (its directory gone) holds nothing"
+  assert_eq 0 "$LS_STATUS" "and the dry run passes"
+}
 test_lanes_ready_needs_run_pointer() {
   lanes_fixture rnp integration A:-
   rm -f "$P/.studio/run"
@@ -5895,7 +5916,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_slot_stop_ends_wait test_lanes_slot_enqueue_failure_retried test_lanes_session_release_clears_slotwait test_lanes_slot_released_every_exit test_lanes_slot_wait_not_in_session_minutes \
   test_lanes_session_wait_event_and_status test_lanes_max_sessions_preflight \
   test_lanes_round_trip_two_runs test_lanes_round_trip_sync_conflict test_lanes_round_trip_stop_one_of_two \
-  test_lanes_ready_needs_run_pointer test_lanes_ready_adopted_unseeded test_lanes_ready_stale_worktree_and_landed \
+  test_lanes_ready_needs_run_pointer test_lanes_ready_adopted_unseeded test_lanes_ready_design_worktree test_lanes_ready_stale_worktree_and_landed \
   test_lanes_runner_argv_names_tmp test_lanes_wait_deps_default_poll \
   test_lanes_fixture_copy_equals_build test_fixture_template_failed_build_not_reused \
   test_lanes_no_orphans
