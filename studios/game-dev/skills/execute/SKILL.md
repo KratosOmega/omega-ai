@@ -253,6 +253,12 @@ exits 0.
   three separate calls, in order, each only when the one before succeeded:
   `studio-state ledger "base <noted branch>"`, `git add .studio/ledger`,
   `git commit -m "chore(studio): ledger"`.
+  In place on the default branch — the noted branch is the default branch (Feature-checkout procedures, below), and
+  `git branch --show-current` is the default branch (the (b) consent path) — the record is five separate calls, in order instead:
+  capture the sha with `git rev-parse HEAD` before that commit, then `studio-state ledger "base <noted branch>"`,
+  `studio-state ledger "base-commit <that sha>"` with the sha written out, `git add .studio/ledger`, `git commit -m "chore(studio): ledger"`.
+  The line reads `- <date> base-commit <40 or 64 hex>`, one per run; the last one wins.
+  `<sha>..HEAD` then includes this chore commit, which is harmless: §5's list keeps only `fix(…)` commits.
   Never write the ledger before the fast-forward: an untracked ledger file
   makes it abort.
   Also: any resume whose feature ledger has no `base <branch>` line writes
@@ -261,6 +267,15 @@ exits 0.
   session was left in the feature worktree); then it is the
   main checkout's current branch, or the default branch on a detached main
   checkout.
+  In the same step, a resume in place on the default branch (its base, the line just written or the last `base <branch>` line, is the default branch, and
+  `git branch --show-current` is the default branch) whose feature ledger has no `base-commit` line (a run begun before the line existed)
+  rebuilds it, first match wins:
+  1. the first `T<n> complete <a>..<b>` line: `git rev-parse "<a>"` (`<a>` may be `<first>^1` or a short sha);
+  2. else, for a story with an `adopted` line, the sync's `T<k+1> in progress: <first>..<last>` line: `git rev-parse "<first>^1"`;
+     the sync runs after this step, so such a story writes the line after `studio-adopt sync` reports, before *Where to start*;
+  3. else `git rev-parse HEAD`.
+  It is written and committed as three separate calls, the sha written out:
+  `studio-state ledger "base-commit <sha>"`, `git add .studio/ledger`, `git commit -m "chore(studio): ledger"`.
   Operator messages are recorded after this step (see §8, Operator messages).
   Then, on a new run and on every resume that has entered the feature checkout,
   run `studio-setup` from the worktree root (`worktree_setup`; a no-op when unset or
@@ -270,12 +285,19 @@ exits 0.
   `studio-adopt sync <id>` as above, before *Where to start* reads `task`.
 
 **The base** — the PR's base, and the anchor for
-`git merge-base <base> HEAD` in §4a, §5 and §7 — is the noted branch on a
+`<merge-base>` (below) in §4a and §5 — is the noted branch on a
 new run. On a resume it is the feature ledger's last `base <branch>` line,
 because the noted branch can be the feature branch itself after a stop that
 left the session in the worktree (§7 step 1); (c) records a missing one on
 every resume. A ledger without one (a run an older pipeline began) uses the default branch (Feature-checkout
 procedures, below).
+
+`<merge-base>` — the start of this run's own commits — is
+the sha of the last `base-commit` line of the feature ledger when it has one (a run in place on the default branch, (c));
+otherwise `git merge-base <base> HEAD`.
+Before using a `base-commit` sha, run `git merge-base --is-ancestor <sha> HEAD`. On a failure (a rewritten history), stop and say:
+"base-commit <sha> is not an ancestor of HEAD — fix the ledger line or restart".
+Never fall back to `git merge-base <base> HEAD` there, which is HEAD itself on the default branch: never review an empty range.
 
 **Where to start**, once isolated:
 
@@ -515,7 +537,7 @@ This overrides `superpowers:subagent-driven-development`'s fix loop (rounds 1–
    commit's range (its review package), with the findings list — happens
    only when the round's findings included a Critical, or
    three or more Importants, or the fix is a production-bug fix: it changes
-   lines that already existed at `git merge-base <base> HEAD`, to correct a
+   lines that already existed at `<merge-base>` (§0, The base), to correct a
    defect there. Otherwise accept the round on the fixer's test output.
 4. **Never a third pass.** The first review of a scope is pass 1; a
    re-review is pass 2. A Critical or Important still open after pass 2 gets
@@ -548,7 +570,7 @@ the last task's review. Under `--one`, see §8: a task unit never starts it.
    `studio-lint`): the implementers ran each task's touched tests, and the finish
    gate covers the fix wave.
 2. Build the verify-prior-fixes list from the scopes reserved for fix
-   commits. With `<merge-base>` = `git merge-base <base> HEAD`, run
+   commits. With `<merge-base>` as §0's The base defines it, run
    `git log --format='%h %s' <merge-base>..HEAD` and keep the lines that
    match `^[0-9a-f]+ fix\((T[0-9]+|final|gate|review|suite|B[0-9]+)\)` (`grep -E`).
    A plan task's own `fix(…)` commit — a bug-fix feature — is not on the
@@ -867,7 +889,8 @@ A finish records operator messages at §0's recording point and commits them wit
    Under `--one`, see §8.
 
 **Under a lane**, the steps above change as follows; the run mode is the
-runner's (`STUDIO_RUN`'s header), and the base is `origin/<Target>`:
+runner's (`STUDIO_RUN`'s header), and the base is `origin/<Target>`.
+A manifest's `Final base:` is the runner's: it sets the final PR's base and what the final step merges, never a unit's base or PR:
 
 - **Integration:** step 1 runs once, the story's one test run;
   `studio-test` and `studio-run` each run as a foreground Bash call with `timeout` set to `$BASH_MAX_TIMEOUT_MS`, never in the background (§0, The gate runs in the foreground: a call waits on the gate lock by blocking).
