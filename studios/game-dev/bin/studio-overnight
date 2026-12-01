@@ -1370,7 +1370,7 @@ requeue_check() {
     # #116: a message a subagent claimed that the main session was never shown
     # (its relay marker is still there) goes back as it was: no requeue counted.
     _rq_sub=0; [ ! -f "$_rq_ib/relay/$UNIT_TAG/${_rq_f##*/}" ] || _rq_sub=1
-    [ "$_rq_sub" = 1 ] || _rq_n=$(( ${_rq_n:-0} + 1 ))
+    _rq_n=${_rq_n:-0}; [ "$_rq_sub" = 1 ] || _rq_n=$((_rq_n + 1))
     _rq_t="$_rq_ib/.rq.$$"
     if sed "1,/^--\$/s/^requeues: .*/requeues: $_rq_n/" "$_rq_f" > "$_rq_t" && mv -f "$_rq_t" "$_rq_ib/${_rq_f##*/}"; then
       rm -f "$_rq_f"
