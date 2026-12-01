@@ -618,6 +618,8 @@ Test hooks (tests only; never set them for a real run; --detach strips them):
                      idle_minutes × 60 (idle_minutes 0 still turns the check off)
   STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook: whole seconds between the unit
                      watchdog's checks (default 30), idle check on or off
+  STUDIO_OVERNIGHT_WD_POLL_SECONDS — test hook: whole seconds between the merge
+                     watchdog's checks (default 30)
   STUDIO_OVERNIGHT_WD_HOOK — test hook: shell text the watchdogs evaluate at
                      start and at their deadline
   STUDIO_OVERNIGHT_WPID_HOOK — test hook: shell text evaluated before the
@@ -834,7 +836,7 @@ preflight() {
   # #59 R2: the idle watchdog (run_unit). Its seconds seams are whole numbers >= 1.
   cfg idle_minutes 20 0 120 int
   [ -z "${IDLE_MINUTES:-}" ] || IDLE_MINUTES="$(printf '%s\n' "$IDLE_MINUTES" | awk '{ print $1 + 0 }')"   # D3
-  for _pf_v in STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_NOTIFY_SECONDS STUDIO_OVERNIGHT_TOOLS_SECONDS; do
+  for _pf_v in STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_WD_POLL_SECONDS STUDIO_OVERNIGHT_NOTIFY_SECONDS STUDIO_OVERNIGHT_TOOLS_SECONDS; do
     eval "_pf_x=\${$_pf_v:-1}"
     case "$_pf_x" in ''|*[!0-9]*) refuse "$_pf_v must be a whole number of seconds (1 or more), got $_pf_x" ;;
       *) [ "$_pf_x" -ge 1 ] || refuse "$_pf_v must be a whole number of seconds (1 or more), got $_pf_x" ;; esac

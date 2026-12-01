@@ -345,7 +345,7 @@ test_overnight_help() {
            "deny-rules \[--dir" "STUDIO_RUN_ORIGIN" \
            "STUDIO_GATE_MINUTES" "min(45, session_minutes/3)" "min(60, session_minutes/2)" \
            "gate_cap_factor .*0-10" "STUDIO_GATE_CAP_FACTOR" "idle_minutes .*0-120" "STUDIO_OVERNIGHT_IDLE_SECONDS — test hook" "STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook" \
-           "STUDIO_OVERNIGHT_WD_HOOK — test hook" "STUDIO_OVERNIGHT_WPID_HOOK — test hook"; do
+           "STUDIO_OVERNIGHT_WD_HOOK — test hook" "STUDIO_OVERNIGHT_WPID_HOOK — test hook" "STUDIO_OVERNIGHT_WD_POLL_SECONDS — test hook"; do
     assert_contains "$TMP/help.txt" "$w" "help names $w"
   done
   assert_contains "$REPO_ROOT/docs/game-dev/overnight-events.md" "deny-rules" "the contract doc lists deny-rules"
@@ -3772,6 +3772,8 @@ test_overnight_idle_off_and_refusals() {
   refuse_case "bad idle seam" "STUDIO_OVERNIGHT_IDLE_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_IDLE_SECONDS
   fixture pollseam; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=0; export STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
   refuse_case "zero poll seam" "STUDIO_OVERNIGHT_IDLE_POLL_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  fixture wdpoll; STUDIO_OVERNIGHT_WD_POLL_SECONDS=0; export STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  refuse_case "zero merge poll seam" "STUDIO_OVERNIGHT_WD_POLL_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_WD_POLL_SECONDS
 }
 # Both idle seams at their production defaults (idle_minutes 20, a 30 s poll):
 # a unit silent for about 5 s with an open plain call ends on its own, never stalled.

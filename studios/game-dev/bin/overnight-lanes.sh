@@ -605,15 +605,29 @@ land_once() {
 # KILL would orphan), then the gate's. Who ended it is decided once by an atomic
 # mkdir of LDIR/ID-land.ended. Under a lane, LDIR/cpid and LDIR/wpid name it
 # for lanes_end_sessions. Returns 1 when the watchdog ended it (timed out).
+# The watchdog (#63, studio-overnight's wd_* helpers) names itself in
+# LDIR/wpid as it starts, naps at most STUDIO_OVERNIGHT_WD_POLL_SECONDS
+# (default 30) and checks its parent, the lane, after every nap and before
+# each signal: once the lane is gone it exits and signals nothing.
 merge_wait() {
   _mw_secs="${STUDIO_OVERNIGHT_SESSION_SECONDS:-$((SESSION_MINUTES * 60))}"
   _mw_claim="${LDIR:-$RUN_DIR}/$1-land.ended"; rmdir "$_mw_claim" 2>/dev/null
   [ -z "${LDIR:-}" ] || printf '%s\n' "$2" > "$LDIR/cpid"
-  ( _sp=; trap 'kill $_sp 2>/dev/null; exit 0' TERM
-    sleep "$_mw_secs" & _sp=$!; wait "$_sp"
+  _mw_poll="${STUDIO_OVERNIGHT_WD_POLL_SECONDS:-30}"
+  ( _sp=; trap 'kill $_sp 2>/dev/null; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid.${WD_ME:-x}"; exit 0' TERM
+    _mw_end=$(( $(date +%s) + _mw_secs ))
+    wd_init
+    while _mw_left=$(( _mw_end - $(date +%s) )); [ "$_mw_left" -gt 0 ]; do
+      [ "$_mw_left" -le "$_mw_poll" ] || _mw_left="$_mw_poll"
+      sleep "$_mw_left" & _sp=$!; wait "$_sp"; _sp=
+      wd_check
+    done
+    wd_hook deadline
     mkdir "$_mw_claim" 2>/dev/null || [ ! -d "$_mw_claim" ] || exit 0
+    wd_check
     kill -TERM -"$2" 2>/dev/null || { pkill -TERM -P "$2"; kill -TERM "$2"; }
     sleep "${GRACE:-30}" & _sp=$!; wait "$_sp"
+    wd_check
     for _k in $(pgrep -P "$2"); do kill -KILL -"$_k" 2>/dev/null; done
     kill -KILL -"$2" 2>/dev/null || { pkill -KILL -P "$2"; kill -KILL "$2"; }
   ) > /dev/null 2>&1 &
@@ -626,7 +640,7 @@ merge_wait() {
   [ -z "${LDIR:-}" ] || rm -f "$LDIR/cpid"
   _mw_to=0
   mkdir "$_mw_claim" 2>/dev/null || _mw_to=1
-  kill "$_mw_w" 2>/dev/null; wait "$_mw_w" 2>/dev/null
+  wd_end "$_mw_w"
   [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid"
   rmdir "$_mw_claim" 2>/dev/null
   [ "$_mw_to" = 0 ]
@@ -1247,8 +1261,9 @@ lanes_wait() {
 # when none is named): its process group, else the session's children and
 # pid. After up to GRACE s, KILL whatever of it is still alive, group or
 # not. The lane's unit watchdog (lanes/K/wpid) and heartbeat (lanes/K/hbpid)
-# are ended first, so a dead lane's watchdog never outlives it to signal a
-# reused pgid at its deadline. The gates each lane's session left behind are
+# are ended first (the watchdog's sleep child too), so a dead lane's watchdog
+# never outlives it to signal a reused pgid at its deadline; a watchdog also
+# leaves by itself once its lane is gone (#63). The gates each lane's session left behind are
 # reaped in parallel, so the teardown waits one grace, not one per lane.
 # Once its session is ended, a dead lane's session slot and wait entry go
 # (lane_slot_drop, #39 AC27); a live lane releases its own on exit.
@@ -1265,7 +1280,8 @@ lanes_end_sessions() {
     _es_d="$RUN_DIR/lanes/$_es_k"
     if [ -f "$_es_d/wpid" ]; then
       _es_w="$(cat "$_es_d/wpid" 2>/dev/null)"
-      [ -z "$_es_w" ] || kill "$_es_w" 2>/dev/null   # its TERM trap ends its sleep
+      # Not this shell's child (no wait): TERM it and its sleep child.
+      [ -z "$_es_w" ] || { kill -TERM "$_es_w"; pkill -TERM -P "$_es_w"; } 2>/dev/null
       rm -f "$_es_d/wpid"
     fi
     if [ -f "$_es_d/hbpid" ]; then

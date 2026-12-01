@@ -2480,6 +2480,31 @@ test_lanes_direct_merge_timeout_term_ignored() {
   assert_eq 0 "$_alive" "no process of the TERM-ignoring merge group survives"
   kill -9 "${_mp:-999999}" "${_sp:-999999}" 2>/dev/null
 }
+# #63 item 1: merge_wait's watchdog polls its lane. The runner is stopped, so the
+# killed lane stays an unreaped zombie (kill -0 still succeeds on it): the
+# watchdog sees it was reparented, exits on its own and removes the wpid that
+# names it, before any sweep could.
+test_lanes_merge_wait_watchdog_reparent() {
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture mwrep direct A:-
+  MERGE_OUTCOMES=hang; STUDIO_OVERNIGHT_SESSION_SECONDS=600; STUDIO_OVERNIGHT_WD_POLL_SECONDS=1
+  export MERGE_OUTCOMES STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/mw.out" 2>&1 & RPID=$!
+  unset MERGE_OUTCOMES STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  wait_for '[ -s "$CALLS/merge.pid" ]' 60
+  R="$(last_lanes_dir)"; _k="$(cat "$R/claims/1/lane" 2>/dev/null)"; _lp="$(cat "$R/claims/1/pid" 2>/dev/null)"
+  wait_for '[ -s "$R/lanes/${_k:-0}/wpid" ]' 30; _w="$(cat "$R/lanes/${_k:-0}/wpid" 2>/dev/null)"
+  assert_eq "${_lp:-none}" "$(ps -o ppid= -p "${_w:-999999}" 2>/dev/null | tr -d ' ')" "the merge watchdog is the lane's child"
+  kill -STOP "$RPID"
+  kill -9 "${_lp:-999999}"
+  wait_for '! pid_alive "${_w:-999999}"' 60
+  assert_status 1 "the merge watchdog of a dead lane exits on its own" -- pid_alive "${_w:-999999}"
+  assert_missing "$R/lanes/${_k:-0}/wpid" "and removes the wpid that names it"
+  kill -CONT "$RPID"
+  wait_pid_or_fail "$RPID" 120 "the run ends after the lane's death"
+  assert_contains "$R/stories/A" "^stopped: lane crashed (137)$" "the story records the crash"
+  kill -9 "$(cat "$CALLS/merge.pid" 2>/dev/null)" "$(cat "$CALLS/merge-sleep.pid" 2>/dev/null)" 2>/dev/null
+}
 # A final unit that leaves uncommitted work: discarded, never gated, red.
 test_lanes_final_dirty_unit_is_red() {
   lanes_fixture findirty integration A:-
@@ -5877,7 +5902,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_final_repair_turns_green test_lanes_final_conflict test_lanes_final_resume_edits_pr \
   test_lanes_final_skipped_on_stop_or_nothing_landed test_lanes_final_stop_before_setup test_lanes_final_gate_default test_lanes_direct_progress_landing \
   test_lanes_final_dirty_unit_is_red test_lanes_final_unit_stop_pointer_invisible test_lanes_final_budget test_lanes_final_conflict_then_red test_lanes_final_gate_interrupted_not_recorded \
-  test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored \
+  test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored test_lanes_merge_wait_watchdog_reparent \
   test_lanes_status_dead_old_lock_not_masking test_lanes_status_per_story test_lanes_report_every_ending test_lanes_report_cost_estimate test_lanes_report_on_lane_crash \
   test_lanes_done_marker test_lanes_settle_keeps_open test_lanes_settle_start_and_check test_lanes_status_reaps_dead_runner test_lanes_reap_names_final_pr \
   test_lanes_detach_strips_env test_lanes_detach_shows_push_warning test_lanes_push_check_target_workflows test_lanes_detach_refusal_in_foreground test_lanes_detach_child_refusal_surfaces \
