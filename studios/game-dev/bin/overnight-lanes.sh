@@ -45,7 +45,8 @@ mf_slug() {
 }
 
 # mf_load MANIFEST — parse the manifest: sets MF, MF_SLUG, MF_MODE,
-# MF_TARGET, MF_DOCS, MF_GOAL and writes $MF_ROWS (set by the caller), one
+# MF_TARGET, MF_DOCS, MF_GOAL, MF_BASE (the optional `Final base:`, else the
+# default branch; #81) and writes $MF_ROWS (set by the caller), one
 # TSV row per story: id branch ticket spec plan deps (deps comma-joined, no
 # spaces; empty for '-'). Returns 1 (after a refusal) when there is no file.
 mf_load() {
@@ -55,6 +56,7 @@ mf_load() {
   MF_SLUG="$(mf_slug)"
   MF_MODE="$(mf_header Mode)"; MF_TARGET="$(mf_header Target)"
   MF_DOCS="$(mf_header Docs)"; MF_GOAL="$(mf_header Goal)"
+  MF_BASE="$(mf_header 'Final base')"; [ -n "$MF_BASE" ] || MF_BASE="${DEFAULT_BRANCH:-}"
   awk -F'|' '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     /^\|/ {
@@ -78,6 +80,21 @@ row_field() {
 
 # story_state ID ARGS… — studio-state ARGS for story ID, from START_DIR.
 story_state() { _ss_id="$1"; shift; ( cd "$START_DIR" && STUDIO_STORY="$_ss_id" sh "$STATE_BIN" "$@" ); }
+
+# mf_wt_holder BRANCH — the path of the first live worktree (listed, not
+# prunable, its directory present) with refs/heads/BRANCH checked out; nothing
+# when none (#110).
+mf_wt_holder() {
+  git -C "$START_DIR" worktree list --porcelain 2>/dev/null | MWH_REF="refs/heads/$1" awk '
+    function flush() { if (hit && !prunable) print path; hit = 0; prunable = 0; path = "" }
+    /^worktree / { flush(); path = substr($0, 10); next }
+    $0 == "branch " ENVIRON["MWH_REF"] { hit = 1; next }
+    /^prunable( |$)/ { prunable = 1; next }
+    END { flush() }
+  ' | while IFS= read -r _mwh_p; do
+    [ -d "$_mwh_p" ] && { printf '%s\n' "$_mwh_p"; break; }
+  done
+}
 
 # git_version_ok — git is 2.38 or newer (merge-tree --write-tree).
 git_version_ok() {
@@ -197,9 +214,11 @@ mf_check() {
   # A branch whose / -> - form starts like a run's own branches would collide with them (#39).
   # A Branch that is the default branch or the Target: its story worktree
   # would be the main checkout, and a sync or landing would push to it.
+  # #81: or the run's Final base, which the final PR merges into.
+  _bf_x=""; [ "$MF_BASE" = "$DEFAULT_BRANCH" ] || _bf_x=" or the run's Final base"
   while IFS="$(printf '\t')" read -r _bf_id _bf_b _; do
-    if [ -n "$_bf_b" ] && { [ "$_bf_b" = "$DEFAULT_BRANCH" ] || [ "$_bf_b" = "$MF_TARGET" ]; }; then
-      refuse "manifest: $_bf_id: branch $_bf_b is the default branch or the run's Target — pick another"
+    if [ -n "$_bf_b" ] && { [ "$_bf_b" = "$DEFAULT_BRANCH" ] || [ "$_bf_b" = "$MF_TARGET" ] || [ "$_bf_b" = "$MF_BASE" ]; }; then
+      refuse "manifest: $_bf_id: branch $_bf_b is the default branch or the run's Target$_bf_x — pick another"
     fi
     case "$(printf '%s' "$_bf_b" | tr / -)" in
       run-*|integration-*|progress-*) refuse "manifest: $_bf_id: branch $_bf_b collides with a run, integration or progress branch (its / -> - form starts run-, integration- or progress-) — pick another" ;;
@@ -251,8 +270,9 @@ EOF_MC
   fi
   if [ "$MF_MODE" = integration ]; then
     git -C "$START_DIR" rev-parse -q --verify "refs/remotes/origin/integration/$MF_SLUG" >/dev/null \
-      || refuse "manifest: origin/integration/$MF_SLUG does not exist (create it from origin/$DEFAULT_BRANCH and push it)"
+      || refuse "manifest: origin/integration/$MF_SLUG does not exist (create it from origin/$MF_BASE and push it)"
   fi
+  mf_base_check
 
   # #56 R3: story ids are checked against the default branch fetched above;
   # a dangling origin/HEAD (its ref gone) would make every id look free.
@@ -295,6 +315,15 @@ EOF_MC
                 || refuse "$_id: stage idle with no shipped line: nothing approved to run" ;;
         *) refuse "$_id: stage $_stg: nothing approved to run" ;;
       esac
+      # #110: seeded as not started (branch -) while a worktree (a design
+      # worktree, typically) has the row's Branch checked out: the lane's
+      # `studio-state worktree` exits 1 and its `git worktree add` is refused.
+      case "$(printf '%s\n' "$_show" | sed -n 's/^branch: //p' | head -n 1)" in
+        ''|-) case "$_mck_br" in ''|-) ;; *)
+                _mck_h="$(mf_wt_holder "$_mck_br")"
+                [ -z "$_mck_h" ] || refuse "$_id: branch $_mck_br is checked out in $_mck_h, but the story is seeded as not started (branch -): its lane cannot enter it — once that worktree is clean and pushed, git worktree remove $_mck_h; or re-seed the story as half-done on $_mck_br (/omega:autopilot step 3)" ;;
+              esac ;;
+      esac
     fi
     if [ -n "$(git -C "$START_DIR" status --porcelain -- ".studio/ledger/$_id.md" 2>/dev/null)" ]; then
       refuse "$_id: uncommitted ledger change (.studio/ledger/$_id.md) — read the Stop: line, resolve it, commit"
@@ -328,6 +357,29 @@ EOF_MC
   done < "$MF_TMP/stories"
   mf_ready
   mf_overlap_warn
+}
+
+# mf_base_check — #81: the optional `Final base:` header. A value equal to the
+# default branch (or none) is no field. One refuse per failure; after mf_check's fetch.
+mf_base_check() {
+  [ "$MF_BASE" != "$DEFAULT_BRANCH" ] || return 0
+  if [ "$MF_MODE" = direct ]; then
+    refuse "manifest: Final base: is for Mode integration only (direct lands on the default branch)"; return 0
+  fi
+  # Charset first: check-ref-format --branch accepts <branch> and expands @{-1}.
+  case "$MF_BASE" in
+    -*|*..*|*[!A-Za-z0-9._/-]*)
+      refuse "manifest: Final base: '$MF_BASE' is not a valid branch name"; return 0 ;;
+  esac
+  if ! git check-ref-format --branch "$MF_BASE" >/dev/null 2>&1; then
+    refuse "manifest: Final base: '$MF_BASE' is not a valid branch name"; return 0
+  fi
+  case "$MF_BASE" in
+    integration/*|run/*|progress/*)
+      refuse "manifest: Final base: $MF_BASE is a run, integration or progress branch — name the branch the run lands in"; return 0 ;;
+  esac
+  git -C "$START_DIR" rev-parse -q --verify "refs/remotes/origin/$MF_BASE^{commit}" >/dev/null \
+    || refuse "manifest: Final base: origin/$MF_BASE does not exist (push it, or drop the field)"
 }
 
 # rd_truth — stdin's lines after its last `adopt reset` line (all of them when
@@ -824,8 +876,8 @@ unit_pre() {
 # sync_emit ID MERGED — the merged story_synced event (refs in merge order,
 # sha the worktree's new head), when MERGED (comma-joined refs) is not empty.
 sync_emit() { [ -z "$2" ] || run_event story_synced "story=$1" "refs[]=$2" "sha=$(git -C "$SY_W" rev-parse HEAD)"; }
-# sync_check ID — merge each sync ref (origin/<Target>, then origin/<default>
-# when the Target is not the default) that moved past the story branch into
+# sync_check ID — merge each sync ref (origin/<Target>, then the run's base
+# origin/<Final base or default> when the Target is not it; #81) that moved past the story branch into
 # the story worktree, one `chore(sync): merge <ref> into <Branch>` each, and
 # push it to origin/<Branch> (AC24-25). It runs only when the story worktree
 # exists on <Branch> (else skipped=no-worktree), is clean (skipped=dirty) and
@@ -844,7 +896,7 @@ sync_check() {
   git_retry -C "$SY_W" fetch -q origin || { run_event story_synced "story=$1" failed=fetch; return 0; }
   _sy_a="$(git -C "$SY_W" rev-list --count "refs/remotes/origin/$_sy_b..HEAD" 2>/dev/null)" || _sy_a=x
   [ "$_sy_a" = 0 ] || { run_event story_synced "story=$1" skipped=ahead; return 0; }
-  _sy_refs="origin/$MF_TARGET"; [ "$MF_TARGET" = "$DEFAULT_BRANCH" ] || _sy_refs="$_sy_refs origin/$DEFAULT_BRANCH"
+  _sy_refs="origin/$MF_TARGET"; [ "$MF_TARGET" = "$MF_BASE" ] || _sy_refs="$_sy_refs origin/$MF_BASE"
   _sy_done=""
   for _sy_r in $_sy_refs; do
     git -C "$SY_W" rev-parse -q --verify "refs/remotes/$_sy_r^{commit}" >/dev/null \
@@ -1473,7 +1525,9 @@ lanes_report() {
     printf 'Spent: %s$%s\n' "$(spent_mark)" "$_r_sp"
     printf 'Started: %s · Ended: %s\n' "${_r_st:-unknown}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'Stories: %s landed, %s stopped, %s skipped\n' "$LC_N" "$LC_S" "$LC_K"
-    if [ -n "${FINAL_PR:-}" ]; then printf 'Final PR: %s (%s)\n' "$FINAL_PR" "${FINAL_COLOR:-red}"
+    if [ -n "${FINAL_PR:-}" ] && [ "$MF_BASE" != "$DEFAULT_BRANCH" ]; then
+      printf 'Final PR: %s (%s) into %s\n' "$FINAL_PR" "${FINAL_COLOR:-red}" "$MF_BASE"
+    elif [ -n "${FINAL_PR:-}" ]; then printf 'Final PR: %s (%s)\n' "$FINAL_PR" "${FINAL_COLOR:-red}"
     else printf 'Final PR: none (%s)\n' "$(final_why "$1")"; fi
     [ -z "${FINAL_NOTE:-}" ] || printf 'Final note: %s\n' "$FINAL_NOTE"
     printf 'Run: %s\n' "$RUN_DIR"
@@ -1584,12 +1638,13 @@ lanes_load_run() {
     DEFAULT_BRANCH="$(git -C "$START_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)"
     DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
   fi
+  MF_BASE="$(mf_header 'Final base')"; [ -n "$MF_BASE" ] || MF_BASE="$DEFAULT_BRANCH"
   FINAL_PR=""; FINAL_COLOR=""; FINAL_NOTE=""; FINAL_RAN=0; FINAL_RC=1
   # A runner killed after its final step left RECORD/final: the PR it names
   # (while the record's head is still origin/<Target>'s) is the run's final PR.
   if [ -f "$RECORD/final" ]; then
-    _lr_s=""; _lr_u=""; _lr_c=""
-    read -r _lr_s _lr_u _lr_c < "$RECORD/final"
+    _lr_s=""; _lr_u=""; _lr_c=""; _lr_b=""
+    read -r _lr_s _lr_u _lr_c _lr_b < "$RECORD/final"   # _lr_b (#81's base) keeps the color clean
     _lr_h="$(git -C "$START_DIR" rev-parse -q --verify "refs/remotes/origin/$MF_TARGET^{commit}" 2>/dev/null)"
     if [ -n "$_lr_u" ] && [ "$_lr_s" = "$_lr_h" ]; then
       FINAL_PR="$_lr_u"; FINAL_COLOR="${_lr_c:-red}"; FINAL_RAN=1; FINAL_RC=0
@@ -1679,6 +1734,7 @@ lanes_status_lines() {
   else
     _st_n="$(unit_now_line "$RUN_DIR/final")"; [ -z "$_st_n" ] || printf 'final: %s\n' "$_st_n"
   fi
+  [ "$MF_BASE" = "$DEFAULT_BRANCH" ] || printf 'final base: %s\n' "$MF_BASE"   # #81
   gate_line "$RUN_DIR"
   printf 'spent: $%s\n' "$(spent_all)"
   progress_done
@@ -1821,11 +1877,11 @@ final_gate() {
   ( cd "$FINAL_W" && STUDIO_START_DIR="$START_DIR" && export STUDIO_START_DIR && exec sh "$SELF_DIR/studio-gate" final-gate -- sh -c "$_fg_c" ) > "$1" 2>&1 < /dev/null
 }
 
-# final_pr_open BRANCH — the open PR of BRANCH into the default branch
-# (`gh pr list`): FP_NUM and FP_URL. 0 found · 1 none · 2 gh failed.
+# final_pr_open BRANCH [BASE] — the open PR of BRANCH into BASE (default: the
+# default branch) (`gh pr list`): FP_NUM and FP_URL. 0 found · 1 none · 2 gh failed.
 final_pr_open() {
   FP_NUM=""; FP_URL=""
-  _fp="$(cd "$START_DIR" && gh pr list --head "$1" --base "$DEFAULT_BRANCH" --state open --json number,url 2>/dev/null)" || return 2
+  _fp="$(cd "$START_DIR" && gh pr list --head "$1" --base "${2:-$DEFAULT_BRANCH}" --state open --json number,url 2>/dev/null)" || return 2
   _fp="$(printf '%s' "$_fp" | tr -d '\n')"
   FP_NUM="$(printf '%s\n' "$_fp" | sed -n 's/^[^{]*{[^}]*"number"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
   FP_URL="$(printf '%s\n' "$_fp" | sed -n 's/^[^{]*{[^}]*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
@@ -1910,10 +1966,12 @@ final_body() {
 # STATE_ROOT/.claude/worktrees/integration-<slug>, idempotent per step (D5):
 # 0 RECORD/final names origin/<Target>'s head and its PR is open: skip.
 # 1 add the worktree --detach (else, clean, keep a HEAD that descends from
-#   origin/<Target>, or switch to it); merge origin/<default>. A conflict:
-#   abort, one final-repair unit (STUDIO_REPAIR=conflict: the worktree is
+#   origin/<Target>, or switch to it); merge origin/<base> (the manifest's
+#   `Final base:`, else the default branch; #81). A conflict:
+#   abort, one final-repair unit (STUDIO_REPAIR=conflict, plus
+#   STUDIO_FINAL_BASE=<base> when it is not the default: the worktree is
 #   clean at the unmerged head; the unit redoes `git merge --no-edit
-#   origin/<default>`, resolves and commits); still unmerged: red, back to
+#   origin/<base>`, resolves and commits); still unmerged: red, back to
 #   origin/<Target>'s head.
 # 2 PROGRESS.md at the Docs revision and no `docs(progress): <slug>` subject
 #   yet: one progress unit.
@@ -1923,8 +1981,9 @@ final_body() {
 #   final-repair unit (AC9), no second gate when the repair left W dirty.
 #   RECORD/gate = `<HEAD> green|red`.
 # 4 push HEAD to <Target>. 5 the body; `gh pr edit` the open PR, else `gh pr
-#   create --draft` into the default branch; `[red] ` when red.
-# 6 RECORD/final = `<head> <url> <color>`.
+#   create --draft` into <base>; `[red] ` when red.
+# 6 RECORD/final = `<head> <url> <color>`, plus ` <base>` when the base is
+#   not the default branch (#81; a 3-field record is the default branch).
 # setup_note STATUS TEXT — the note for a failed studio-setup (D11/D12): the
 # last line of its stderr TEXT (`worktree setup failed — exit <n> — log
 # <path>`) with a relative log path put under FINAL_W by parameter expansion
@@ -1945,16 +2004,28 @@ final_seed() { ( cd "$FINAL_W" && STUDIO_START_DIR="$START_DIR" && . "$SELF_DIR/
 
 final_integration() {
   _fi_rep=0
-  _fi_b="$MF_TARGET"; _fi_rb="refs/remotes/origin/$MF_TARGET"; _fi_m="origin/$DEFAULT_BRANCH"
+  _fi_b="$MF_TARGET"; _fi_rb="refs/remotes/origin/$MF_TARGET"; _fi_m="origin/$MF_BASE"
   FINAL_W="$STATE_ROOT/.claude/worktrees/integration-$MF_SLUG"; FINAL_GATE=red
   git_retry -C "$START_DIR" fetch -q origin || { FINAL_COLOR=red; final_note "cannot fetch origin"; return 1; }
   _fi_h0="$(git -C "$START_DIR" rev-parse -q --verify "$_fi_rb^{commit}")" \
     || { FINAL_COLOR=red; final_note "no origin/$_fi_b"; return 1; }
   # Step 0.
   if [ -f "$RECORD/final" ]; then
-    _fi_rs=""; _fi_ru=""; _fi_rc=""
-    read -r _fi_rs _fi_ru _fi_rc < "$RECORD/final"
-    if [ "$_fi_rs" = "$_fi_h0" ] && final_pr_open "$_fi_b" && [ "$FP_URL" = "$_fi_ru" ]; then
+    _fi_rs=""; _fi_ru=""; _fi_rc=""; _fi_rbs=""
+    read -r _fi_rs _fi_ru _fi_rc _fi_rbs < "$RECORD/final"
+    _fi_rbs="${_fi_rbs:-$DEFAULT_BRANCH}"     # #81: a 3-field record is the default branch
+    if [ "$_fi_rbs" != "$MF_BASE" ]; then
+      # The base changed between runs: the old PR (into the old base) would be
+      # missed by the lookup below and a second PR opened. Refuse while it is open.
+      final_pr_open "$_fi_b" "$_fi_rbs"
+      case $? in
+        0) FINAL_COLOR=red
+           final_note "final base changed since the last final step ($_fi_rbs → $MF_BASE) — close PR $FP_URL or restore the field"
+           return 1 ;;
+        1) ;;                                   # closed or merged: the new base gets its own PR
+        *) FINAL_COLOR=red; final_note "gh pr list failed"; return 1 ;;
+      esac
+    elif [ "$_fi_rs" = "$_fi_h0" ] && final_pr_open "$_fi_b" "$MF_BASE" && [ "$FP_URL" = "$_fi_ru" ]; then
       FINAL_PR="$_fi_ru"; FINAL_COLOR="${_fi_rc:-red}"; final_note "unchanged since the last final step"
       return 0
     fi
@@ -1978,7 +2049,8 @@ final_integration() {
      && ! git_retry -C "$FINAL_W" merge -q --no-edit "$_fi_m" > "$RUN_DIR/final-merge.log" 2>&1; then
     git -C "$FINAL_W" merge --abort 2>/dev/null
     _fi_rep=1
-    final_unit final-repair "/omega:integration repair $MF_SLUG" "STUDIO_REPAIR=$(sq conflict)"
+    _fi_fb=""; [ "$MF_BASE" = "$DEFAULT_BRANCH" ] || _fi_fb=" STUDIO_FINAL_BASE=$(sq "$MF_BASE")"
+    final_unit final-repair "/omega:integration repair $MF_SLUG" "STUDIO_REPAIR=$(sq conflict)$_fi_fb"
     if git -C "$FINAL_W" rev-parse -q --verify MERGE_HEAD >/dev/null \
        || ! git -C "$FINAL_W" merge-base --is-ancestor "$_fi_m" HEAD 2>/dev/null; then
       git -C "$FINAL_W" merge --abort 2>/dev/null
@@ -2046,19 +2118,20 @@ final_integration() {
   # Step 5.
   _fi_t="$MF_SLUG: $MF_GOAL"; [ "$FINAL_COLOR" = green ] || _fi_t="[red] $_fi_t"
   final_body "$RUN_DIR/final-body.md" "$_fi_h"
-  final_pr_open "$_fi_b"
+  final_pr_open "$_fi_b" "$MF_BASE"
   case $? in
     0) FINAL_PR="$FP_URL"
        ( cd "$START_DIR" && gh pr edit "$FP_NUM" --title "$_fi_t" --body-file "$RUN_DIR/final-body.md" ) >/dev/null 2>&1 \
          || final_note "gh pr edit $FP_NUM failed" ;;
-    1) FINAL_PR="$( cd "$START_DIR" && gh pr create --draft --base "$DEFAULT_BRANCH" --head "$_fi_b" \
+    1) FINAL_PR="$( cd "$START_DIR" && gh pr create --draft --base "$MF_BASE" --head "$_fi_b" \
          --title "$_fi_t" --body-file "$RUN_DIR/final-body.md" 2>/dev/null | tail -n 1 )"
        [ -n "$FINAL_PR" ] || final_note "gh pr create failed" ;;
     *) final_note "gh pr list failed" ;;
   esac
   # Step 6.
   if [ "$_fi_pushed" = 1 ] && [ -n "$FINAL_PR" ]; then
-    printf '%s %s %s\n' "$_fi_h" "$FINAL_PR" "$FINAL_COLOR" > "$RECORD/final"
+    if [ "$MF_BASE" = "$DEFAULT_BRANCH" ]; then printf '%s %s %s\n' "$_fi_h" "$FINAL_PR" "$FINAL_COLOR"
+    else printf '%s %s %s %s\n' "$_fi_h" "$FINAL_PR" "$FINAL_COLOR" "$MF_BASE"; fi > "$RECORD/final"
   fi
 }
 

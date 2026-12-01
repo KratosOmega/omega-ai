@@ -73,10 +73,12 @@ fixer, writes no ledger line, edits no plan, and commits and pushes nothing.
   and push nothing; report the findings and name `/game-dev:brainstorm` for
   a fix that must reach the base.
 - The scope: the argument when given (a range, a branch, a task number, a
-  path list); otherwise the whole branch, `git merge-base <base> HEAD` to
-  `HEAD`, where `<base>` is the PR's base
+  path list); otherwise the whole branch, `<merge-base>` to `HEAD`, where `<base>` is the PR's base
   (`gh pr view --json baseRefName`), else the last `base` line of the
   feature ledger, else the default branch.
+  `<merge-base>` is the sha of the last `base-commit` line of the feature ledger when it has one (a run in place on the default branch),
+  else `git merge-base <base> HEAD`. A `base-commit` sha that fails `git merge-base --is-ancestor <sha> HEAD` stops the review:
+  "base-commit <sha> is not an ancestor of HEAD — fix the ledger line or restart".
 - `studio-state get spec` names the spec; read it in full. If there is no
   spec, review against the project `CLAUDE.md` rules only and say so.
 
@@ -97,7 +99,7 @@ Build the review package for the scope: `git log --oneline`,
 `git diff --stat` and `git diff -U10` for the range, redirected to one
 uniquely named file under the git dir (run `git rev-parse --git-dir`, and write its output in the path).
 
-Build the verify-prior-fixes list: with `<merge-base>` the scope's start,
+Build the verify-prior-fixes list: with `<merge-base>` the scope's start (§0),
 run `git log --format='%h %s' <merge-base>..HEAD` and keep the lines that
 match `^[0-9a-f]+ fix\((T[0-9]+|final|gate|review|suite|B[0-9]+)\)` (`grep -E`).
 
