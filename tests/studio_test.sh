@@ -688,7 +688,9 @@ test_execute_suite_cap_stop() {
   for lit in 'stopped before it started: set gate_covers_tests, or run the suite in shards' \
     'It is the same Stop, quoting that line' 'no subagent and no later unit runs it again to try' \
     'When the project sets `gate_covers_tests`, a bare `studio-test` runs the project'"'"'s `gate_command`' \
-    'exits 124 is `Stop: gate timed out`, never run again'; do
+    'exits 124 is `Stop: gate timed out`, never run again' \
+    '1. `studio-test`, then `studio-setup gate` (once: when `studio-test` printed `gate_covers_tests is set`, it already ran `gate_command`, so skip `studio-setup gate`);' \
+    'When `studio-test` printed `gate_covers_tests is set`, it already ran `gate_command`: skip this line, and its green line counts for both.'; do
     assert_eq 1 "$(printf '%s' "$_e" | grep -cF -- "$lit")" "execute: $lit"
   done
   RM="$REPO_ROOT/README.md"

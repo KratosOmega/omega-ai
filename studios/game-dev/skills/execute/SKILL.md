@@ -758,6 +758,8 @@ A finish records operator messages at §0's recording point and commits them wit
      `ERROR:` in the run log);
    - `studio-setup gate` — exit 0 (it runs the project's `gate_command` under the
      gate lock; silent when unset). A non-zero exit is a red gate.
+     When `studio-test` printed `gate_covers_tests is set`, it already ran
+     `gate_command`: skip this line, and its green line counts for both.
 
    Exit 2 from `studio-test` or `studio-run`: stop and show the printed
    message — usually `GODOT_PATH` is unset; `studio-dispatch` also exits 2
@@ -951,7 +953,8 @@ runs exactly one unit, writes its state, commits, pushes, and ends the turn.
   - Never more than one.
 - **Check unit:** the work an adopted story arrived with (tasks 1..k) is checked as a whole
   before anything builds on it. It runs, in order:
-  1. `studio-test`, then `studio-setup gate`;
+  1. `studio-test`, then `studio-setup gate` (once: when `studio-test` printed
+     `gate_covers_tests is set`, it already ran `gate_command`, so skip `studio-setup gate`);
   2. a review with the final-review rubric (§5's reviewer brief) of the range in
      `studio-brief check <k>` against tasks 1..k;
   3. fixes in this unit, each committed `fix(check): <summary>` with

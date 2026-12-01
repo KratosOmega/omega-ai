@@ -16,8 +16,14 @@
 # - gate_covers_tests (project config, true|false, default false; read like
 #   gate_command, tree -> $STUDIO_START_DIR -> state root): when true and
 #   gate_command is set, the whole suite is `studio-setup gate` (one gate hold,
-#   who gate) and its status maps to studio-test's: 0, 124 and 129/130/143 pass
-#   through, any other non-zero is 1. Inside it STUDIO_TEST_DELEGATED=1, so a
+#   who gate) and its status maps to studio-test's: 0, 124 and every status of
+#   128 or more (a signal: 137 is a KILL, never a red suite) pass through;
+#   studio-setup's own refusal before the command runs (exit 2: not a git
+#   worktree, a backslash in gate_command; its stderr line shows) is 2, which
+#   execute reads as a Stop with the printed message, never a fix round; any
+#   other non-zero is 1, a red suite. A capped run (124) also shows the gate's
+#   own `gate: … — stopped (load …)` line (studio-setup prints it). Inside it
+#   STUDIO_TEST_DELEGATED=1, so a
 #   gate_command that runs a bare studio-test runs the adapter. True with no
 #   gate_command: a warning line, and the suite runs here.
 # - Early stop: otherwise, inside a unit (STUDIO_UNIT_TAG) under a run cap
@@ -57,8 +63,15 @@ if [ "$#" -eq 0 ]; then
   if [ "$_st_cov" = 1 ] && [ -z "${STUDIO_TEST_DELEGATED:-}" ]; then
     if [ -n "$(studio_cfg_by cfg_field gate_command "$_st_root")" ]; then
       printf 'studio-test: gate_covers_tests is set — the whole suite runs as gate_command (studio-setup gate)\n' >&2
-      _st_rc=0; STUDIO_TEST_DELEGATED=1 sh "$_st_here/studio-setup" gate || _st_rc=$?
-      case "$_st_rc" in 0|124|129|130|143) exit "$_st_rc" ;; *) exit 1 ;; esac
+      _st_e="$(mktemp "${TMPDIR:-/tmp}/studio-test-gate.XXXXXX")" || _st_e=/dev/null
+      _st_rc=0; STUDIO_TEST_DELEGATED=1 sh "$_st_here/studio-setup" gate 2> "$_st_e" || _st_rc=$?
+      [ "$_st_e" = /dev/null ] || { cat "$_st_e" >&2; }
+      # A command that ran says `gate_command exit <n> — log …`; studio-setup's own refusal does not.
+      _st_ran=1; [ "$_st_e" = /dev/null ] || grep -q '^gate_command exit ' "$_st_e" || _st_ran=0
+      [ "$_st_e" = /dev/null ] || rm -f "$_st_e"
+      if [ "$_st_rc" -eq 0 ] || [ "$_st_rc" -eq 124 ] || [ "$_st_rc" -ge 128 ]; then exit "$_st_rc"; fi
+      if [ "$_st_rc" -eq 2 ] && [ "$_st_ran" = 0 ]; then exit 2; fi
+      exit 1
     fi
     printf 'studio-test: gate_covers_tests is set but gate_command is empty — running the suite here\n' >&2
   fi
