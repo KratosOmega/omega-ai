@@ -4562,6 +4562,16 @@ test_lanes_max_units_per_task_holds() {
   wait_pid_or_fail "$RPID" 60 "the run ends"
   lholds_off
 }
+# #118 round 2, fix 1: a finish (or check) unit is never partial: one that
+# pushes a fix commit each time and ends early still spends its retries.
+test_lanes_finish_push_each_time_stops() {
+  LANES_CONFIG='{"overnight": {"retries": 1}}'; export LANES_CONFIG
+  lanes_fixture fpe integration A:-
+  printf 'auto\nauto\nwtcommit f1.gd; pushwt; noop\nwtcommit f2.gd; pushwt; noop\nwtcommit f3.gd; pushwt; noop\n' > "$SCEN/A"
+  cap_on 600; run_lanes start "$MFP"; cap_off
+  assert_eq "stopped no progress on finish" "$(rec A)" "the finish's retries run out"
+  assert_eq "noprog|noprog" "$(ucol 3 7)|$(ucol 4 7)" "each finish unit is no progress"
+}
 # #114: a partial unit's successor gets the checkpoint in its runner note.
 test_lanes_partial_successor_gets_checkpoint() {
   LANES_TASKS=2; export LANES_TASKS
@@ -6413,6 +6423,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_stop_repair_skips_denied_unit test_lanes_stop_repair_plan_stage_holds test_lanes_stop_repair_then_gate_red \
   test_lanes_stop_repair_gate_repair_stop_holds test_lanes_stop_repair_no_progress_holds test_lanes_stop_repair_timed_out_holds \
   test_lanes_stop_repair_stalled_holds test_lanes_stop_repair_cap_across_resume test_lanes_stop_repair_budget \
+  test_lanes_finish_push_each_time_stops \
   test_lanes_fallback_note_without_checkpoint test_lanes_stop_capped_holds_with_note test_lanes_checkpoint_judged_in_own_checkout \
   test_lanes_next_adopted_planned test_lanes_context_preflight test_lanes_check_unit_first test_lanes_adopt_sync_fail_holds test_lanes_setup_fail_holds test_lanes_setup_fail_final_red test_lanes_setup_silent_fail_final_red test_lanes_setup_fail_path_specials test_lanes_direct_setup_fail_note test_lanes_setup_gets_start_dir test_lanes_run_config_reaches_every_worktree test_lanes_final_repair_sees_run_config test_lanes_setup_preflight_requires_a_run test_lanes_gate_command_final test_lanes_gate_command_finish_red_repair test_lanes_report_adopted_lines test_lanes_adopt_seeded_runs_rest test_lanes_adopt_round_trip \
   test_lanes_per_run_lock_paths test_lanes_excludes_before_lock test_lanes_two_runs_each_own_lock \

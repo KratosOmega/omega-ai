@@ -1606,6 +1606,25 @@ test_overnight_long_checkpoint_tail_moves() {
   run_start
   assert_eq "partial|partial" "$(awk -F'\t' 'NR == 2 || NR == 3 { printf "%s%s", (NR > 2 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "a tail past byte 600 that changed is progress"
 }
+# #118 round 2, fix 5: a capped unit (past its wrap time) that was orphaned
+# is never partial either, even with a pushed commit. A 20 s session wraps
+# at 10 s; the unit ends at 12 s.
+test_overnight_capped_orphan_not_partial() {
+  fixture cop
+  scenario "stage execute; branch fco; task 1/2" "wtcommit fix.gd fix: part; pushwt; sleep 12; orphan" "task 2/2"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=20; export STUDIO_OVERNIGHT_SESSION_SECONDS
+  run_start; unset STUDIO_OVERNIGHT_SESSION_SECONDS
+  assert_eq "orphaned 0 1" "$(awk -F'\t' 'NR == 2 { print $7, $6, $9 }' "$(last_run_dir)/units.tsv")" "the capped orphaned unit keeps its outcome"
+}
+# #118 round 2, fix 6a: units at stage plan (labelled T1 by label_for) never
+# count toward T1's max_units_per_task.
+test_overnight_plan_units_not_counted() {
+  fixture puc '{ "overnight": { "max_units_per_task": 2 } }'
+  scenario "cost 1" "stage execute; branch fpu; task 0/2" "wtledger T1 checkpoint: done a, left b" ""
+  run_start
+  assert_eq "noprog|progress|partial|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan units, then two T1 units"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no finish on T1 after 2 units — checkpoint: done a, left b$" "only the two execute-stage units count"
+}
 # Spec §4, single-plan: task_timeouts (2) capped units of one task end the
 # run (holds off) with the newest checkpoint in the ending.
 test_overnight_bound_single_plan() {
@@ -3971,6 +3990,7 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_tools_check_modes test_overnight_help_required_tools test_overnight_tools_dotdot_refused \
   test_overnight_config_refusals test_overnight_stop_repairs_config test_overnight_deny_file_required \
   test_overnight_orphan_with_push_not_partial test_overnight_long_checkpoint_tail_moves \
+  test_overnight_capped_orphan_not_partial test_overnight_plan_units_not_counted \
   test_overnight_lock test_overnight_first_use_ignores \
   test_overnight_start_args test_overnight_reclaim_race test_overnight_reclaim_finds_live_lock \
   test_overnight_sequence_to_done test_overnight_launch_argv test_overnight_launch_allow_rules test_overnight_ignores_inherited_lane_vars \
