@@ -616,8 +616,12 @@ Test hooks (tests only; never set them for a real run; --detach strips them):
                      seconds; a whole number, else start refuses
   STUDIO_OVERNIGHT_IDLE_SECONDS — test hook: whole seconds that replace
                      idle_minutes × 60 (idle_minutes 0 still turns the check off)
-  STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook: whole seconds between idle
-                     checks (default 30)
+  STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook: whole seconds between the unit
+                     watchdog's checks (default 30), idle check on or off
+  STUDIO_OVERNIGHT_WD_HOOK — test hook: shell text the watchdogs evaluate at
+                     start and at their deadline
+  STUDIO_OVERNIGHT_WPID_HOOK — test hook: shell text evaluated before the
+                     runner writes a lane's wpid
   STUDIO_OVERNIGHT_LABEL — test hook: forces every unit's label (the
                      unknown-label test); never set it for a real run
   STUDIO_OVERNIGHT_HEARTBEAT_SECONDS — test hook: seconds between the
@@ -1827,6 +1831,49 @@ reg_end() {
   REG_ENTRY=""
 }
 
+# ---- Watchdog liveness (#63) ----
+# Both watchdogs (run_unit's, overnight-lanes.sh merge_wait's) are `( … ) &`
+# subshells. `$$` there is the runner's, and under a lane the parent is the
+# lane subshell, not `$$`. So a watchdog records its own pid and its birth
+# parent, and stops the moment that parent is gone: dead, or a zombie it was
+# reparented away from (kill -0 still succeeds on a zombie; the ppid read
+# decides). A failed ps read counts as alive: the cap must not fail open.
+# wd_init — in the watchdog, first: sets WD_ME and WD_PP0; under a lane it
+# names itself in LDIR/wpid (atomically), so a lane killed before its own
+# write still leaves it tracked.
+wd_init() {
+  WD_ME="$(exec sh -c 'echo $PPID')"    # this subshell's pid (no $BASHPID in sh)
+  WD_PP0="$(ps -o ppid= -p "${WD_ME:-0}" 2>/dev/null | tr -d ' ')"
+  if [ -n "${LDIR:-}" ] && [ -n "$WD_ME" ]; then
+    printf '%s\n' "$WD_ME" > "$LDIR/wpid.$WD_ME" 2>/dev/null && mv -f "$LDIR/wpid.$WD_ME" "$LDIR/wpid" 2>/dev/null
+  fi
+  wd_hook start
+}
+# wd_parent_ok — 0 while the watchdog's birth parent is alive, 1 once it is gone.
+wd_parent_ok() {
+  [ -n "${WD_PP0:-}" ] || return 0               # no birth read: stay
+  [ "$WD_PP0" != 1 ] || return 1                 # born after its parent died
+  kill -0 "$WD_PP0" 2>/dev/null || return 1
+  _wd_pp="$(ps -o ppid= -p "${WD_ME:-0}" 2>/dev/null | tr -d ' ')"
+  [ -z "$_wd_pp" ] || [ "$_wd_pp" = "$WD_PP0" ]
+}
+# wd_check — returns while the parent is alive; else drops LDIR/wpid when it
+# names this watchdog and exits 0, signalling nothing.
+wd_check() {
+  wd_parent_ok && return 0
+  [ -z "${LDIR:-}" ] || [ "$(cat "$LDIR/wpid" 2>/dev/null)" != "$WD_ME" ] || rm -f "$LDIR/wpid"
+  exit 0
+}
+# wd_hook AT — the STUDIO_OVERNIGHT_WD_HOOK test seam (AT: start | deadline, in _wd_at).
+wd_hook() { [ -z "${STUDIO_OVERNIGHT_WD_HOOK:-}" ] || { _wd_at="$1"; eval "$STUDIO_OVERNIGHT_WD_HOOK"; }; }
+# wd_end PID — in the parent: end the watchdog PID and its sleep child (so the
+# teardown never waits out a nap), then reap it. PID is this shell's own
+# unreaped child, so pkill -P cannot hit a reused number. Empty PID: no-op.
+wd_end() {
+  [ -n "${1:-}" ] || return 0
+  kill -TERM "$1" 2>/dev/null; pkill -TERM -P "$1" 2>/dev/null; wait "$1" 2>/dev/null
+}
+
 # start_session ARGS — the session in the background, its pid in CPID. Its
 # env words are LAUNCH_ENV (manifest mode: the story's, story_launch_env),
 # else the caps then OMEGA_AUTOPILOT=1; STUDIO_GATE_HELD never reaches a session (D17), nor an operator-shell
@@ -1910,13 +1957,18 @@ run_unit() {
   # it has not grown for _idle s, and the unit has no live registered gate
   # (live_gates) and no open gate-routed Bash call, it stages `.ended.stall`, takes the claim and
   # moves the marker inside it (D5), then ends the session as the cap does.
-  # With the idle check off (idle_minutes 0) it naps once, to the deadline.
-  ( _sp=; _why=; trap 'kill $_sp 2>/dev/null; exit 0' TERM
+  # Lifecycle (#63): it naps at most _poll s, idle check on or off, names
+  # itself in LDIR/wpid as it starts (wd_init), and checks its parent after
+  # every nap and before each signal (wd_check): once the lane or runner that
+  # forked it is gone, it exits and signals nothing.
+  ( _sp=; _why=; trap 'kill $_sp 2>/dev/null; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid.${WD_ME:-x}"; exit 0' TERM
     _end=$(( $(date +%s) + 1 )); [ "$_end" -ge "$UNIT_DEADLINE" ] || _end="$UNIT_DEADLINE"; _sz=""; _quiet=$(date +%s)
+    wd_init
     while :; do
       _left=$(( _end - $(date +%s) )); [ "$_left" -gt 0 ] || break
-      _nap="$_left"; [ -z "$_idle" ] || [ "$_nap" -le "$_poll" ] || _nap="$_poll"
+      _nap="$_left"; [ "$_nap" -le "$_poll" ] || _nap="$_poll"
       sleep "$_nap" & _sp=$!; wait "$_sp"; _sp=
+      wd_check
       [ -n "$_idle" ] || continue
       _s="$(wc -c < "$_log" 2>/dev/null | tr -d ' ')"; _now=$(date +%s)
       if [ "${_s:-0}" != "$_sz" ]; then _sz="${_s:-0}"; _quiet="$_now"; continue; fi
@@ -1929,15 +1981,20 @@ run_unit() {
       else rm -f "$_claim.stall"; [ ! -d "$_claim" ] || exit 0; fi
       _why=stall; break
     done
+    wd_hook deadline
     # Lost only to the runner's claim (the dir exists); a mkdir failing for
     # any other reason (run dir gone, disk full) still ends a hung session.
     [ "$_why" = stall ] || mkdir "$_claim" 2>/dev/null || [ ! -d "$_claim" ] || exit 0
+    wd_check
     kill -TERM -"$CPID" 2>/dev/null || { pkill -TERM -P "$CPID"; kill -TERM "$CPID"; }
     sleep "$GRACE" & _sp=$!; wait "$_sp"
+    wd_check
     kill -KILL -"$CPID" 2>/dev/null || { pkill -KILL -P "$CPID"; kill -KILL "$CPID"; }
   ) > /dev/null 2>&1 &
   WPID=$!
-  # Under a lane, LDIR/wpid lets the runner end this watchdog if the lane dies.
+  [ -z "${STUDIO_OVERNIGHT_WPID_HOOK:-}" ] || eval "$STUDIO_OVERNIGHT_WPID_HOOK"
+  # Under a lane, LDIR/wpid lets the runner end this watchdog if the lane dies
+  # (the watchdog's own write names the same pid: no conflict).
   [ -z "${LDIR:-}" ] || printf '%s\n' "$WPID" > "$LDIR/wpid"
   _st=0
   while :; do
@@ -1950,7 +2007,7 @@ run_unit() {
   heartbeat_stop; rm -f "$UNIT_DIR/unit.now"
   UNIT_EXIT="$_st"; UNIT_TIMED_OUT=0; UNIT_STALLED=0; UNIT_STALL_MIN=""; UNIT_STALL_CMD=""
   _won=1; mkdir "$_claim" 2>/dev/null || _won=0
-  kill "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null
+  wd_end "$WPID"
   WPID=""; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid"   # reaped: never signal a pid number since reused
   if [ "$_won" = 0 ]; then
     # The watchdog won: a stall when its marker is in (or staged beside) the claim, else the cap.
@@ -2223,7 +2280,7 @@ finish_run() {
 # no group, as the watchdog does). The watchdog goes first: it must not act.
 # Then the unit's session slot or wait entry is released (session_release).
 end_session() {
-  [ -z "${WPID:-}" ] || { kill "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null; }
+  wd_end "${WPID:-}"
   heartbeat_stop
   { [ -n "${CPID:-}" ] && kill -0 "$CPID" 2>/dev/null; } || { unit_reap "${UNIT_TAG:-}"; session_release; return 0; }
   kill -TERM -"$CPID" 2>/dev/null || { pkill -TERM -P "$CPID"; kill -TERM "$CPID"; } 2>/dev/null

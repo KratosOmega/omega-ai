@@ -1354,6 +1354,30 @@ test_lanes_lane_kill9() {
   pkill -9 -f "$TMP/fakebin/claude" 2>/dev/null
   for _k in $_kids $_gkids; do kill -9 "$_k" 2>/dev/null; done
 }
+# #63 item 1: the unit watchdog names itself in lanes/K/wpid as it starts, so a
+# lane killed before its own write still leaves it tracked. The WPID hook holds
+# the lane's write; the file already names a child of the lane.
+test_lanes_watchdog_writes_own_wpid() {
+  lanes_fixture ownwpid integration A:-
+  cat > "$TMP/wpid-hook.sh" <<EOF
+[ "\${CUR_ID:-}" = A ] && [ ! -e '$CALLS/wpid-go' ] || return 0
+: > '$CALLS/wpid-held'; _h=0
+while [ ! -e '$CALLS/wpid-go' ] && [ "\$_h" -lt 300 ]; do sleep 0.2; _h=\$((_h + 1)); done
+EOF
+  STUDIO_OVERNIGHT_WPID_HOOK=". '$TMP/wpid-hook.sh'"; export STUDIO_OVERNIGHT_WPID_HOOK
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/ow.out" 2>&1 & RPID=$!
+  unset STUDIO_OVERNIGHT_WPID_HOOK
+  wait_for '[ -e "$CALLS/wpid-held" ]' 60
+  R="$(last_lanes_dir)"; _k="$(cat "$R/claims/1/lane" 2>/dev/null)"; _lp="$(cat "$R/claims/1/pid" 2>/dev/null)"
+  wait_for '[ -s "$R/lanes/${_k:-0}/wpid" ]' 30
+  _w="$(cat "$R/lanes/${_k:-0}/wpid" 2>/dev/null)"
+  assert_eq "${_lp:-none}" "$(ps -o ppid= -p "${_w:-999999}" 2>/dev/null | tr -d ' ')" "with the lane's own write held, lanes/K/wpid already names the lane's watchdog"
+  : > "$CALLS/wpid-go"
+  wait_pid_or_fail "$RPID" 120 "the run ends once the write is released"
+  assert_contains "$R/stories/A" "^landed " "the story lands"
+  assert_missing "$R/lanes/${_k:-0}/wpid" "the reaped watchdog's wpid is removed"
+  assert_eq 0 "$(ls "$R/lanes/${_k:-0}"/wpid.* 2>/dev/null | wc -l | tr -d ' ')" "no wpid.<pid> temp file is left"
+}
 # lanes_end_sessions under a run dir whose path has a space: the session in
 # lanes/K/cpid (its own group) and the watchdog in lanes/K/wpid are ended and
 # both files removed; with no lane named, every lane's.
@@ -5837,7 +5861,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_two_independent_to_landed test_lanes_max_lanes_one_serializes test_lanes_models_and_env \
   test_lanes_story_stop_isolated test_lanes_budget test_lanes_budget_sums_all_lanes test_lanes_overhead \
   test_lanes_docs_revision test_lanes_waiting_chain_starts_after_deps test_lanes_skip_on_stopped_dep \
-  test_lanes_lane_kill9 test_lanes_end_sessions_spaced_path test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
+  test_lanes_lane_kill9 test_lanes_watchdog_writes_own_wpid test_lanes_end_sessions_spaced_path test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
   test_lanes_land_clean_integration test_lanes_land_clean_direct test_lanes_land_conflict_one_repair \
   test_lanes_land_second_conflict_stops test_lanes_land_repair_no_progress test_lanes_direct_refused_then_repaired test_lanes_direct_merged_never_repairs test_lanes_direct_merge_timeout test_lanes_direct_merge_runs_in_story_checkout test_lanes_direct_merge_program_changed_by_story test_lanes_land_program_resolution \
   test_lanes_land_once_explicit_branch test_lanes_land_idempotent \
