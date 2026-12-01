@@ -2099,6 +2099,119 @@ test_lanes_stop_repairable_table() {
   ) 2>&1 )"
   assert_eq "" "$_srt" "stop_repairable: every row of spec §8.3's table"
 }
+# A task unit's uncategorised Stop: one debug-repair unit (model_repair,
+# STUDIO_REPAIR=stop:T2), then the task again; A and B land.
+test_lanes_stop_repair_then_lands() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"model_repair": "r-m"}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srland integration A:- B:A
+  printf 'auto\nstop boom\nauto\nauto\nauto\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_eq 0 "$LS_STATUS" "the run is done"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands after the debug repair"
+  assert_contains "$(last_lanes_dir)/stories/B" "^landed " "B lands"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  _drn="$(debug_call)"
+  assert_contains "$CALLS/$_drn.argv" "^/game-dev:execute --debug-repair$" "its prompt"
+  assert_eq r-m "$(sed -n 4p "$CALLS/$_drn.argv")" "on model_repair"
+  assert_contains "$CALLS/$_drn.env" "^STUDIO_REPAIR=stop:T2$" "STUDIO_REPAIR names the stopped task"
+  assert_eq "1 A-T1 progress,2 A-T2 stop,3 A-debug-repair progress,4 A-T2 progress,5 A-final-review progress,6 A-finish done," "$(story_rows A)" "the rows"
+  assert_contains "$(last_lanes_dir)/report.md" "^| 3 | A-debug-repair | " "the report names the debug-repair unit"
+  assert_contains "$(last_lanes_dir)/events.jsonl" '"state":"debug-repair"' "its story_state"
+  assert_contains "$(last_lanes_dir)/events.jsonl" '"label":"debug-repair","model":"r-m"' "its unit_started"
+}
+test_lanes_stop_repair_direct_mode() {
+  LANES_TASKS=2; LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srdirect direct A:-
+  printf 'auto\nstop boom\nauto\nauto\nauto\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "direct mode: A lands after the debug repair"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+}
+test_lanes_stop_repair_human_category_holds() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srcat integration A:- B:- C:- D:- E:-
+  set -- taste scope perm env human
+  for _sc_id in A B C D E; do printf 'auto\nstop [%s] x\n' "$1" > "$SCEN/$_sc_id"; printf 'stoprepair\n' > "$SCEN/$_sc_id.debug"; shift; done
+  run_lanes start "$MFP"
+  set -- taste scope perm env human
+  for _sc_id in A B C D E; do
+    assert_contains "$(last_lanes_dir)/stories/$_sc_id" "^stopped stop: \[$1\] x$" "[$1]: the stop ends the story"; shift
+  done
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit for a human-owned category"
+}
+test_lanes_stop_repair_fixed_text_holds() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srfix integration A:- B:- C:-
+  printf 'auto\nstop gate timed out — studio-test ran past 90 min\n' > "$SCEN/A"
+  printf 'auto\nstop worktree setup failed — exit 5\n' > "$SCEN/B"
+  printf 'auto\nauto\nauto\nstop gate red — x\n' > "$SCEN/C"; printf 'gaterepair\n' > "$SCEN/C.gate"
+  for _sc_id in A B C; do printf 'stoprepair\n' > "$SCEN/$_sc_id.debug"; done
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: gate timed out — studio-test ran past 90 min$" "a gate timeout is not repaired"
+  assert_contains "$(last_lanes_dir)/stories/B" "^stopped stop: worktree setup failed — exit 5$" "a setup failure is not repaired"
+  assert_contains "$(last_lanes_dir)/stories/C" "^landed " "gate red still gets the gate repair"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+  assert_eq 1 "$(gate_calls)" "one gate-repair unit"
+}
+# Never a repair of a repair (spec §8.3 4b).
+test_lanes_stop_repair_never_chains() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 3}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srchain integration A:-
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'stop still broken\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: still broken$" "the repair's own stop ends the story"
+  assert_eq 1 "$(debug_calls)" "no second repair"
+}
+test_lanes_stop_repair_non_task_unit() {
+  lanes_fixture srfr integration A:-
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "a final-review unit's stop is not repaired"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+test_lanes_stop_repair_skips_denied_unit() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srdeny integration A:-
+  F="$REPO_ROOT/tests/fixtures/overnight-permission-denied.jsonl"
+  printf 'auto\nemit %s; stop boom\n' "$F" > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom \[permission-route — " "a denied unit's stop is not repaired"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+test_lanes_stop_repair_plan_stage_holds() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 3}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srplan integration A:-
+  printf 'auto; stage plan\nstop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "a plan-stage unit's stop is not repaired"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 3}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srplan2 integration A:-
+  printf 'auto; stage plan\nstop boom; stage execute\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "a plan unit that flips to execute, then stops, is not repaired"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+test_lanes_stop_repair_then_gate_red() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"gate_repairs": 1, "stop_repairs": 1}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srgate integration A:-
+  printf 'auto\nstop boom\nauto\nauto\nstop gate red — x\nauto\n' > "$SCEN/A"
+  printf 'stoprepair\n' > "$SCEN/A.debug"; printf 'gaterepair\n' > "$SCEN/A.gate"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands"
+  assert_eq "1|1" "$(debug_calls)|$(gate_calls)" "one debug repair and one gate repair: the counters are independent"
+  assert_eq "1 A-T1 progress,2 A-T2 stop,3 A-debug-repair progress,4 A-T2 progress,5 A-final-review progress,6 A-finish stop,7 A-gate-repair progress,8 A-finish done," "$(story_rows A)" "the rows"
+}
+# A gate-repair unit's uncategorised Stop after a task unit set STOP_LABEL holds.
+test_lanes_stop_repair_gate_repair_stop_holds() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 3}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srgrs integration A:-
+  printf 'auto\nstop boom\nauto\nauto\nstop gate red — x\n' > "$SCEN/A"
+  printf 'stoprepair\n' > "$SCEN/A.debug"; printf 'stop weird\n' > "$SCEN/A.gate"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: weird$" "the gate repair's own stop ends the story"
+  assert_eq "1|1" "$(debug_calls)|$(gate_calls)" "the T2 repair only, and the gate repair"
+}
 test_lanes_gate_repair_budget() {
   LANES_CONFIG='{"overnight": {"run_usd": 30, "session_usd": 25}}'; export LANES_CONFIG
   lanes_fixture gatebudget integration A:-
@@ -4359,7 +4472,7 @@ test_lanes_adopt_seeded_runs_rest() {
 test_lanes_adopt_round_trip() {
   adopt_lanes_fixture art
   lholds_on 120
-  printf 'auto\nstop broke\n' > "$SCEN/S1"
+  printf 'auto\nstop [human] broke\n' > "$SCEN/S1"
   lanes_bg
   wait_for 'is_held S1' 60
   lverb stop
@@ -4370,7 +4483,7 @@ test_lanes_adopt_round_trip() {
     *) _pass_msg="" ;;
   esac
   assert_eq ok "$_pass_msg" "the first run did T4 and started T5 ($(story_rows S1))"
-  assert_contains "$(last_lanes_dir)/stories/S1" "was held: stop: broke" "the held story's record"
+  assert_contains "$(last_lanes_dir)/stories/S1" "was held: stop: \[human\] broke" "the held story's record"
   # An operator resolves the Stop in the worktree, then syncs.
   ( cd "$AW" && git commit -qam "ledger: stop" ) >/dev/null 2>&1
   _art_s=0; ( cd "$AW" && STUDIO_STORY= sh "$ADOPT_BIN" sync S1 ) > "$TMP/art.out" 2> "$TMP/art.err" || _art_s=$?
@@ -5993,6 +6106,10 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_bound_resume_one_more test_lanes_partial_counts_toward_bound test_lanes_partly_pushed_is_partial test_lanes_uncapped_commit_is_partial \
   test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_partial_successor_gets_checkpoint \
   test_lanes_stop_repairs_zero_today test_lanes_stop_repairable_table \
+  test_lanes_stop_repair_then_lands test_lanes_stop_repair_direct_mode test_lanes_stop_repair_human_category_holds \
+  test_lanes_stop_repair_fixed_text_holds test_lanes_stop_repair_never_chains test_lanes_stop_repair_non_task_unit \
+  test_lanes_stop_repair_skips_denied_unit test_lanes_stop_repair_plan_stage_holds test_lanes_stop_repair_then_gate_red \
+  test_lanes_stop_repair_gate_repair_stop_holds \
   test_lanes_fallback_note_without_checkpoint test_lanes_stop_capped_holds_with_note test_lanes_checkpoint_judged_in_own_checkout \
   test_lanes_next_adopted_planned test_lanes_context_preflight test_lanes_check_unit_first test_lanes_adopt_sync_fail_holds test_lanes_setup_fail_holds test_lanes_setup_fail_final_red test_lanes_setup_silent_fail_final_red test_lanes_setup_fail_path_specials test_lanes_direct_setup_fail_note test_lanes_setup_gets_start_dir test_lanes_run_config_reaches_every_worktree test_lanes_final_repair_sees_run_config test_lanes_setup_preflight_requires_a_run test_lanes_gate_command_final test_lanes_gate_command_finish_red_repair test_lanes_report_adopted_lines test_lanes_adopt_seeded_runs_rest test_lanes_adopt_round_trip \
   test_lanes_per_run_lock_paths test_lanes_excludes_before_lock test_lanes_two_runs_each_own_lock \

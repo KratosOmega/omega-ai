@@ -841,6 +841,47 @@ stop_repairable() {
   esac
   return 0
 }
+# stop_repair ID — the debug-repair unit of a story whose task unit stopped on
+# a Stop that names no human-owned category (stop_repairable): stories/ID =
+# debug-repair, then `/game-dev:execute --debug-repair` (label debug-repair,
+# model_repair) with STUDIO_REPAIR=stop:<the task unit's label> added to the
+# story's env words. Returns 0 when the feature ledger gained a `Repair: stop
+# — ` line: the caller re-runs story_units. Else returns 1 with ENDING set:
+# the halt reason; `stop: run budget`; `stop: <reason>` for the unit's own new
+# Stop (never repaired: spec §8.3 4b — run_unit cleared STOP_LABEL); `debug
+# repair made no progress [(orphaned: …)] — after <reason>`, `debug repair
+# timed out (session_minutes N) — after <reason>` or `debug repair stalled (no
+# output for N min: <command>) — after <reason>`. <reason> is the task unit's
+# Stop reason. Each ending carries the unit's permission-route note (#66 R5).
+stop_repair() {
+  if lane_halt; then ENDING="$(lane_halt_reason)"; return 1; fi
+  if run_budget_out; then ENDING="stop: run budget"; return 1; fi
+  _dr_r="${STOP_ENDING#stop: }"; _dr_l="$STOP_LABEL"     # before run_unit resets STOP_LABEL
+  story_write "$1" debug-repair
+  snapshot "$UNIT_DIR/stops.before"
+  _dr_b="$(ledger_of "$FEATURE_DIR" | grep -c '^- [0-9-]* Repair: stop — ')"
+  _dr_p="$PROMPT"; _dr_e="$LAUNCH_ENV"
+  PROMPT="/game-dev:execute --debug-repair"
+  LAUNCH_ENV="$LAUNCH_ENV STUDIO_REPAIR=$(sq "stop:$_dr_l")"
+  n=$((${n:-0} + 1)); run_unit "$n" debug-repair
+  PROMPT="$_dr_p"; LAUNCH_ENV="$_dr_e"
+  if [ "$UNIT_HALTED" != 0 ]; then ENDING="$(lane_halt_reason)"; return 1; fi   # D22
+  snapshot "$UNIT_DIR/stops.after"
+  take_new_stop "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after"
+  _dr_a="$(ledger_of "$FEATURE_DIR" | grep -c '^- [0-9-]* Repair: stop — ')"
+  if [ -n "$NEW_STOP" ]; then row "$n" debug-repair stop; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"; return 1; fi
+  if [ "$_dr_a" -gt "$_dr_b" ]; then row "$n" debug-repair progress; story_write "$1" running; return 0; fi
+  _dr_o="$(unit_outcome)"
+  case "$_dr_o" in
+    "timed out") row "$n" debug-repair "timed out"
+                 ENDING="debug repair timed out (session_minutes $SESSION_MINUTES) — after $_dr_r$UNIT_DENY_NOTE" ;;
+    stalled) row "$n" debug-repair stalled; ENDING="debug repair stalled$(stall_note) — after $_dr_r$UNIT_DENY_NOTE" ;;
+    *) row "$n" debug-repair "$_dr_o"; ENDING="debug repair made no progress$(orphan_note "$_dr_o") — after $_dr_r$UNIT_DENY_NOTE" ;;
+  esac
+  # A halt that ended the unit (or arrived while it ran) names the story's end.
+  ! lane_halt || ENDING="$(lane_halt_reason)"
+  return 1
+}
 
 # ---- The sync check (#39 AC24-26; D28-D34) ----
 # unit_pre LABEL — the sync check before a task unit and the final-review
@@ -1192,28 +1233,41 @@ run_chain() {
   done
 }
 
-# story_gate_loop ID — the red-finish repair loop: a `stop: gate red — <line>`
-# ending gets a gate-repair unit and the unit loop again, up to gate_repairs
-# repairs in all (_rs_rep counts every repair unit of the story, those after
-# a resume included); past that, `gate red after <k> repairs — <line>`
-# (gate_repairs 0 keeps `stop: gate red — <line>`). The operator boundary
-# (R8) runs before each repair unit.
+# story_gate_loop ID — the repair loop, two arms. Gate: a `stop: gate red —
+# <line>` ending gets a gate-repair unit and the unit loop again, up to
+# gate_repairs repairs in all (_rs_rep counts every repair unit of the story,
+# those after a resume included); past that, `gate red after <k> repairs —
+# <line>` (gate_repairs 0 keeps `stop: gate red — <line>`). Debug (#69): any
+# other `stop: …` ending that stop_repairable accepts (a task unit's Stop
+# naming no human-owned category) gets a debug-repair unit and the unit loop
+# again, up to stop_repairs in all (_rs_srep, independent of _rs_rep). The
+# operator boundary (R8) runs before each repair unit.
 story_gate_loop() {
   while :; do
-    case "$ENDING" in "stop: gate red — "*) ;; *) break ;; esac
-    if [ "$_rs_rep" -ge "$GATE_REPAIRS" ]; then
-      [ "$_rs_rep" -eq 0 ] || ENDING="gate red after $_rs_rep repairs — ${ENDING#stop: gate red — }"
-      break
-    fi
-    op_boundary "$1" || break
-    _rs_rep=$((_rs_rep + 1))
-    gate_repair "$1" || break
-    story_units
+    case "$ENDING" in
+      "stop: gate red — "*)
+        if [ "$_rs_rep" -ge "$GATE_REPAIRS" ]; then
+          [ "$_rs_rep" -eq 0 ] || ENDING="gate red after $_rs_rep repairs — ${ENDING#stop: gate red — }"
+          break
+        fi
+        op_boundary "$1" || break
+        _rs_rep=$((_rs_rep + 1))
+        gate_repair "$1" || break
+        story_units ;;
+      "stop: "*)
+        stop_repairable || break
+        op_boundary "$1" || break
+        _rs_srep=$((_rs_srep + 1))
+        stop_repair "$1" || break
+        story_units ;;
+      *) break ;;
+    esac
   done
 }
 # run_story ID — bundle 2's unit loop for one story, one fresh session per
-# unit, under the story's env; then its landing. A red finish gate (`stop:
-# gate red — <line>`, the one repairable stop) gets a gate-repair unit and
+# unit, under the story's env; then its landing. A task unit's Stop that
+# names no human-owned category gets a debug-repair unit first (#69,
+# story_gate_loop). A red finish gate (`stop: gate red — <line>`) gets a gate-repair unit and
 # then the unit loop again (a fresh finish: the full gate), up to
 # gate_repairs times; past that the story ends `stopped gate red after <k>
 # repairs — <line>` (gate_repairs 0: `stopped stop: gate red — <line>`). A
@@ -1230,10 +1284,10 @@ run_story() {
   # A story already shipped (stage idle, a shipped line) only lands: no
   # unit, straight to land_story (resume, AC24). n is the story's unit
   # counter (story_units'); a landing repair takes the next number.
-  n=0; STOP_ENDING=""; STOP_SRC=""
+  n=0; STOP_ENDING=""; STOP_SRC=""; STOP_LABEL=""
   snapshot "$UNIT_DIR/stops.before"
   if [ "$SIG_STAGE" = idle ] && [ "$SIG_SHIPPED" -gt 0 ]; then ENDING=done; else story_units; fi
-  _rs_rep=0
+  _rs_rep=0; _rs_srep=0
   # Hold loop (AC17-25): a holdable ending waits for the operator; a resume
   # runs one gate repair first when the latest Stop is gate red (AC20), then
   # the unit loop, and the post-loop handling again.

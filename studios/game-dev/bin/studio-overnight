@@ -1891,7 +1891,7 @@ unit_pre() { return 0; }
 # is when it ended, and UNIT_CAPPED starts as UNIT_TIMED_OUT. Once the
 # session is gone, the gates it left are ended (unit_reap; UNIT_REAPED).
 run_unit() {
-  UNIT_DENY_NOTE=""
+  UNIT_DENY_NOTE=""; STOP_LABEL=""   # #69: a launch of any kind clears the stopping task's label
   UNIT_STEM="$UNIT_PREFIX$1-${CUR_ID:+$CUR_ID-}$2"; printf '%s\n' "${CUR_ID:+$CUR_ID }$2" > "$UNIT_DIR/current"
   UNIT_TAG="$(printf '%s' "$(basename "$RUN_DIR")-${LANE_K:-0}-$UNIT_STEM" | tr -c 'A-Za-z0-9._-' '_')"
   [ -z "${LDIR:-}" ] || printf '%s\n' "$UNIT_TAG" > "$LDIR/utag"
@@ -2344,7 +2344,7 @@ on_exit() {
 # same story (after a gate repair) never reuses a unit's file names.
 story_units() {
   n="${n:-0}"; noprog=0; suffix=""; _su_first=1
-  STOP_ENDING=""; STOP_SRC=""
+  STOP_ENDING=""; STOP_SRC=""; STOP_LABEL=""
   while :; do
     # #42 AC38: the story is where its pointer is; ambiguous or gone stops.
     story_resolve || { ENDING="stop: $STORY_WHY"; return 0; }
@@ -2369,6 +2369,8 @@ story_units() {
     take_new_stop "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after"
     if [ -n "$NEW_STOP" ]; then
       row "$n" "$_base$suffix" stop; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"
+      # #69: the label a debug repair names (lanes); only a unit that began at stage execute.
+      [ "$_stage" != execute ] || STOP_LABEL="$_base"
       [ "$SIG" != "$_before" ] || carry_hold "$_base"; return 0
     fi
     # #91: a unit that would be done or progress must have its work on origin.
