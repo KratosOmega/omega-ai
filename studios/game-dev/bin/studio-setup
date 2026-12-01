@@ -18,8 +18,8 @@
 #
 # Run from any directory inside a worktree; it cds to the worktree's root.
 #
-# worktree_setup: the timer starts once the gate lock is held (at launch when
-# there is no lock to take or the lock is already held through re-entry); a
+# worktree_setup: the timer starts when the gate starts the command (no lock or
+# machine wait counts; at launch with no lock to take or through re-entry); a
 # timeout TERMs the command's process group (studio-gate forwards it). Log:
 # .studio/reports/setup-<stamp>.log, whose last line on a timeout is
 # `studio-setup: timed out after <s> s`. Marker: $(git rev-parse --git-dir)/
@@ -114,9 +114,11 @@ if [ "$VERB" = gate ]; then
 fi
 
 # timed_gate CMD SECS LOG — CMD under `studio-gate setup`, output to LOG; the
-# timer starts once the gate lock names the gate's pid (at launch when there is
-# no lock to take); a timeout TERMs the gate's process group (studio-gate
-# forwards it to the command's group). Status: the command's, 124 on timeout.
+# timer starts once the gate has started the command (its .studio/gate.run.<pid>
+# marker, written with both the project lane and the machine entry held, #115;
+# at launch when there is no lock to take); a timeout TERMs the gate's process
+# group (studio-gate forwards it to the command's group). Status: the command's,
+# 124 on timeout.
 tg_stop() {
   kill -TERM "-$_tg" 2>/dev/null || kill -TERM "$_tg" 2>/dev/null
   _n=0
@@ -147,7 +149,7 @@ timed_gate() {
   if [ -d "$STATE_ROOT/.studio" ] && ! { [ -n "${STUDIO_GATE_HELD:-}" ] \
        && [ "$(cat "$STATE_ROOT/.studio/gate.lock/pid" 2>/dev/null)" = "$STUDIO_GATE_HELD" ] \
        && kill -0 "$STUDIO_GATE_HELD" 2>/dev/null; }; then
-    while kill -0 "$_tg" 2>/dev/null && [ "$(cat "$STATE_ROOT/.studio/gate.lock/pid" 2>/dev/null)" != "$_tg" ]; do sleep "$SETUP_POLL"; done
+    while kill -0 "$_tg" 2>/dev/null && [ ! -f "$STATE_ROOT/.studio/gate.run.$_tg" ]; do sleep "$SETUP_POLL"; done
   fi
   _t0=$(date +%s); _to=0
   while kill -0 "$_tg" 2>/dev/null; do

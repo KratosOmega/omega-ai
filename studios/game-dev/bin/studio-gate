@@ -50,22 +50,30 @@
 # - windowed (--windowed): waits until no slot, no light entry and no other
 #   windowed run is held anywhere, then takes every slot 0..N-1 and the
 #   machine-wide marker heavy.windowed/. While it waits it registers
-#   heavy.wantw/<pid> (`<since> <who> <project>`): no new heavy or light run
-#   enters for STUDIO_GATE_WANTW_MAX_SECONDS (default 900); past that the want
-#   stops holding others back (one `gate: windowed: waited …` line) and the
-#   windowed run keeps waiting.
-# Every mode waits while another live run holds heavy.windowed. A gate whose
-# caller's gate (STUDIO_GATE_HELD, a live studio-gate in another project) holds
-# a slot, a light entry or the marker takes no machine entry and never waits for
-# one: it runs under its parent's. A waiting caller writes
-# .studio/gate.slotwait/<pid> (`<since> <who> <unit|->`, for status; a dead
-# waiter's entry is dropped) and prints `gate: waiting for a machine slot — <who>
-# in <project> (pid <p>[, windowed[, waiting]])` (light: `gate: waiting for a
-# windowed run — …`; windowed: `gate: windowed: waiting for every machine slot —
-# …`), again every 60 s. The run cap's timer starts once both are held; the
-# row's wait counts both. A machine dir that cannot be created: one line, and
-# the run goes on without a machine entry. The cap retry and the demoted re-run
-# give the machine entry back with the lane.
+#   heavy.wantw/<pid> (`<since> <who> <project>`), first come, first served: it
+#   holds back only a heavy or light caller whose own wait began at or after its
+#   `since` (and a later windowed caller), for at most
+#   STUDIO_GATE_WANTW_MAX_SECONDS (default 900); past that it stops holding
+#   others back (one `gate: windowed: waited …` line) and keeps waiting.
+# Every mode waits while another live run holds heavy.windowed. No hold-and-wait:
+# a caller whose machine entry is blocked gives its project lane back and queues
+# again (its slotwait entry, `since` and want keep its place), so a nested gate
+# can always take the lane its parent waits on. A gate under a machine holder
+# (STUDIO_GATE_MACH_HELD, which every gate passes on to its command, or
+# STUDIO_GATE_HELD: a live studio-gate in another project holding a slot, a light
+# entry or the marker) takes no machine entry and never waits for one; a nested
+# --windowed gate says so and its row's lane is `windowed:nested`. A waiting
+# caller writes .studio/gate.slotwait/<pid> (`<since> <who> <unit|->`, for
+# status; a dead waiter's entry is dropped; the dir is never removed) and prints
+# `gate: waiting for a machine slot — <who> in <project> (pid <p>[, windowed[,
+# waiting]])` (light: `gate: waiting for a windowed run — …`; windowed: `gate:
+# windowed: waiting for every machine slot — …`), again every 60 s. The command
+# starts with both held; .studio/gate.run.<pid> marks that start (studio-setup's
+# timer keys off it), and the run cap's timer starts there; the row's wait counts
+# both waits. A machine dir that cannot be created or written (the mutex link,
+# a slot, the marker or a light entry): one line, and the run goes on without a
+# machine entry. The cap retry and the demoted re-run give the machine entry
+# back with the lane.
 # Overnight units: with STUDIO_UNIT_TAG set, this script registers as
 # .studio/gate.units/<tag>/<its pid> (its child's pid once the command runs)
 # and removes the entry on exit; the runner ends every gate still registered
@@ -153,6 +161,9 @@ MACH="${STUDIO_MACHINE_DIR:-${HOME:-}/.claude-gamedev/state/machine}"
 HEAVY="$MACH/heavy"; WANTW="$MACH/heavy.wantw"; MMUTEX="$MACH/heavy.mutex"
 LIGHT="$MACH/heavy.light"; WINMARK="$MACH/heavy.windowed"
 SLOTWAIT="$ROOT/.studio/gate.slotwait"
+# RUNMARK: written when the command starts (both locks held), removed on exit:
+# studio-setup's timed_gate starts its budget at it, never during a wait.
+RUNMARK="$ROOT/.studio/gate.run.$$"
 
 # The gate's files (.studio/gate.lock, .mutex, .times, .units) are runtime
 # state: keep them out of git through the repository's info/exclude, which
@@ -183,6 +194,7 @@ live_gate() {
 # Re-entry: the caller holds either lane through us.
 if [ -n "${STUDIO_GATE_HELD:-}" ] && alive "$STUDIO_GATE_HELD" \
    && { [ "$(lock_pid)" = "$STUDIO_GATE_HELD" ] || [ "$(rd "$SLOT" pid)" = "$STUDIO_GATE_HELD" ]; }; then
+  [ "$WINDOWED" = 0 ] || printf "gate: windowed: nested under pid %s's gate — no window of its own\n" "$STUDIO_GATE_HELD" >&2
   exec "$@"
 fi
 
@@ -210,10 +222,22 @@ mach_holds() {
   for _mh in "$HEAVY"/*; do [ "$(rd "$_mh" pid)" = "$1" ] && return 0; done
   return 1
 }
-if [ -n "${STUDIO_GATE_HELD:-}" ] && [ "$STUDIO_GATE_HELD" != "$$" ] && live_gate "$STUDIO_GATE_HELD" \
-   && mach_holds "$STUDIO_GATE_HELD"; then
-  MACH_ON=0
+# NESTED_BY: the machine holder this gate runs under. STUDIO_GATE_MACH_HELD names
+# it down the whole chain (a nested gate passes it on to its own command, so a
+# grandchild in a third project is nested too); STUDIO_GATE_HELD, the direct
+# parent, is the fallback.
+NESTED_BY=""
+for _nb in "${STUDIO_GATE_MACH_HELD:-}" "${STUDIO_GATE_HELD:-}"; do
+  [ -n "$_nb" ] && [ "$_nb" != "$$" ] || continue
+  if live_gate "$_nb" && mach_holds "$_nb"; then NESTED_BY="$_nb"; MACH_ON=0; break; fi
+done
+if [ "$WINDOWED" = 1 ] && [ -n "$NESTED_BY" ]; then
+  printf "gate: windowed: nested under pid %s's machine entry — no window of its own\n" "$NESTED_BY" >&2
 fi
+# Wait bookkeeping across requeues (no hold-and-wait, below): SW_SINCE, when this
+# attempt first found the machine blocked; SW_N its blocked polls; SW_SAID, the
+# want's bound line printed.
+SW_SINCE=""; SW_N=0; SW_SAID=0
 PHYS=""
 if [ "$CLS" = short ]; then
   MODE=any
@@ -270,8 +294,11 @@ mutex_drop() {
 
 # ---- Machine slots (#115) -----------------------------------------------
 # The machine's reclaim mutex: the same symlink rule as the project's.
+# Status: 0 taken; 1 busy (a live owner, or a dead one just removed); 3 the link
+# cannot be made at all (no link there: the machine dir is not writable).
 mmutex_take() {
   if ln -s "$$" "$MMUTEX" 2>/dev/null; then HAVE_MMUTEX=1; return 0; fi
+  [ -L "$MMUTEX" ] || return 3
   _mm="$(readlink "$MMUTEX" 2>/dev/null)"
   if [ -n "$_mm" ] && ! alive "$_mm" && [ "$(readlink "$MMUTEX" 2>/dev/null)" = "$_mm" ]; then rm -f "$MMUTEX"; fi
   return 1
@@ -304,10 +331,15 @@ mach_stale() {
   ! live_gate "$_ms_h"
 }
 # slot_try — one attempt in MMODE: 0 we hold our machine entry, 1 not (SB_*
-# name the blocker), 2 the machine mutex was busy.
+# name the blocker), 2 the machine mutex was busy, 3 the machine dir cannot be
+# written (fail open). First come, first served: a want holds back only a caller
+# whose own wait began at or after the want's `since` (and for at most
+# WANTW_MAX); a windowed caller also waits for an older want.
 slot_try() {
-  mmutex_take || return 2
+  mmutex_take; _st_m=$?
+  [ "$_st_m" = 0 ] || return $(( _st_m == 3 ? 3 : 2 ))
   SB_WHO=""; SB_PID=""; SB_PROJ=""; SB_NOTE=""; _st_any=""; _st_win=""; _st_lt=""; _st_ww=""
+  _st_now="$(date +%s)"; _st_me="${SW_SINCE:-$_st_now}"
   for _sd in "$HEAVY"/*; do
     [ -d "$_sd" ] || continue
     case "${_sd##*/}" in *.gone.*) continue ;; esac
@@ -323,41 +355,51 @@ slot_try() {
     _p="${_f##*/}"; [ "$_p" != "$$" ] || continue
     if ! live_gate "$_p"; then rm -f "$_f"; elif [ -z "$_st_lt" ]; then _st_lt="$_f"; fi
   done
-  _st_now="$(date +%s)"
   for _f in "$WANTW"/*; do
     [ -f "$_f" ] || continue
     _p="${_f##*/}"; [ "$_p" != "$$" ] || continue
     if ! live_gate "$_p"; then rm -f "$_f"; continue; fi
     _st_s="$(cut -d' ' -f1 "$_f" 2>/dev/null)"
     case "$_st_s" in ''|*[!0-9]*) _st_s=0 ;; esac
-    # A want older than WANTW_MAX no longer holds others back.
+    # A want older than WANTW_MAX no longer holds others back (the safety net);
+    # one that came after this caller began to wait never does (first come, first served).
     [ $((_st_now - _st_s)) -lt "$WANTW_MAX" ] || continue
+    if [ "$MMODE" = windowed ]; then [ "$_st_s" -lt "$_st_me" ] || continue
+    else [ "$_st_s" -le "$_st_me" ] || continue; fi
     [ -n "$_st_ww" ] || _st_ww="$_p"
   done
   case "$MMODE" in
     windowed)
-      if [ -z "$_st_any" ] && [ -z "$_st_win" ] && [ -z "$_st_lt" ] && mkdir "$WINMARK" 2>/dev/null; then
-        mach_entry "$WINMARK"; OWN_WIN=1
-        _i=0; while [ "$_i" -lt "$HEAVY_N" ]; do slot_mk "$_i"; _i=$((_i + 1)); done
-        rm -f "$WANTW/$$"; mmutex_drop; return 0
+      if [ -z "$_st_any" ] && [ -z "$_st_win" ] && [ -z "$_st_lt" ] && [ -z "$_st_ww" ]; then
+        if ! mkdir "$WINMARK" 2>/dev/null; then
+          [ -d "$WINMARK" ] || { mmutex_drop; return 3; }
+        else
+          mach_entry "$WINMARK"; OWN_WIN=1
+          _i=0; while [ "$_i" -lt "$HEAVY_N" ]; do slot_mk "$_i"; _i=$((_i + 1)); done
+          rm -f "$WANTW/$$"; mmutex_drop; return 0
+        fi
       fi
-      [ -f "$WANTW/$$" ] || { mkdir -p "$WANTW" 2>/dev/null && printf '%s %s %s\n' "$_st_now" "$WHO" "$ROOT" > "$WANTW/$$"; } ;;
+      [ -f "$WANTW/$$" ] || { mkdir -p "$WANTW" 2>/dev/null && ( printf '%s %s %s\n' "$_st_me" "$WHO" "$ROOT" > "$WANTW/$$" ) 2>/dev/null; } ;;
     heavy)
       if [ -z "$_st_win" ] && [ -z "$_st_ww" ]; then
         _i=0; while [ "$_i" -lt "$HEAVY_N" ]; do
           if slot_mk "$_i"; then mmutex_drop; return 0; fi
+          # No dir there after a failed mkdir: the slots cannot be written.
+          [ -d "$HEAVY/$_i" ] || { mmutex_drop; return 3; }
           _i=$((_i + 1))
         done
       fi ;;
     light)
-      if [ -z "$_st_win" ] && [ -z "$_st_ww" ] && mkdir -p "$LIGHT" 2>/dev/null \
-         && printf '%s %s %s\n' "$_st_now" "$WHO" "$ROOT" > "$LIGHT/$$"; then
-        OWN_LIGHT=1; mmutex_drop; return 0
+      if [ -z "$_st_win" ] && [ -z "$_st_ww" ]; then
+        if mkdir -p "$LIGHT" 2>/dev/null && ( printf '%s %s %s\n' "$_st_now" "$WHO" "$ROOT" > "$LIGHT/$$" ) 2>/dev/null; then
+          OWN_LIGHT=1; mmutex_drop; return 0
+        fi
+        mmutex_drop; return 3
       fi ;;
   esac
   if [ -n "$_st_win" ]; then
     SB_WHO="$(rd "$_st_win" who)"; SB_PID="$(rd "$_st_win" pid)"; SB_PROJ="$(rd "$_st_win" project)"; SB_NOTE=", windowed"
-  elif [ "$MMODE" != windowed ] && [ -n "$_st_ww" ]; then
+  elif [ -n "$_st_ww" ]; then
     _l="$(cat "$WANTW/$_st_ww" 2>/dev/null)"; SB_PID="$_st_ww"; SB_NOTE=", windowed, waiting"
     SB_WHO="$(printf '%s\n' "$_l" | cut -d' ' -f2)"; SB_PROJ="$(printf '%s\n' "$_l" | cut -d' ' -f3-)"
   elif [ -n "$_st_any" ]; then
@@ -382,45 +424,65 @@ slot_release() {
   if [ "$OWN_LIGHT" = 1 ]; then rm -f "$LIGHT/$$"; fi
   OWN_LIGHT=0
 }
-# slot_wait — once the project lane is ours (either lane): enter the machine.
-slot_wait() {
+# mach_open — the machine dir cannot be written: one line, and the run goes on
+# without a machine entry (fail open; never a silent hang).
+mach_open() {
+  printf 'gate: machine dir %s cannot be %s — running without a machine slot\n' "$MACH" "$1" >&2
+  MACH_ON=0; rm -f "$SLOTWAIT/$$"
+}
+# mach_enter — once the project lane is ours (either lane): one try to enter the
+# machine. 0: entered, or not needed (nested, fail open). 1: blocked, and the
+# caller gives its project lane back before it queues again (no hold-and-wait:
+# a lane holder never waits for a slot, so a nested gate in this project can
+# always get the lane its parent's slot is waiting on). The place in line is
+# kept by SW_SINCE, the slotwait entry and the want. A busy mutex (held for
+# milliseconds) is retried in place; after 60 s of that a line names its owner.
+mach_enter() {
   [ "$MACH_ON" = 1 ] || return 0
   MMODE="$(mach_mode)"
-  if ! mkdir -p "$HEAVY" 2>/dev/null; then
-    printf 'gate: machine dir %s cannot be created — running without a machine slot\n' "$MACH" >&2
-    MACH_ON=0; return 0
+  if ! mkdir -p "$HEAVY" 2>/dev/null; then mach_open created; return 0; fi
+  if [ -z "$SW_SINCE" ] && [ "$SW_N" = 0 ]; then
+    # A dead or non-gate waiter's slotwait entry (a SIGKILLed gate) is dropped.
+    for _f in "$SLOTWAIT"/*; do
+      [ -f "$_f" ] || continue
+      _p="${_f##*/}"; [ "$_p" != "$$" ] || continue
+      live_gate "$_p" || rm -f "$_f"
+    done
   fi
-  # A dead or non-gate waiter's slotwait entry (a SIGKILLed gate) is dropped.
-  for _f in "$SLOTWAIT"/*; do
-    [ -f "$_f" ] || continue
-    _p="${_f##*/}"; [ "$_p" != "$$" ] || continue
-    live_gate "$_p" || rm -f "$_f"
-  done
-  _sw_n=0; _sw_first=1; _sw_said=0; _sw_t0="$(date +%s)"
+  _me_busy=0
   while :; do
-    slot_try; _sw_r=$?
-    [ "$_sw_r" != 0 ] || break
-    if [ "$_sw_r" = 1 ] && { [ "$_sw_first" = 1 ] || [ $((_sw_n % (60 * GATE_TPS))) -eq 0 ]; }; then
-      if [ "$_sw_first" = 1 ]; then
-        mkdir -p "$SLOTWAIT" 2>/dev/null && printf '%s %s %s\n' "$(date +%s)" "$WHO" "${TAG:--}" > "$SLOTWAIT/$$"
-      fi
-      _sw_first=0
-      case "$MMODE" in
-        windowed) _sw_w="windowed: waiting for every machine slot" ;;
-        heavy) _sw_w="waiting for a machine slot" ;;
-        *) _sw_w="waiting for a windowed run" ;;
-      esac
-      printf 'gate: %s — %s in %s (pid %s%s)\n' "$_sw_w" "${SB_WHO:-?}" "$(basename "${SB_PROJ:-?}")" "${SB_PID:-?}" "$SB_NOTE" >&2
+    slot_try; _me_r=$?
+    case "$_me_r" in
+      0) rm -f "$SLOTWAIT/$$"; return 0 ;;
+      3) mach_open written; return 0 ;;
+      1) break ;;
+    esac
+    _me_busy=$((_me_busy + 1))
+    if [ $((_me_busy % (60 * GATE_TPS))) -eq 0 ]; then
+      printf "gate: waiting for the machine's mutex (pid %s)\n" "$(readlink "$MMUTEX" 2>/dev/null || echo '?')" >&2
     fi
-    if [ "$MMODE" = windowed ] && [ "$_sw_said" = 0 ] && [ $(( $(date +%s) - _sw_t0 )) -ge "$WANTW_MAX" ]; then
-      printf 'gate: windowed: waited %s s for every machine slot — no longer holding back other runs; still waiting\n' \
-        "$(( $(date +%s) - _sw_t0 ))" >&2
-      _sw_said=1
-    fi
-    _sw_n=$((_sw_n + 1)); sleep "$GATE_POLL"
+    sleep "$GATE_POLL"
   done
-  rm -f "$SLOTWAIT/$$"; rmdir "$SLOTWAIT" 2>/dev/null
-  return 0
+  if [ -z "$SW_SINCE" ]; then
+    SW_SINCE="$(date +%s)"
+    # The shared dir is never removed, so a concurrent writer never loses it.
+    mkdir -p "$SLOTWAIT" 2>/dev/null && ( printf '%s %s %s\n' "$SW_SINCE" "$WHO" "${TAG:--}" > "$SLOTWAIT/$$" ) 2>/dev/null
+  fi
+  if [ $((SW_N % (60 * GATE_TPS))) -eq 0 ]; then
+    case "$MMODE" in
+      windowed) _me_w="windowed: waiting for every machine slot" ;;
+      heavy) _me_w="waiting for a machine slot" ;;
+      *) _me_w="waiting for a windowed run" ;;
+    esac
+    printf 'gate: %s — %s in %s (pid %s%s)\n' "$_me_w" "${SB_WHO:-?}" "$(basename "${SB_PROJ:-?}")" "${SB_PID:-?}" "$SB_NOTE" >&2
+  fi
+  if [ "$MMODE" = windowed ] && [ "$SW_SAID" = 0 ] && [ $(( $(date +%s) - SW_SINCE )) -ge "$WANTW_MAX" ]; then
+    printf 'gate: windowed: waited %s s for every machine slot — no longer holding back other runs; still waiting\n' \
+      "$(( $(date +%s) - SW_SINCE ))" >&2
+    SW_SAID=1
+  fi
+  SW_N=$((SW_N + 1))
+  return 1
 }
 
 # try_admit — one attempt, under the mutex (§7 Admission). 0: we hold LANE
@@ -502,8 +564,7 @@ lane_release() {
   OWNED=0; OWN_DIR=""
 }
 release() {
-  lane_release; rm -f "$WANTX/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$"
-  rmdir "$SLOTWAIT" 2>/dev/null
+  lane_release; rm -f "$WANTX/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK"
   if [ -n "$REG" ]; then rm -f "$REG/$$"; rmdir "$REG" 2>/dev/null; fi
 }
 
@@ -660,10 +721,16 @@ run_once() {
   # A demote file under our pid is only ever this attempt's (M2: not a dead
   # gate's whose pid we reuse).
   [ "$LANE" != short ] || rm -f "$DEMOTE"
+  # #115: the machine holder the command's gates run under — this gate when it
+  # holds a machine entry, else the one it is nested under (passed on, so a
+  # grandchild gate in a third project is nested too).
+  _mh="${NESTED_BY:-${STUDIO_GATE_MACH_HELD:-}}"
+  [ -z "$OWN_SLOTS" ] && [ "$OWN_WIN" = 0 ] && [ "$OWN_LIGHT" = 0 ] || _mh="$$"
+  : 2>/dev/null > "$RUNMARK"
   if [ "$LANE" = short ]; then
-    STUDIO_GATE_HELD="$$" STUDIO_GATE_LANE=short STUDIO_GATE_DEMOTE="$DEMOTE" nice -n 10 "$@" &
+    STUDIO_GATE_MACH_HELD="$_mh" STUDIO_GATE_HELD="$$" STUDIO_GATE_LANE=short STUDIO_GATE_DEMOTE="$DEMOTE" nice -n 10 "$@" &
   else
-    STUDIO_GATE_HELD="$$" STUDIO_GATE_LANE=main "$@" &
+    STUDIO_GATE_MACH_HELD="$_mh" STUDIO_GATE_HELD="$$" STUDIO_GATE_LANE=main "$@" &
   fi
   CHILD=$!
   set +m
@@ -801,11 +868,13 @@ gate_prescrub() {
   return 0
 }
 
-# row_lane — the row's lane: windowed (--windowed), short, main:retry (the retry under load), main:demoted, main:<the refusal at
+# row_lane — the row's lane: windowed (--windowed; windowed:nested under another
+# gate's machine entry), short, main:retry (the retry under load), main:demoted, main:<the refusal at
 # acquisition> for a short caller in the main lane (spaces as -), main:off for a
 # short check with the lane off, else main.
 row_lane() {
-  if [ "$WINDOWED" = 1 ]; then echo windowed
+  if [ "$WINDOWED" = 1 ] && [ -n "$NESTED_BY" ]; then echo windowed:nested
+  elif [ "$WINDOWED" = 1 ]; then echo windowed
   elif [ "$LANE" = short ]; then echo short
   elif [ "$RETRIED" = 1 ]; then echo main:retry
   elif [ "$DEMOTED" = 1 ]; then echo main:demoted
@@ -820,30 +889,36 @@ row_lane() {
 # from the first evaluated poll (I1). After 60 s of busy polls only (a stuck
 # mutex owner) the line is printed anyway, naming the main lock's holder.
 while :; do
-  T_REQ="$(date +%s)"; waited=0; SAID=0; EVALD=0
+  T_REQ="$(date +%s)"; waited=0; SAID=0; EVALD=0; SW_SINCE=""; SW_N=0; SW_SAID=0
   [ -z "$LOAD_WAIT" ] || load_wait
   BLK_WHO=""; BLK_PID=""; BLK_NOTE=""; BLK_STUCK=""; REASON=""
+  # The project lane, then the machine (#115); a machine that is blocked gives
+  # the lane back and queues again (mach_enter: no hold-and-wait).
   while :; do
-    try_admit; _ta=$?
-    [ "$_ta" != 0 ] || break
-    if [ "$_ta" = 2 ] && [ "$EVALD" = 0 ] && [ "$waited" -lt $((60 * GATE_TPS)) ]; then
-      waited=$((waited + 1)); sleep "$GATE_POLL"; continue
-    fi
-    _first=0; [ "$EVALD" = 1 ] || _first=1
-    EVALD=1
-    [ -z "$REASON" ] || LAST_REASON="$REASON"
-    if [ "$_first" = 1 ] || [ $((waited % (60 * GATE_TPS))) -eq 0 ] || { [ -n "$REASON" ] && [ "$SAID" = 0 ]; }; then
-      [ -n "$BLK_PID$BLK_WHO" ] || { BLK_WHO="$(rd "$LOCK" who)"; BLK_PID="$(lock_pid)"; }
-      printf 'gate: waiting for %s (pid %s%s)%s%s\n' "$BLK_WHO" "$BLK_PID" "$BLK_NOTE" "$BLK_STUCK" \
-        "${REASON:+; short lane: $REASON}" >&2
-      [ -z "$REASON" ] || SAID=1
-    fi
-    waited=$((waited + 1)); sleep "$GATE_POLL"
+    while :; do
+      try_admit; _ta=$?
+      [ "$_ta" != 0 ] || break
+      if [ "$_ta" = 2 ] && [ "$EVALD" = 0 ] && [ "$waited" -lt $((60 * GATE_TPS)) ]; then
+        waited=$((waited + 1)); sleep "$GATE_POLL"; continue
+      fi
+      _first=0; [ "$EVALD" = 1 ] || _first=1
+      EVALD=1
+      [ -z "$REASON" ] || LAST_REASON="$REASON"
+      if [ "$_first" = 1 ] || [ $((waited % (60 * GATE_TPS))) -eq 0 ] || { [ -n "$REASON" ] && [ "$SAID" = 0 ]; }; then
+        [ -n "$BLK_PID$BLK_WHO" ] || { BLK_WHO="$(rd "$LOCK" who)"; BLK_PID="$(lock_pid)"; }
+        printf 'gate: waiting for %s (pid %s%s)%s%s\n' "$BLK_WHO" "$BLK_PID" "$BLK_NOTE" "$BLK_STUCK" \
+          "${REASON:+; short lane: $REASON}" >&2
+        [ -z "$REASON" ] || SAID=1
+      fi
+      waited=$((waited + 1)); sleep "$GATE_POLL"
+    done
+    # Preflight F11: a short caller in the main lane records the refusal of the
+    # poll that admitted it.
+    [ "$LANE" = short ] || [ "$CLS" != short ] || [ "$DEMOTED" = 1 ] || LAST_REASON="$REASON"
+    mach_enter && break
+    lane_release
+    sleep "$GATE_POLL"
   done
-  # Preflight F11: a short caller in the main lane records the refusal of the
-  # poll that admitted it.
-  [ "$LANE" = short ] || [ "$CLS" != short ] || [ "$DEMOTED" = 1 ] || LAST_REASON="$REASON"
-  slot_wait
   WAIT_S=$(( $(date +%s) - T_REQ ))
   gate_prescrub
   run_once "$@"

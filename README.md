@@ -309,8 +309,10 @@ stories as parallel lanes of dependency chains:
   pixel series runs as `studio-gate --windowed <who> -- <cmd>`: it waits until
   no gate run of any kind is running anywhere on the machine, then holds the
   machine (`heavy.windowed`): every other gate run, short lane, `setup` and
-  `studio-run` included, waits until it ends. While it waits, no new gate run
-  starts, for at most `STUDIO_GATE_WANTW_MAX_SECONDS` (default 900). A gate
+  `studio-run` included, waits until it ends. While it waits, no gate run that
+  arrives after it starts (first come, first served), for at most
+  `STUDIO_GATE_WANTW_MAX_SECONDS` (default 900). A run waiting for the machine
+  never holds its project's gate lock meanwhile. A gate
   nested inside another project's gate run never waits on its parent. So the
   skills never wait for a low load.
   `start` and `--dry-run` warn when other runs are live on the machine, with

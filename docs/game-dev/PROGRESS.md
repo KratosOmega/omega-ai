@@ -31,6 +31,16 @@ approval page in `artifacts/`.
   - A dead waiter's `.studio/gate.slotwait/<pid>` is dropped by the gate and ignored by status.
   - Tests: `test_machine_windowed_excludes_every_run`, `test_machine_nested_other_project_no_deadlock`, `test_machine_studio_run_takes_no_slot`, `test_machine_want_blocks_for_a_bounded_time`, the dead slotwait in `test_machine_dead_holder_reclaimed` (gate_lanes), and the dead entry in `test_lanes_status_gate_wait` (overnight_lanes).
   - One project has one main lane, so with N = 2 the slots bound gate work across projects only. For #115's case, two runs of one project, phoenix's own gate lock already serialises them; the gain there is that a windowed series excludes every lane.
+- Review round 2:
+  - No hold-and-wait. A gate whose machine entry is blocked gives its project lane back and queues again; its slotwait entry, `since` and want keep its place. Before, a nested gate could wait on a lane whose holder waited on the nested gate's own parent's slot.
+  - The nesting exemption reaches every level: `STUDIO_GATE_MACH_HELD` names the machine holder, and each gate passes it on to its command.
+  - studio-setup's budget starts when the gate starts the command (`.studio/gate.run.<pid>`), never during a wait for the machine.
+  - A machine dir that exists but cannot be written (the mutex link, a slot, the marker, a light entry) gets one line and fails open, never a silent hang. A machine mutex busy for 60 s prints a line.
+  - Wants are first come, first served: a want holds back only runs that began to wait after it, and an earlier windowed want holds back a later one. The 900 s bound stays as a safety net.
+  - `gate_wait_of` counts a slotwait entry only when its pid is a live studio-gate.
+  - The shared slotwait dir is never removed.
+  - A nested `--windowed` gate says it has no window of its own, and its row's lane is `windowed:nested`.
+  - Tests: `test_machine_no_hold_and_wait`, `test_machine_nested_grandchild`, `test_machine_setup_budget_skips_the_wait`, `test_machine_dir_read_only_fails_open`, `test_machine_want_first_come_first_served`, `test_machine_windowed_waits_for_a_light_run`, `test_machine_nested_windowed_says_so` (gate_lanes), and a reused pid in `test_lanes_status_gate_wait` (overnight_lanes).
 - Unchanged: the project lanes (main lane, short slot, `gate.wantx`); queueing a new run behind a live one (#115 item 3's second half, a non-goal); the installed copy (nothing is installed; the live runs keep the old gate until the operator reinstalls).
 
 ### 2026-11-30 — A whole suite that outgrew the gate cap runs as the project's sharded gate, or stops before it starts (#112)
