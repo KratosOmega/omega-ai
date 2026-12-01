@@ -661,10 +661,7 @@ lanes_fixture() {
   if [ "$LANES_FIXTURE_TEMPLATES" = 0 ]; then
     lf_build "$P" "$TMP/$_lf_name.git" "$_lf_mode" "$@" || lf_failed
   else
-    # The key is the whole tuple the build reads (mode, rows, every LANES_* input, the stub path).
-    # The date is in the key: ledger lines carry the build day, so a run crossing midnight rebuilds.
-    _lf_t="$TMP/tpl/l-$(printf '%s|' "$(date +%Y-%m-%d)" "$_lf_mode" "$@" "${LANES_CONFIG:-}" "${LANES_CELLS:-}" "${LANES_PROGRESS:-}" \
-      "${LANES_MAIN_MOVES:-}" "${LANES_TASKS:-}" "${LANES_MAIN_PRE:-}" "$(lf_pre_sum)" "$FAKE" | cksum | tr ' ' -)"
+    _lf_t="$TMP/tpl/l-$(lf_key "$_lf_mode" "$@")"
     if [ ! -f "$_lf_t/ok" ]; then
       if lf_build "$_lf_t/p" "$_lf_t/p.git" "$_lf_mode" "$@"; then : > "$_lf_t/ok"; else rm -rf "$_lf_t"; fi
     fi
@@ -672,6 +669,13 @@ lanes_fixture() {
          && git -C "$P" remote set-url origin "$TMP/$_lf_name.git"; then :; else lf_failed; fi
   fi
   unset LANES_CONFIG LANES_CELLS LANES_PROGRESS LANES_MAIN_MOVES LANES_TASKS LANES_MAIN_PRE
+}
+# lf_key MODE ROW… — the template key (the text after l-): the whole tuple the build reads
+# (mode, rows, every LANES_* input, MAIN_PRE's file sums, the stub path). The date is in the
+# key: ledger lines carry the build day, so a run crossing midnight rebuilds (#64 item 9).
+lf_key() {
+  printf '%s|' "$(date +%Y-%m-%d)" "$@" "${LANES_CONFIG:-}" "${LANES_CELLS:-}" "${LANES_PROGRESS:-}" \
+    "${LANES_MAIN_MOVES:-}" "${LANES_TASKS:-}" "${LANES_MAIN_PRE:-}" "$(lf_pre_sum)" "$FAKE" | cksum | tr ' ' -
 }
 # lf_pre_sum — LANES_MAIN_PRE's files and their contents, for the template key (empty when unset).
 lf_pre_sum() {
@@ -5733,6 +5737,48 @@ test_lanes_fixture_copy_equals_build() {
   assert_eq '{"b":2}' "$(cat "$TMP/eqX/.studio/config.json")" "a second fixture of the same name carries the new config"
   assert_missing "$TMP/eqX/eqX" "and does not nest the copy inside the old project"
 }
+# #64 item 9: lf_key is the key lanes_fixture builds its template under (anti-vacuous: the
+# template it names is the one the fixture built).
+test_lanes_fixture_lf_key_names_template() {
+  _lk_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=1
+  LANES_CONFIG='{"lk": 1}'; export LANES_CONFIG; _lk="$(lf_key integration A:-)"
+  lanes_fixture lk1 integration A:-
+  LANES_FIXTURE_TEMPLATES="$_lk_save"
+  assert_file "$TMP/tpl/l-$_lk/ok" "lf_key names the template lanes_fixture built"
+  assert_eq 1 "$(ls -d "$TMP"/tpl/l-* | xargs -n1 basename | grep -cx "l-$_lk")" "one template dir for the key"
+}
+# #64 item 8: the same name and tuple twice (templates on) is a fresh copy: nothing left
+# by the first one's run survives, in the project or in its bare origin.
+test_lanes_fixture_same_name_twice() {
+  _sn_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=1
+  LANES_CONFIG='{"sn": 1}'; export LANES_CONFIG; lanes_fixture sn integration A:-
+  _sn_tip="$(git -C "$P" rev-parse origin/run/demo)"
+  : > "$P/stray.txt"
+  ( cd "$P" && git switch -q run/demo && git commit -q --allow-empty -m moved && git push -q origin run/demo \
+      && git push -q origin HEAD:refs/heads/x ) >/dev/null 2>&1
+  assert_eq 1 "$(git -C "$TMP/sn.git" for-each-ref refs/heads/x | grep -c .)" "the branch reached origin (the check below is not vacuous)"
+  LANES_CONFIG='{"sn": 1}'; export LANES_CONFIG; lanes_fixture sn integration A:-
+  LANES_FIXTURE_TEMPLATES="$_sn_save"
+  assert_missing "$P/stray.txt" "the first copy's stray file is gone"
+  assert_missing "$P/sn" "the copy is not nested in the old project"
+  assert_eq "" "$(git -C "$TMP/sn.git" for-each-ref refs/heads/x)" "the first copy's pushed branch is gone from origin"
+  assert_eq "$_sn_tip" "$(git -C "$TMP/sn.git" rev-parse run/demo)" "origin's run/demo is the template's again"
+  assert_eq "" "$(git -C "$P" status --porcelain)" "a clean tree"
+  _sn_k="$(LANES_CONFIG='{"sn": 1}' lf_key integration A:-)"
+  assert_eq 1 "$(ls -d "$TMP"/tpl/l-* | xargs -n1 basename | grep -cx "l-$_sn_k")" "one template for the tuple"
+}
+# #64 item 8: with templates off, a reused name gets a fresh bare origin.
+test_lanes_fixture_bare_origin_fresh() {
+  _bo_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=0
+  lanes_fixture bo integration A:-
+  ( cd "$P" && git push -q origin HEAD:refs/heads/x ) >/dev/null 2>&1
+  assert_eq 1 "$(git -C "$TMP/bo.git" for-each-ref refs/heads/x | grep -c .)" "the branch reached origin (the check below is not vacuous)"
+  lanes_fixture bo integration A:-
+  LANES_FIXTURE_TEMPLATES="$_bo_save"
+  assert_eq "" "$(git -C "$TMP/bo.git" for-each-ref refs/heads/x)" "the second fixture's origin is fresh"
+  assert_eq "$TMP/bo.git" "$(git -C "$P" remote get-url origin)" "the project's origin is its own bare repo"
+  assert_eq "" "$(git -C "$P" status --porcelain)" "a clean tree"
+}
 test_fixture_template_failed_build_not_reused() {
   mkdir -p "$TMP/fbbin"; _fb_real="$(command -v git)"
   cat > "$TMP/fbbin/git" <<'FAKEGIT'
@@ -5747,10 +5793,9 @@ FAKEGIT
   FB_COUNT="$TMP/fb.count"; FB_REAL="$_fb_real"; export FB_COUNT FB_REAL
   PATH="$TMP/fbbin:$PATH"
   _fb_cfg='{"fb": 1}'   # a tuple no other test builds, so its template is built here
-  # lanes_fixture's key: date, mode, rows, CONFIG, CELLS, PROGRESS, MAIN_MOVES, TASKS, MAIN_PRE, its sum, stub path.
-  _fb_key="$(printf '%s|' "$(date +%Y-%m-%d)" integration A:- "$_fb_cfg" "" "" "" "" "" "" "$FAKE" | cksum | tr ' ' -)"
-  _fb_before="$TESTS_FAILED"
   LANES_CONFIG="$_fb_cfg"; export LANES_CONFIG
+  _fb_key="$(lf_key integration A:-)"
+  _fb_before="$TESTS_FAILED"
   lanes_fixture fb1 integration A:- > "$TMP/fb1.out"
   PATH="$_fb_path"; unset FB_COUNT FB_REAL
   assert_contains "$TMP/fb1.out" "lanes_fixture fb1: setup failed" "a failed build is reported"
@@ -5838,7 +5883,7 @@ before_each() {
          STUDIO_OVERNIGHT_DETACH_POLL_SECONDS STUDIO_OVERNIGHT_POLL_SECONDS
 }
 
-run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_linked_only test_lanes_setup_preflight_pass_launches \
+run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_template test_lanes_fixture_same_name_twice test_lanes_fixture_bare_origin_fresh test_lanes_setup_preflight_refuses_linked_only test_lanes_setup_preflight_pass_launches \
   test_lanes_setup_preflight_unset_silent test_lanes_setup_preflight_dry_run_skips \
   test_lanes_setup_preflight_interrupt_cleans test_lanes_setup_preflight_sweeps_stale \
   test_lanes_setup_preflight_bad_config test_lanes_setup_preflight_timeout \
