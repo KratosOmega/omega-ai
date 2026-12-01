@@ -680,6 +680,22 @@ test_execute_lane_gate_foreground() {
   assert_eq 1 "$(tr '\n' ' ' < "$E" | grep -c 'never in the background (no `run_in_background`, no `&`), and never end a turn to wait for one')" "§2's verbatim brief line"
 }
 
+# #112: a whole suite that does not fit the cap stops once, before it starts,
+# and is never re-run; gate_covers_tests hands it to gate_command.
+test_execute_suite_cap_stop() {
+  E="$REPO_ROOT/studios/game-dev/skills/execute/SKILL.md"
+  _e="$(tr '\n' ' ' < "$E" | tr -s ' ')"
+  for lit in 'stopped before it started: set gate_covers_tests, or run the suite in shards' \
+    'It is the same Stop, quoting that line' 'no subagent and no later unit runs it again to try' \
+    'When the project sets `gate_covers_tests`, a bare `studio-test` runs the project'"'"'s `gate_command`' \
+    'exits 124 is `Stop: gate timed out`, never run again'; do
+    assert_eq 1 "$(printf '%s' "$_e" | grep -cF -- "$lit")" "execute: $lit"
+  done
+  RM="$REPO_ROOT/README.md"
+  assert_contains "$RM" 'gate_covers_tests' "README names gate_covers_tests"
+  assert_contains "$REPO_ROOT/docs/game-dev/specs/2026-10-02-studio-test-speed-findings.md" '^## Re-measure 2026-11-30 (#112)' "the #22 findings carry the re-measure"
+}
+
 # #59 R7: one bounded command per hang; file runs and gate timeouts by rule.
 # #59 final review m1, m3, m6 and the API-outage note: the docs match the code.
 test_docs_59_wording() {
@@ -1019,6 +1035,6 @@ run_tests test_plugin_manifests test_skill_frontmatter test_agent_frontmatter \
   test_review_contract test_on_demand_skills_keep_stage test_playtest_contract test_retro_contract \
   test_skill_review_playtest_ask_candidates test_skill_retro_resolves_story \
   test_no_ship_references test_superpowers_requires_referenced test_no_last_playtest_callers \
-  test_execute_one_contract test_skill_execute_block_outcome test_router_overnight_lock test_execute_lanes test_execute_lane_gate_foreground test_execute_command_caps_text test_docs_59_wording test_agent_gameplay_programmer_file_runs test_short_lane_unit_rule_text test_execute_land_and_progress test_execute_gate_repair test_execute_operator_messages test_execute_adopt test_final_wave_contracts \
+  test_execute_one_contract test_skill_execute_block_outcome test_router_overnight_lock test_execute_lanes test_execute_lane_gate_foreground test_execute_suite_cap_stop test_execute_command_caps_text test_docs_59_wording test_agent_gameplay_programmer_file_runs test_short_lane_unit_rule_text test_execute_land_and_progress test_execute_gate_repair test_execute_operator_messages test_execute_adopt test_final_wave_contracts \
   test_plan_brainstorm_lanes test_execute_sync_repair_form test_execute_peers_brief_rule test_plan_brainstorm_slug_form test_plan_brainstorm_check_id \
   test_sdd_script_references test_execute_checkpoint_rules test_execute_task_brief_rewritten test_plan_gated_godot_forms test_plan_probe_rule test_plan_split_rules
