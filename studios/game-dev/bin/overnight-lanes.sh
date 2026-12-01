@@ -874,13 +874,14 @@ STOP_HUMAN_CATS="taste scope perm env human"
 # stage was execute; every launch resets it), SIG_STAGE (the after-snapshot),
 # UNIT_DENY_NOTE, _rs_srep and STOP_REPAIRS. Writes nothing.
 # stop_human REASON — 0 when a Stop reason names a human-owned category:
-# after leading white space and `*`, a bracket group that holds one of
+# after leading white space, `*`, backticks, quotes and `_`, a bracket group
+# that holds one of
 # STOP_HUMAN_CATS as a word (any case: `[env]`, `[Taste/scope]`,
 # `[human-decision]`), followed by the end or by any character that is not
 # a letter, digit or `_` (`[env] x`, `[env]: x`, `[env]—x`, `[env][perm] x`,
 # `**[env]** x`). `[env]_x`, `[taste]x` and `[environment] x` name none.
 stop_human() {
-  _sh_r="$(printf '%s' "$1" | sed 's/^[[:space:]*]*//' | cut -c1-60 | tr 'A-Z' 'a-z')"
+  _sh_r="$(printf '%s' "$1" | LC_ALL=C sed "s/^[[:space:]*\`\"'_]*//" | cut -c1-60 | LC_ALL=C tr 'A-Z' 'a-z')"
   case "$_sh_r" in "["*"]"*) ;; *) return 1 ;; esac
   _sh_a="${_sh_r#*]}"
   case "$_sh_a" in ""|[!a-z0-9_]*) ;; *) return 1 ;; esac
@@ -953,7 +954,7 @@ stop_repair() {
   if [ -n "$NEW_STOP" ]; then row "$n" debug-repair stop; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"; dr_requeue; return 1; fi
   if [ "$_dr_a" -gt "$_dr_b" ]; then
     row "$n" debug-repair progress; story_write "$1" running
-    [ -z "$_dr_note" ] || carry_queue "$_dr_l" "$_dr_note"
+    dr_requeue_once
     return 0
   fi
   _dr_o="$(unit_outcome)"
@@ -971,7 +972,18 @@ stop_repair() {
 # dr_requeue — round 2, fix 2: a failed debug repair that holds leaves the
 # stopped unit's runner note (_dr_note) pending again for the unit a resume
 # runs: the repair session may have taken the copy carry_hold queued.
-dr_requeue() { [ -z "$_dr_note" ] || ! holdable || carry_queue "$_dr_l" "$_dr_note"; }
+dr_requeue() { ! holdable || dr_requeue_once; }
+# dr_requeue_once — round 3, fix 2: _dr_note queued for _dr_l's next unit,
+# unless a runner note for that task is still pending in the story's inbox
+# (the repair session never claimed the first copy), so the unit gets one.
+dr_requeue_once() {
+  [ -n "$_dr_note" ] || return 0
+  for _dq_f in "$RUN_DIR/inbox/${CUR_ID:--}"/[0-9]*.msg; do
+    [ -f "$_dq_f" ] || continue
+    grep -q '^scope: note$' "$_dq_f" && grep -qx "task: $_dr_l" "$_dq_f" && return 0
+  done
+  carry_queue "$_dr_l" "$_dr_note"
+}
 
 # ---- The sync check (#39 AC24-26; D28-D34) ----
 # unit_pre LABEL — the sync check before a task unit and the final-review
