@@ -748,6 +748,19 @@ test_inbox_relay_once_and_own_tag() {
   assert_eq "" "$(cat "$TMP/ib.out")" "another unit's relay is not shown"
   assert_file "$IS/relay/tagB/1.msg" "and stays"
 }
+# Review fix (round 2): a compaction that re-shows a message a subagent claimed
+# takes its relay marker, so the main session is not shown it twice and the
+# requeue check counts it as seen.
+test_inbox_compact_takes_relay_marker() {
+  ib_fresh single; put_msg "$IS" 1 story "use the bus"
+  inbox_run none "$PTU_SUB"
+  assert_file "$IS/relay/tagA/1.msg" "the subagent claim leaves its relay marker"
+  inbox_run none "$SS_COMPACT"
+  assert_contains "$TMP/ib.out" '^\[1, story\] use the bus$' "the compaction re-shows the message"
+  assert_missing "$IS/relay/tagA/1.msg" "and takes its relay marker"
+  inbox_run none "$PTU"
+  assert_eq "" "$(cat "$TMP/ib.out")" "so the next tool call does not show it again"
+}
 # A retire reaches a subagent too, with no ledger line.
 test_inbox_subagent_retire() {
   ib_fresh single; put_msg "$IS" 2 retire "" 1
@@ -1464,7 +1477,7 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_autopilot_guard_allows_foreground_agent test_autopilot_guard_reads_the_field_not_the_prompt \
   test_autopilot_guard_bash_and_monitor test_autopilot_guard_off_outside_autopilot \
   test_inbox_hook_skips_storyless_manifest_unit test_inbox_wrap_notice_once test_inbox_wrap_notice_subagent test_inbox_wrap_notice_agent_id_top_level test_inbox_wrap_notice_compact_reshows test_inbox_wrap_notice_final_unit test_inbox_wrap_notice_before_wrap_silent test_inbox_final_notice test_inbox_hook_skips_clear test_inbox_agent_id_top_level_only \
-  test_inbox_subagent_claims_and_relays test_inbox_subagent_leaves_notes test_inbox_relay_and_claim_one_block test_inbox_relay_once_and_own_tag test_inbox_subagent_retire \
+  test_inbox_subagent_claims_and_relays test_inbox_subagent_leaves_notes test_inbox_relay_and_claim_one_block test_inbox_relay_once_and_own_tag test_inbox_compact_takes_relay_marker test_inbox_subagent_retire \
   test_inbox_session_start_plain test_inbox_post_tool_use_json test_inbox_claim_moves_to_delivered \
   test_inbox_one_claim_under_two_hooks test_inbox_compact_reshows \
   test_inbox_escapes_quotes_dollar_backticks_newlines test_inbox_task_scope_recorded test_inbox_note_shown_not_recorded test_inbox_hook_never_fails test_inbox_lost_claim_race_not_logged test_inbox_invalid_utf8_body_whole \

@@ -216,6 +216,10 @@ if [ "$MODE" = claim ]; then
 else
   HEAD="OPERATOR MESSAGES — reminder: already delivered in this unit, from the user, for story $S (overnight run)."
   SHOW="$(list "$DL")"
+  # The re-show is the main session seeing them: a subagent claim among them
+  # is shown, so its relay marker goes (no second showing, and requeue_check
+  # counts it as seen).
+  for m in $SHOW; do rm -f "$RL/$m" 2>/dev/null; done
 fi
 [ -n "$(printf '%s' "$SHOW$RELAY" | tr -d ' \n')" ] || return 0
 
