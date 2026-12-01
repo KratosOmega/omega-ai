@@ -571,6 +571,92 @@ test_test_finds_a_timestamped_report() {
   assert_contains "$TMP/out" "^report: .studio/reports/test-[0-9-]*_1759449600.xml$" "and named"
 }
 
+# #112: a project whose gate_command covers the tests (gate_covers_tests) runs a
+# bare studio-test as that command, one gate hold, with studio-test's exit codes.
+# suite_project NAME CONFIG — a GUT project with .studio/ and CONFIG as its config.
+suite_project() {
+  P="$(fresh_project "$1")"; with_gut "$P"; mkdir -p "$P/.studio" "$P/tests/unit"; : > "$P/tests/unit/a.gd"
+  ( cd "$P" && git init -q -b main ) >/dev/null 2>&1   # studio-setup runs inside a git worktree
+  printf '%s\n' "$2" > "$P/.studio/config.json"
+}
+test_logs() { ls "$1"/.studio/reports/test-*.log 2>/dev/null | wc -l | tr -d ' '; }
+test_test_delegates_to_gate_command() {
+  suite_project deleg '{"gate_covers_tests": true, "gate_command": "echo ran >> gc.out; exit 0"}'
+  verb "$P" studio-test
+  assert_eq 0 "$(cat "$TMP/status")" "a green gate_command is a green suite"
+  assert_eq 1 "$(wc -l < "$P/gc.out" | tr -d ' ')" "gate_command ran once"
+  assert_eq 0 "$(test_logs "$P")" "the adapter never ran"
+  assert_eq 1 "$(gt_rows "$P/.studio/gate.times" gate 0)" "one gate hold, timed as gate"
+  assert_eq 0 "$(gt_rows "$P/.studio/gate.times" studio-test 0)" "no studio-test row"
+  assert_contains "$TMP/out" "^studio-test: gate_covers_tests is set — the whole suite runs as gate_command (studio-setup gate)$" "it says so"
+  assert_contains "$TMP/out" "^gate_command: green — log " "studio-setup gate's line"
+  for _rc in 1:1 2:1 3:1 4:1 124:124 130:130; do
+    printf '{"gate_covers_tests": true, "gate_command": "exit %s"}\n' "${_rc%:*}" > "$P/.studio/config.json"
+    verb "$P" studio-test
+    assert_eq "${_rc#*:}" "$(cat "$TMP/status")" "gate_command exit ${_rc%:*} is studio-test exit ${_rc#*:}"
+  done
+  assert_contains "$TMP/out" "^gate_command exit 130 — log " "the red line names the log"
+  printf '{"gate_covers_tests": "true", "gate_command": "echo ran >> gc.out"}\n' > "$P/.studio/config.json"
+  verb "$P" studio-test
+  assert_eq 2 "$(wc -l < "$P/gc.out" | tr -d ' ')" "a quoted \"true\" delegates too"
+  verb "$P" studio-test --file tests/unit/a.gd
+  assert_eq 2 "$(wc -l < "$P/gc.out" | tr -d ' ')" "a --file run never delegates"
+  assert_eq 1 "$(test_logs "$P")" "the adapter ran the file"
+  rm -f "$P"/.studio/reports/test-*.log; verb "$P" studio-test tests/unit
+  assert_eq 1 "$(test_logs "$P")" "a directory PATH is not a bare run: the adapter runs it"
+  for _cfg in '{"gate_covers_tests": false, "gate_command": "echo ran >> gc.out"}' '{"gate_command": "echo ran >> gc.out"}'; do
+    printf '%s\n' "$_cfg" > "$P/.studio/config.json"
+    rm -f "$P"/.studio/reports/test-*.log; verb "$P" studio-test
+    assert_eq 0 "$(cat "$TMP/status")" "$_cfg: green"
+    assert_eq 1 "$(test_logs "$P")" "$_cfg: the adapter runs the suite"
+  done
+  assert_eq 2 "$(wc -l < "$P/gc.out" | tr -d ' ')" "false or unset: gate_command does not run"
+}
+test_test_delegate_no_gate_command() {
+  suite_project delnogc '{"gate_covers_tests": true}'
+  verb "$P" studio-test
+  assert_eq 0 "$(cat "$TMP/status")" "the suite ran here"
+  assert_eq 1 "$(test_logs "$P")" "through the adapter, never a silent green"
+  assert_contains "$TMP/out" "^studio-test: gate_covers_tests is set but gate_command is empty — running the suite here$" "it warns"
+}
+test_test_delegate_no_recursion() {
+  suite_project delrec "{\"gate_covers_tests\": true, \"gate_command\": \"sh $BIN/studio-test\"}"
+  verb "$P" studio-test
+  assert_eq 0 "$(cat "$TMP/status")" "a gate_command that runs a bare studio-test finishes green"
+  assert_eq 1 "$(test_logs "$P")" "the inner studio-test ran the adapter once"
+}
+# #112: inside a unit, a bare studio-test whose learned median x 1.2 is past the
+# run cap stops before it starts (exit 124), with the fix in its one line.
+test_test_early_stop_over_cap() {
+  suite_project early '{}'
+  _i=0; while [ "$_i" -lt 5 ]; do printf '1000 studio-test 600 0 0 main shareable -\n' >> "$P/.studio/gate.times"; _i=$((_i + 1)); done
+  STUDIO_UNIT_TAG=u-T1; STUDIO_GATE_MINUTES=10; export STUDIO_UNIT_TAG STUDIO_GATE_MINUTES
+  verb "$P" studio-test
+  assert_eq 124 "$(cat "$TMP/status")" "600 s x 1.2 = 720 s > 600 s: exit 124"
+  assert_contains "$TMP/out" "^gate: studio-test would run past 10 min (median 10 min of the last 5 passes × 1.2) — stopped before it started: set gate_covers_tests, or run the suite in shards$" "the one actionable line"
+  assert_eq 0 "$(test_logs "$P")" "nothing launched"
+  assert_eq 5 "$(gt_rows "$P/.studio/gate.times" studio-test 0)" "no row written"
+  assert_eq 0 "$(gt_rows "$P/.studio/gate.times" studio-test 124)" "no 124 row either"
+  verb "$P" studio-test tests/unit/a.gd
+  assert_eq 0 "$(cat "$TMP/status")" "a file run is never stopped early"
+  printf '{"gate_covers_tests": true, "gate_command": "true"}\n' > "$P/.studio/config.json"
+  verb "$P" studio-test
+  assert_eq 0 "$(cat "$TMP/status")" "with delegation there is no early stop"
+  printf '{}\n' > "$P/.studio/config.json"
+  STUDIO_GATE_MINUTES=12; verb "$P" studio-test
+  assert_eq 0 "$(cat "$TMP/status")" "720 s fits a 12-min cap: the suite runs"
+  STUDIO_GATE_MINUTES=10; unset STUDIO_UNIT_TAG; verb "$P" studio-test
+  assert_eq 0 "$(cat "$TMP/status")" "outside a unit: the suite runs"
+  STUDIO_UNIT_TAG=u-T1; export STUDIO_UNIT_TAG; unset STUDIO_GATE_MINUTES; verb "$P" studio-test
+  assert_eq 0 "$(cat "$TMP/status")" "no cap: the suite runs"
+  suite_project early4 '{}'
+  _i=0; while [ "$_i" -lt 4 ]; do printf '1000 studio-test 6000 0 0 main shareable -\n' >> "$P/.studio/gate.times"; _i=$((_i + 1)); done
+  printf '1000 studio-test 6000 124 0 main shareable -\n1000 studio-test 6000 0 0 short short -\n' >> "$P/.studio/gate.times"
+  STUDIO_GATE_MINUTES=10; export STUDIO_GATE_MINUTES; verb "$P" studio-test
+  assert_eq 0 "$(cat "$TMP/status")" "4 passes (a 124 row and a short row do not count): the suite runs"
+  unset STUDIO_UNIT_TAG STUDIO_GATE_MINUTES
+}
+
 test_slowest_reports_files_and_tests() {
   P="$(fresh_project slowest)"
   mkdir -p "$P/.studio/reports"
@@ -1449,6 +1535,7 @@ run_tests test_gate_run_cap_stops_a_long_run test_gate_run_cap_excludes_lock_wai
   test_test_imports_when_the_class_cache_is_missing test_test_warns_when_the_import_leaves_products_missing \
   test_test_import_check_reads_every_dest_files_entry test_test_import_check_skips_dirs_godot_does_not_scan \
   test_test_class_cache_counts_addons test_test_no_tests_ran_is_not_green test_test_finds_a_timestamped_report \
+  test_test_delegates_to_gate_command test_test_delegate_no_gate_command test_test_delegate_no_recursion test_test_early_stop_over_cap \
   test_slowest_reports_files_and_tests test_slowest_does_not_wait_for_the_gate test_slowest_with_an_empty_report \
   test_slowest_without_a_report_or_with_bad_n \
   test_run_clean test_run_detects_script_errors test_run_passes_scene_and_windowed \

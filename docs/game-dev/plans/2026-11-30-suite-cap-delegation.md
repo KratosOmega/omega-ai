@@ -21,7 +21,7 @@ runner's preflight validates the new key and names it in the `gate run cap` warn
 - Delegation only for a bare `studio-test` (no arguments). Exit codes: pass 0, fail 1, cap 124; 129/130/143
   pass through (a signal); any other non-zero is 1 (2/3/4 keep their adapter meaning only for the adapter).
 - Early stop: only inside a unit (`STUDIO_UNIT_TAG` set), only with a cap (`STUDIO_GATE_MINUTES` > 0;
-  the test seam `STUDIO_GATE_SECONDS` is the cap in seconds when set), only without delegation; fires when
+  the flat cap: the learned cap is at least 4 × the median, so it never binds first), only without delegation; fires when
   median × 1.2 > cap. Exit 124, one line, nothing launched, no gate.times row.
 - The early-stop line starts `gate: ` and contains `— stopped` (execute §0's existing 124 rule quotes it)
   and ends `set gate_covers_tests, or run the suite in shards`.

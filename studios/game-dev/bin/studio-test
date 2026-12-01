@@ -12,6 +12,19 @@
 # Exit: the adapter's (0 pass · 1 fail · 2 no Godot · 3 no GUT) · 4 a missing
 # test file or a misused --file (never 2: execute reads 2 as "no Godot") ·
 # 124 the gate run cap (STUDIO_GATE_MINUTES).
+# A bare studio-test (no arguments; #112):
+# - gate_covers_tests (project config, true|false, default false; read like
+#   gate_command, tree -> $STUDIO_START_DIR -> state root): when true and
+#   gate_command is set, the whole suite is `studio-setup gate` (one gate hold,
+#   who gate) and its status maps to studio-test's: 0, 124 and 129/130/143 pass
+#   through, any other non-zero is 1. Inside it STUDIO_TEST_DELEGATED=1, so a
+#   gate_command that runs a bare studio-test runs the adapter. True with no
+#   gate_command: a warning line, and the suite runs here.
+# - Early stop: otherwise, inside a unit (STUDIO_UNIT_TAG) under a run cap
+#   (STUDIO_GATE_MINUTES), when the learned whole-suite median (gate-times.sh
+#   gate_median, 5 main-lane passes at least) x 1.2 is past the cap, nothing
+#   starts: one `gate: studio-test would run past <n> min (…) — stopped before it
+#   started: …` line and exit 124.
 case "${1:-}" in
   --slowest) shift; exec sh "$(dirname "$0")/studio-dispatch" slowest "$@" ;;
 esac
@@ -34,6 +47,33 @@ case "${1:-}" in
        shift "$_ft_n"
      fi ;;
 esac
+if [ "$#" -eq 0 ]; then
+  _st_here="$(dirname "$0")"
+  . "$_st_here/gate-class.sh"
+  . "$_st_here/gate-times.sh"
+  _st_root="$(sh "$_st_here/studio-state" root 2>/dev/null)" || _st_root=""
+  _st_cov="$(studio_cfg_by cfg_token gate_covers_tests "$_st_root")"
+  case "$_st_cov" in true|'"true"') _st_cov=1 ;; *) _st_cov=0 ;; esac
+  if [ "$_st_cov" = 1 ] && [ -z "${STUDIO_TEST_DELEGATED:-}" ]; then
+    if [ -n "$(studio_cfg_by cfg_field gate_command "$_st_root")" ]; then
+      printf 'studio-test: gate_covers_tests is set — the whole suite runs as gate_command (studio-setup gate)\n' >&2
+      _st_rc=0; STUDIO_TEST_DELEGATED=1 sh "$_st_here/studio-setup" gate || _st_rc=$?
+      case "$_st_rc" in 0|124|129|130|143) exit "$_st_rc" ;; *) exit 1 ;; esac
+    fi
+    printf 'studio-test: gate_covers_tests is set but gate_command is empty — running the suite here\n' >&2
+  fi
+  _st_cap="${STUDIO_GATE_MINUTES:-}"; _st_cap="${_st_cap#"${_st_cap%%[!0]*}"}"
+  if [ -n "${STUDIO_UNIT_TAG:-}" ] && [ -n "$_st_root" ] && [ -n "$_st_cap" ]; then
+    case "$_st_cap" in *[!0-9]*) ;; *)
+      _st_med="$(gate_median "$_st_root/.studio/gate.times" studio-test)"
+      if [ -n "$_st_med" ] && [ $(( ${_st_med% *} * 12 )) -gt $(( _st_cap * 600 )) ]; then
+        printf 'gate: studio-test would run past %s min (median %s min of the last %s passes × 1.2) — stopped before it started: set gate_covers_tests, or run the suite in shards\n' \
+          "$_st_cap" "$(( (${_st_med% *} + 59) / 60 ))" "${_st_med#* }" >&2
+        exit 124
+      fi ;;
+    esac
+  fi
+fi
 # Per-worktree user:// (#71): the adapter may isolate it; its status never blocks the run.
 # It only writes the override.cfg: the project.godot scrubs are studio-gate's, under the lane.
 sh "$(dirname "$0")/studio-dispatch" --has isolate && sh "$(dirname "$0")/studio-dispatch" isolate
