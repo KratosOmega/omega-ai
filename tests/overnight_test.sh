@@ -3965,7 +3965,16 @@ before_each() {
   export STUDIO_SETUP_POLL_SECONDS STUDIO_GATE_POLL_SECONDS STUDIO_OVERNIGHT_REAP_POLL_SECONDS \
          STUDIO_OVERNIGHT_DETACH_POLL_SECONDS STUDIO_OVERNIGHT_POLL_SECONDS
 }
-run_tests test_overnight_setup_preflight_single test_overnight_tools_after_setup test_overnight_help_setup_preflight \
+# #81 and #73: the help documents Final base: and the direct --detach refusal.
+test_help_final_base_and_direct_detach() {
+  sh "$RUNNER" --help > "$TMP/help-fb.txt" 2>&1
+  assert_contains "$TMP/help-fb.txt" 'Final base: <branch>' "help names the Final base header"
+  assert_contains "$TMP/help-fb.txt" 'moved since start --detach checked it' "help names the direct --detach refusal"
+  assert_contains "$TMP/help-fb.txt" 'use integration mode' "and the workaround"
+  assert_contains "$REPO_ROOT/README.md" 'moved since start --detach checked it' "README names the refusal"
+  assert_contains "$REPO_ROOT/README.md" 'Final base:' "README names the Final base header"
+}
+run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_detach test_overnight_tools_after_setup test_overnight_help_setup_preflight \
   test_overnight_fixture_copy_equals_build test_overnight_fixture_failed_build_not_reused \
   test_overnight_open_calls test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_hold_hint_strips_lead test_overnight_denied_note_empty_command test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \

@@ -131,6 +131,14 @@ stories as parallel lanes of dependency chains:
   chains and launch lines; `--detach` preflights in the foreground, then starts
   the runner in its own session, free of the chat's `CLAUDE*`, `OMEGA_*` and
   `STUDIO_*` variables (watch it with `status`, end it with `stop`).
+  Both refuse a story seeded as not started (branch `-`) whose Branch another
+  worktree has checked out, such as a design worktree: its lane could not
+  enter it. `/omega:autopilot` seeds such a story half-done on that worktree.
+- In direct mode the `--detach` setup check is tied to `origin/<Target>`, the
+  default branch. A push to it during the check (15–20 min) makes the child
+  refuse with "origin/<Target> moved since start --detach checked it". Re-run
+  `start --detach`, start in the foreground, or use integration mode, where
+  only the run pushes its Target.
 - `studio-overnight next` reads the manifest and the ledgers and prints the one
   next planning command for the stories not yet planned.
 - `studio-overnight check-id <id>` says whether a story id is free. Ledgers are
@@ -140,7 +148,11 @@ stories as parallel lanes of dependency chains:
   refuse a taken one, naming why and a free id to use instead.
 - Two modes, set in the manifest. **integration**: the runner merges each
   shipped story into `integration/<slug>`, runs one full gate, and opens one
-  draft PR into `main`; nothing reaches `main` until you land that PR.
+  draft PR into `main`; nothing reaches `main` until you land that PR. An
+  optional manifest header `Final base: <branch>` (integration only; the
+  branch must exist on origin) sends that PR into that branch instead: the
+  final step merges it, story syncs merge it, and `status` and the report name
+  it.
   **direct**: the runner merges each story into `main` through the project's
   `merge_command`, each dependent after its dependency. It runs from the
   story's worktree, where the PR branch is checked out, so a merge script that

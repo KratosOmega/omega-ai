@@ -643,6 +643,7 @@ test_execute_lanes() {
   assert_contains "$E" 'Under a lane the ancestor check never runs, a resume.s included' "a lane resume skips the ancestor check (story branches lack the run docs commits)"
   assert_contains "$E" 'Never merge: no session merges into `main` (the default branch) in any run mode; the runner lands' "§7 step 4's never-merge names main and the runner (AC22)"
   assert_contains "$E" 'under integration, no PR and `shipped <Branch>`' "§8's finish unit agrees with the integration lane"
+  assert_contains "$E" 'A manifest.s `Final base:` is the runner.s' "a lane unit never targets the Final base (#81)"
   assert_contains "$E" 'Under `--one`, these two reads are `studio-brief task <n>` or `studio-brief final` only' "§0's plan and spec reads give way to studio-brief under --one"
   assert_contains "$E" 'Under `--one`, SDD.s setup never reads the plan' "SDD's setup plan read gives way to studio-brief under --one"
   assert_contains "$E" 'Under a lane, every brief that has a subagent run `studio-test`' "§2 carries the foreground studio-test rule into every brief"
@@ -952,6 +953,110 @@ test_execute_task_brief_rewritten() {
   assert_contains "$E" 'studio-gate godot -- <command>' "a Godot script or import runs through the gate"
   assert_contains "$E" 'an unwrapped script or import run' "the hook's third refusal is named"
 }
+# #14: a run in place on the default branch records the commit it started from.
+test_execute_default_branch_records_base_commit() {
+  E="$REPO_ROOT/studios/game-dev/skills/execute/SKILL.md"
+  for lit in 'In place on the default branch' 'the noted branch is the default branch' \
+             'capture the sha with `git rev-parse HEAD` before that commit' \
+             'five separate calls, in order' \
+             '`studio-state ledger "base-commit <that sha>"` with the sha written out' \
+             '`- <date> base-commit <40 or 64 hex>`' 'one per run; the last one wins'; do
+    assert_contains "$E" "$lit" "execute §0 (c) carries: $lit"
+  done
+  assert_eq 2 "$(section_count "$E" '^## 0[.] ' '`git branch --show-current` is the default branch')" \
+    "the in-place condition gates both the record and the rebuild"
+  assert_eq 0 "$(awk '/^\*\*Isolation\.\*\*/ { exit } /base-commit/ { n++ } END { print n + 0 }' "$E")" \
+    "the lane and new-branch paths write no base-commit line"
+}
+
+test_execute_resume_rebuilds_base_commit() {
+  E="$REPO_ROOT/studios/game-dev/skills/execute/SKILL.md"
+  for lit in 'a run begun before the line existed' \
+             '(`<a>` may be `<first>^1` or a short sha)' \
+             'after `studio-adopt sync` reports' \
+             '`studio-state ledger "base-commit <sha>"`, `git add .studio/ledger`, `git commit -m "chore(studio): ledger"`'; do
+    assert_contains "$E" "$lit" "execute §0 (c) rebuild carries: $lit"
+  done
+  assert_eq ordered "$(awk -v a='`T<n> complete <a>..<b>` line: `git rev-parse "<a>"`' \
+      -v b='in progress: <first>..<last>` line: `git rev-parse "<first>^1"`' -v c='else `git rev-parse HEAD`' '
+    index($0, a) && !x { x = NR } index($0, b) && !y { y = NR } index($0, c) && !z { z = NR }
+    END { print (x && y && z && x < y && y < z) ? "ordered" : "unordered" }' "$E")" \
+    "the three rebuild fallbacks are present, in order"
+}
+
+test_execute_merge_base_uses_base_commit() {
+  E="$REPO_ROOT/studios/game-dev/skills/execute/SKILL.md"
+  for lit in '`<merge-base>` — the start of this run' \
+             'the sha of the last `base-commit` line of the feature ledger' \
+             'otherwise `git merge-base <base> HEAD`' 'git merge-base --is-ancestor <sha> HEAD' \
+             'base-commit <sha> is not an ancestor of HEAD — fix the ledger line or restart' \
+             'never review an empty range'; do
+    assert_contains "$E" "$lit" "execute defines <merge-base>: $lit"
+  done
+  for _sec in '^## 4a[.] ' '^## 5[.] ' '^## 7[.] '; do
+    assert_eq 0 "$(section_count "$E" "$_sec" 'git merge-base <base> HEAD')" "$_sec uses <merge-base>, not a raw merge-base"
+  done
+  assert_eq yes "$( [ "$(section_count "$E" '^## 4a[.] ' '`<merge-base>`')" -ge 1 ] \
+    && [ "$(section_count "$E" '^## 5[.] ' '`<merge-base>`')" -ge 1 ] && echo yes)" "§4a and §5 name <merge-base>"
+}
+
+test_review_scope_uses_base_commit() {
+  R="$REPO_ROOT/studios/game-dev/skills/review/SKILL.md"
+  for lit in 'the sha of the last `base-commit` line of the feature ledger' \
+             'base-commit <sha> is not an ancestor of HEAD — fix the ledger line or restart' \
+             'report-only: no fix dispatch, no ledger line and no commit'; do
+    assert_contains "$R" "$lit" "review carries: $lit"
+  done
+  assert_eq 1 "$(section_count "$R" '^## 0[.] ' '`<merge-base>` to `HEAD`')" "the whole-branch scope runs from <merge-base>"
+  assert_eq 0 "$(section_count "$R" '^## 0[.] ' 'git merge-base <base> HEAD` to')" "the scope no longer starts at a raw merge-base"
+  assert_contains "$R" '`<merge-base>` the scope.s start (§0)' "verify-prior-fixes starts at the scope's start"
+}
+
+# nr_scan ROOT... — every single-quoted string or /…/ literal under ROOT that mentions "base"
+# and, tried as an ERE and as a BRE, matches a base-commit ledger line: "<file>: <pattern>".
+# (No double-quoted strings: they are messages and sed scripts, never ledger patterns here, and
+# an unbalanced "…" span or an `s|a|b|` script false-positives.) nr_allow drops the known
+# non-readers that a regex reading of them happens to match.
+# nr_allow LINE — 0 for a scan line that is not a ledger reader:
+# - overnight-cleanup.sh's jq filter over gh's PR list (`.baseRefName`): a jq program, not a
+#   grep pattern; read as an ERE its `|` alternation matches anything.
+nr_allow() {
+  case "$1" in
+    ('studios/game-dev/bin/overnight-cleanup.sh: .[] | [(.number|tostring), .state, .headRefOid, (.mergeCommit.oid // "-"), .baseRefName, .url] | @tsv') return 0 ;;
+  esac
+  return 1
+}
+nr_scan() {
+  find "$@" -type f 2>/dev/null | while IFS= read -r _nr_f; do
+    { grep -o "'[^']*base[^']*'" "$_nr_f" | sed "s/^'//; s/'\$//"
+      grep -o '/[^/]*base[^/]*/' "$_nr_f" | sed 's|^/||; s|/$||'
+    } 2>/dev/null | while IFS= read -r _nr_re; do
+      for _nr_l in "- 2026-10-21 base-commit 0123456789abcdef0123456789abcdef01234567" \
+                   "base-commit 0123456789abcdef0123456789abcdef01234567"; do
+        if printf '%s\n' "$_nr_l" | grep -qE -e "$_nr_re" 2>/dev/null \
+           || printf '%s\n' "$_nr_l" | grep -q -e "$_nr_re" 2>/dev/null; then
+          _nr_hit="$(printf '%s: %s' "${_nr_f#"$REPO_ROOT"/}" "$_nr_re")"
+          nr_allow "$_nr_hit" || printf '%s\n' "$_nr_hit"; break
+        fi
+      done
+    done
+  done
+}
+
+# #14: no code reads a base or base-commit ledger line; a future reader must not match base loosely.
+test_no_reader_matches_base_commit() {
+  mkdir -p "$TMP/nr/bin"
+  printf '%s\n' "grep -q '^- [0-9-]* base' \"\$lf\"" > "$TMP/nr/bin/loose"
+  printf '%s\n' "grep -q '^- [0-9-]* base ' \"\$lf\"" > "$TMP/nr/bin/strict"
+  _nr_ctl="$(nr_scan "$TMP/nr/bin")"
+  assert_eq yes "$(case "$_nr_ctl" in (*loose*) echo yes ;; esac)" "the scan flags a loose base reader"
+  assert_eq no "$(case "$_nr_ctl" in (*strict*) echo yes ;; (*) echo no ;; esac)" "and not a strict 'base ' reader"
+  assert_eq yes "$( [ "$(grep -o "'[^']*base[^']*'" "$REPO_ROOT/studios/game-dev/bin/studio-state" | grep -c 'adopt-base')" -ge 1 ] && echo yes)" \
+    "the extractor sees the real adopt-base reader (studio-state)"
+  assert_eq "" "$(nr_scan "$REPO_ROOT"/studios/*/bin "$REPO_ROOT"/studios/*/hooks "$REPO_ROOT"/shared/*/bin \
+    "$REPO_ROOT"/shared/*/hooks "$REPO_ROOT"/integrations/*/bin "$REPO_ROOT"/integrations/*/bridge)" \
+    "no bin/ or hooks/ pattern matches a base-commit ledger line"
+}
 # #66 R4 / AC6: plans write only the gated forms; validate enforces it.
 test_plan_gated_godot_forms() {
   PL="$REPO_ROOT/studios/game-dev/skills/plan/SKILL.md"
@@ -1021,4 +1126,5 @@ run_tests test_plugin_manifests test_skill_frontmatter test_agent_frontmatter \
   test_no_ship_references test_superpowers_requires_referenced test_no_last_playtest_callers \
   test_execute_one_contract test_skill_execute_block_outcome test_router_overnight_lock test_execute_lanes test_execute_lane_gate_foreground test_execute_command_caps_text test_docs_59_wording test_agent_gameplay_programmer_file_runs test_short_lane_unit_rule_text test_execute_land_and_progress test_execute_gate_repair test_execute_operator_messages test_execute_adopt test_final_wave_contracts \
   test_plan_brainstorm_lanes test_execute_sync_repair_form test_execute_peers_brief_rule test_plan_brainstorm_slug_form test_plan_brainstorm_check_id \
-  test_sdd_script_references test_execute_checkpoint_rules test_execute_task_brief_rewritten test_plan_gated_godot_forms test_plan_probe_rule test_plan_split_rules
+  test_sdd_script_references test_execute_checkpoint_rules test_execute_task_brief_rewritten test_plan_gated_godot_forms test_plan_probe_rule test_plan_split_rules \
+  test_execute_default_branch_records_base_commit test_execute_resume_rebuilds_base_commit test_execute_merge_base_uses_base_commit test_review_scope_uses_base_commit test_no_reader_matches_base_commit
