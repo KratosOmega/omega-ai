@@ -74,6 +74,8 @@ test_autopilot_contract() {
   assert_contains "$S" 'chore(studio): ledger keyed by story' "the spec-slug ledger is moved to the story id"
   assert_contains "$S" "today's date" "seeded lines are re-ledgered (D16)"
   assert_contains "$S" 'origin/<default>:refs/heads/integration/<slug>' "integration creates its branch on origin from the default branch"
+  assert_contains "$S" '^ *Final base: <branch> *# optional' "the manifest template names the optional Final base (#81)"
+  assert_contains "$S" 'origin/<Final base>:refs/heads/integration/<slug>' "integration is pushed from the Final base when set (#81)"
   assert_not_contains "$S" 'origin/main:' "the default branch is not hard-coded"
   # Task 17 fix round.
   assert_contains "$S" 'the file the runner.s preflight reads' "seeded ledger lines go to the phase-1 checkout (C1)"
@@ -418,4 +420,15 @@ test_autopilot_multica_handoff() {
   TESTS_RUN=$((TESTS_RUN + 1))
   if [ -n "$_a" ] && [ -n "$_b" ] && [ "$_a" -lt "$_b" ]; then _pass "no ExitWorktree appears before step 5 (#108)"
   else _fail "no ExitWorktree appears before step 5 (#108) ($_a, $_b)"; fi
+  # #110: a design worktree that holds the story branch: seeded half-done on it,
+  # and the dry run refuses a not-started story whose Branch a worktree holds.
+  assert_contains "$S" 'Before `set branch -`, check `git worktree list --porcelain`' "a not-started seed checks the worktrees first (#110)"
+  assert_contains "$S" 'checked out in a worktree other than the run worktree' "a design worktree holding the branch is caught (#110)"
+  assert_contains "$S" 'seed it by the half-done path below with that Branch' "and seeded half-done on that Branch (#110)"
+  assert_contains "$S" 'no not-started story whose Branch a worktree has checked out' "the readiness checklist names the preflight's check (#110)"
+  _a="$(grep -n -F -m1 -- 'check `git worktree list --porcelain`' "$S" | cut -d: -f1)"
+  _b="$(grep -n -F -m1 -- '`set stage plan`, `set branch -`' "$S" | cut -d: -f1)"
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if [ -n "$_a" ] && [ -n "$_b" ] && [ "$_a" -le "$_b" ]; then _pass "the worktree check comes before set branch - (#110)"
+  else _fail "the worktree check comes before set branch - (#110) ($_a, $_b)"; fi
 }
