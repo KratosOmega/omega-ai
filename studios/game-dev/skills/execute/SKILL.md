@@ -345,12 +345,13 @@ apply in inline mode too, and so do §4a's re-review and no-third-pass rules
 (3 and 4); §2's dispatch and §4 do not, and you make each fix yourself where
 §4a and §5 dispatch a fresh agent.
 
-Three more modes are units only the overnight runner launches (the headless
-rules of §8 apply to all three):
+Four more modes are units only the overnight runner launches (the headless
+rules of §8 apply to all four):
 
 - `--land`: the landing repair unit (§9), launched when a landing conflicts or the merge command refuses, or a sync repair (`STUDIO_REPAIR=sync:<ref>`, §9).
 - `--gate-repair`: the gate repair unit (§11), launched under a lane when a story's finish gate is red.
 - `--progress`: the run's PROGRESS entry unit (§10), launched once per run.
+- `--debug-repair`: the debug-repair unit (§12), launched under a lane when a task unit's Stop names no human-owned category.
 
 ## 2. Who implements (subagent-driven mode)
 
@@ -557,7 +558,7 @@ the last task's review. Under `--one`, see §8: a task unit never starts it.
 2. Build the verify-prior-fixes list from the scopes reserved for fix
    commits. With `<merge-base>` = `git merge-base <base> HEAD`, run
    `git log --format='%h %s' <merge-base>..HEAD` and keep the lines that
-   match `^[0-9a-f]+ fix\((T[0-9]+|final|gate|review|suite|B[0-9]+)\)` (`grep -E`).
+   match `^[0-9a-f]+ fix\((T[0-9]+|final|gate|stop|review|suite|B[0-9]+)\)` (`grep -E`).
    A plan task's own `fix(…)` commit — a bug-fix feature — is not on the
    list.
 3. Dispatch `game-dev:reviewer` with `subagent_type: "game-dev:reviewer"`
@@ -637,9 +638,10 @@ the last task's review. Under `--one`, see §8: a task unit never starts it.
   feature and merges with it.
 
 Once isolated (§0), stop only for: an irreversible, destructive or
-security-sensitive operation; a plan too broken to follow; no Godot binary
-(`studio-test` or `studio-run` exit 2); the test framework not installed
-(`studio-test` exit 3). Pushing this branch and opening its PR are not
+security-sensitive operation (`perm`); a plan too broken to follow
+(`scope`); no Godot binary (`studio-test` or `studio-run` exit 2, `env`);
+the test framework not installed (`studio-test` exit 3, `env`). Each Stop
+names its category (§8, Every stop). Pushing this branch and opening its PR are not
 ask-first side effects; no session merges anything in any run mode:
 nothing is merged into `main` (the default branch) by a session, and under
 a lane the runner lands the story. Everything else is a ruling.
@@ -885,7 +887,7 @@ runner's (`STUDIO_RUN`'s header), and the base is `origin/<Target>`:
   the gate runs once, no `fix(gate)` round follows, and a red gate never ships.
   Exit codes keep step 1's meaning: `studio-lint` exit 3 (gdtoolkit not installed) is noted in the gate line, not red, and the story goes on.
   `studio-test` or `studio-run` exit 2 and `studio-test` exit 3 are step 1's hard stops: the finish runs
-  `studio-state ledger "Stop: <the printed message>"` (not `gate red`), and ends as below.
+  `studio-state ledger "Stop: [env] <the printed message>"` (not `gate red`), and ends as below.
   Any other non-zero exit is a red gate: the finish runs
   `studio-state ledger "Stop: gate red — <failing command and line>"`.
   A non-zero `studio-setup gate` is the same red gate:
@@ -1032,7 +1034,28 @@ runs exactly one unit, writes its state, commits, pushes, and ends the turn.
 - **Every stop** (§0's preconditions and isolation stops, §6's hard-stop
   list, §7 step 1's exit 2 and exit 3, a red gate under a lane, a failed push
   (§8's push rule)): run
-  `studio-state ledger "Stop: <reason>"`, one line, reason first. Where:
+  `studio-state ledger "Stop: [<category>] <reason>"`, one line, the category
+  in brackets, then the reason. The categories, in this order: `taste`, `scope`, `perm`, `env`, `human`.
+
+  | Category | Meaning |
+  |---|---|
+  | `taste` | a design or feel call only a person can make |
+  | `scope` | the spec or plan conflicts with itself or the code, or the work exceeds the story |
+  | `perm` | it needs a permission, a credential, or an action no run may take (merge, force-push, secrets) |
+  | `env` | the machine or the toolchain is broken (Godot or GUT missing, disk, gh auth, `studio-test` exit 2/3) |
+  | `human` | any other decision that needs a person, named in the reason |
+
+  - The fixed-text stops this skill prescribes keep their exact text, with
+    no category: `gate red — `, `gate timed out`, `gate repair red — `,
+    `land repair red — `, `sync repair red — `, `<kind> repair out of time — `,
+    `push rejected — `, `worktree setup`, `adopt sync — `, `check — `.
+  - "can't find the cause", "nondeterminism" and "flaky" are not stop reasons:
+    diagnose with `superpowers:systematic-debugging`; fixing the root cause is
+    always in scope. Relaxing, skipping or loosening a check is never the offered fix.
+  - Under a lane, a task unit's Stop with no category (or another word) gets
+    a debug-repair unit (§12, `overnight.stop_repairs`) before the story holds.
+
+  Where:
   - Once §0 step (c) has recorded `branch` — or a resume has entered the
     feature checkout its recorded `branch` names — in the feature checkout,
     then commit it there:
@@ -1090,7 +1113,7 @@ is overwritten, or makes a merge abort:
   line when it writes one); never before the fast-forward.
 - §0 units, lane: after the `docs(<id>): …` docs-sync commit (when there is one) and the `base origin/<Target>` line.
   The docs sync replaces the story ledger.
-- §9 (`--land`) and §11 (`--gate-repair`) units: after their **Enter the feature checkout** step.
+- §9 (`--land`), §11 (`--gate-repair`) and §12 (`--debug-repair`) units: after their **Enter the feature checkout** step.
 
 A message that arrives earlier is remembered and recorded at that point.
 
@@ -1146,7 +1169,7 @@ a `Stop:` line (§8's stop rule).
   This unit overrides §7's lane rule that the gate runs once: it runs up to three times.
   The same fixer (or a fresh one given the failing output) fixes between runs.
   Exit codes keep §7's lane meaning: `studio-lint` exit 3 is not red;
-  `studio-test` or `studio-run` exit 2 and `studio-test` exit 3 are hard stops that end the unit at once with `studio-state ledger "Stop: <the printed message>"`, committed and not pushed.
+  `studio-test` or `studio-run` exit 2 and `studio-test` exit 3 are hard stops that end the unit at once with `studio-state ledger "Stop: [env] <the printed message>"`, committed and not pushed.
 - **Commit and record:** commit `fix(land): <summary>`, push the story
   branch, then `studio-state ledger "Repair: <summary>"`, committed and
   pushed (a rejected push: §8's push rule). The runner reads that `Repair:` line to retry the landing once.
@@ -1168,7 +1191,7 @@ isolation: the state is idle after the stories' `reset --keep-ledger`, and
 there is no plan to read.
 
 - **Preconditions:** cwd is a git worktree, `STUDIO_RUN names a readable manifest`,
-  and `docs/game-dev/PROGRESS.md` exists. Otherwise `Stop: <reason>` and end the turn.
+  and `docs/game-dev/PROGRESS.md` exists. Otherwise `Stop: [<category>] <reason>` and end the turn.
 - **One `game-dev:producer` dispatch**, briefed with the manifest at
   `$STUDIO_RUN` and, for each landed story (`landed.tsv` in
   `<STATE_ROOT>/.studio/runs/<slug>/`), its spec's `## Purpose` and its story
@@ -1234,7 +1257,7 @@ then resumes the story: the next task, or a fresh finish, which runs the full ga
   rounds. Exit codes keep §7's lane meaning: `studio-lint` exit 3 is not red;
   `studio-test` or `studio-run` exit 2 and `studio-test` exit 3 are hard
   stops that end the unit at once with
-  `studio-state ledger "Stop: <the printed message>"`, committed.
+  `studio-state ledger "Stop: [env] <the printed message>"`, committed.
 - **Record:** `studio-state ledger "Repair: gate — <summary>"`, commit the
   ledger (`git add .studio/ledger`, then, only when it succeeded,
   `git commit -m "chore(studio): gate repair"`, as two calls),
@@ -1247,4 +1270,50 @@ then resumes the story: the next task, or a fresh finish, which runs the full ga
   `stage` or `task`. No session merges into `main` (the default branch) in
   any run mode; this unit never merges, never pushes the target or `main`,
   and never runs the merge command.
+- One unit: end the turn.
+
+## 12. Debug repair (--debug-repair)
+
+The runner launches this unit under a lane when a task unit's new `Stop:`
+names no human-owned category and is not a fixed-text stop (§8, Every stop),
+and the story has stop repairs left (`overnight.stop_repairs`): prompt
+`/game-dev:execute --debug-repair`, from the start checkout, with the
+story's env as in §11 and `STUDIO_REPAIR=stop:<label>` set (`<label>` is the
+stopped task unit's `T<n>`). It bypasses §0's stage gate: these preconditions
+replace it, and any miss is `Stop: [human] debug repair — <precondition>`.
+
+- **Enter the feature checkout** through `studio-state worktree`, first:
+  the Stop line is in the feature checkout's ledger only.
+- **Operator messages** are recorded here, after entering (see §8, Operator messages).
+  A `RUNNER NOTE` for the stopped task is context for the diagnosis, not a task to finish.
+- **Preconditions:** `stage execute`, no `shipped` line in the feature
+  ledger, its latest `Stop:` line names no human-owned category and is not a
+  fixed-text stop, and `STUDIO_REPAIR` starts with `stop:`.
+- **Diagnose:** invoke `superpowers:systematic-debugging` with the Stop line,
+  the task's text (`studio-brief task <n>`) and the failing output. For a
+  determinism failure, use the triage recipe: run the twins across processes
+  and within one process. If they match across processes but differ within one,
+  it is a reset the job runner misses (leaked state). If they differ across
+  processes, look at wall clock, RNG or instance ids.
+- **Fix:** dispatch one fresh fixer (§5 step 5's owning role) with the root
+  cause. It commits `fix(stop): <summary>`. Relaxing, skipping or loosening a
+  check is never the fix.
+- **Verify what failed, not the whole gate:** `studio-test --file <path>[,<path>…]`
+  with the failing test files, as a foreground Bash call with `timeout` set to
+  `$BASH_MAX_TIMEOUT_MS`, up to three rounds as §11 counts them. `studio-test`
+  or `studio-run` exit 2 and `studio-test` exit 3 end the unit at once with
+  `studio-state ledger "Stop: [env] <the printed message>"`, committed.
+- **Record:** `studio-state ledger "Repair: stop — <root cause>; <fix>"`, commit
+  the ledger (`git add .studio/ledger`, then, only when it succeeded,
+  `git commit -m "chore(studio): debug repair"`, as two calls), then push the
+  story branch (a rejected push: §8's push rule). The runner reads that line
+  and runs the task unit again.
+- **No root cause, or the cause needs a person:**
+  `studio-state ledger "Stop: [<category>] debug repair — <what was ruled out>; <the decision needed>"`,
+  committed, with a human-owned category (`human` when no other fits). The
+  runner never repairs a debug repair's own Stop.
+- A git write whose stderr says `could not lock` or `cannot lock ref` is retried, as §0 and §7 do.
+- **Never ships, never lands:** no `shipped` line, no PR, no change to
+  `stage` or `task`. This unit never merges, never pushes the target or
+  `main`, and never runs the merge command.
 - One unit: end the turn.
