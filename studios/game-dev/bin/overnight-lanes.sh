@@ -660,7 +660,8 @@ land_once() {
 # The watchdog (#63, studio-overnight's wd_* helpers) names itself in
 # LDIR/wpid as it starts, naps at most STUDIO_OVERNIGHT_WD_POLL_SECONDS
 # (default 30) and checks its parent, the lane, after every nap and before
-# each signal: once the lane is gone it exits and signals nothing.
+# each signal: once the lane is gone it still caps the merge group while that
+# lives, then exits, signalling nothing to a group that is gone.
 merge_wait() {
   _mw_secs="${STUDIO_OVERNIGHT_SESSION_SECONDS:-$((SESSION_MINUTES * 60))}"
   _mw_claim="${LDIR:-$RUN_DIR}/$1-land.ended"; rmdir "$_mw_claim" 2>/dev/null
@@ -668,7 +669,7 @@ merge_wait() {
   _mw_poll="${STUDIO_OVERNIGHT_WD_POLL_SECONDS:-30}"
   ( _sp=; trap 'kill $_sp 2>/dev/null; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid.${WD_ME:-x}"; exit 0' TERM
     _mw_end=$(( $(date +%s) + _mw_secs ))
-    wd_init
+    wd_init "$2"
     while _mw_left=$(( _mw_end - $(date +%s) )); [ "$_mw_left" -gt 0 ]; do
       [ "$_mw_left" -le "$_mw_poll" ] || _mw_left="$_mw_poll"
       sleep "$_mw_left" & _sp=$!; wait "$_sp"; _sp=
@@ -1332,8 +1333,14 @@ lanes_end_sessions() {
     _es_d="$RUN_DIR/lanes/$_es_k"
     if [ -f "$_es_d/wpid" ]; then
       _es_w="$(cat "$_es_d/wpid" 2>/dev/null)"
-      # Not this shell's child (no wait): TERM it and its sleep child.
-      [ -z "$_es_w" ] || { kill -TERM "$_es_w"; pkill -TERM -P "$_es_w"; } 2>/dev/null
+      # Not this shell's child (no wait): TERM it, and its sleep child only when
+      # the pid still runs studio-overnight (a watchdog subshell keeps the
+      # runner's args), so a reused pid's children are never TERMed.
+      if [ -n "$_es_w" ]; then
+        _es_a="$(ps -o args= -p "$_es_w" 2>/dev/null)"
+        kill -TERM "$_es_w" 2>/dev/null
+        case "$_es_a" in *studio-overnight*) pkill -TERM -P "$_es_w" 2>/dev/null ;; esac
+      fi
       rm -f "$_es_d/wpid"
     fi
     if [ -f "$_es_d/hbpid" ]; then

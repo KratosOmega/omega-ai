@@ -1681,6 +1681,10 @@ open_calls() {
         b = unq(w[i]); sub(/.*\//, "", b)
         if (w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || b == "exec" || b == "command" || b == "nohup") { i++; continue }
         if (b == "time") { i++; if (w[i] == "-p") i++; continue }
+        if (b ~ /^(if|then|elif|else|do|while|until|!|[{])$/) { i++; continue }
+        if (b == "xargs") { i++; while (i <= n && w[i] ~ /^-/) { if (w[i] ~ /^-[nIPLsEd]$/) i++; i++ }; continue }
+        if (b == "stdbuf") { i++; while (i <= n && w[i] ~ /^-/) { if (w[i] ~ /^-[ioe]$/) i++; i++ }; continue }
+        if (b == "caffeinate") { i++; while (i <= n && w[i] ~ /^-/) { if (w[i] ~ /^-[tw]$/) i++; i++ }; continue }
         if (b == "env") { i++
           while (i <= n && (w[i] ~ /^-/ || w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (w[i] ~ /^-[uCS]$/) i++; i++ }
           continue }
@@ -1926,34 +1930,38 @@ reg_end() {
 
 # ---- Watchdog liveness (#63) ----
 # Both watchdogs (run_unit's, overnight-lanes.sh merge_wait's) are `( … ) &`
-# subshells. `$$` there is the runner's, and under a lane the parent is the
-# lane subshell, not `$$`. So a watchdog records its own pid and its birth
-# parent, and stops the moment that parent is gone: dead, or a zombie it was
-# reparented away from (kill -0 still succeeds on a zombie; the ppid read
-# decides). A failed ps read counts as alive: the cap must not fail open.
-# wd_init — in the watchdog, first: sets WD_ME and WD_PP0; under a lane it
-# names itself in LDIR/wpid (atomically), so a lane killed before its own
-# write still leaves it tracked.
+# subshells forked by the process that runs run_unit / merge_wait: the lane
+# subshell (LANE_PID) under a lane, else the runner (`$$`, which a subshell
+# keeps). The watchdog checks that parent after every nap and before each
+# signal: alive iff kill -0 succeeds and the watchdog's own ppid still names it
+# (kill -0 succeeds on a zombie; the ppid read decides; a failed ps read counts
+# as alive). Once the parent is gone the watchdog stays an orphan while the
+# process group it caps (GROUP) is alive, so its cap and idle check still end
+# the session; a pgid cannot be reused while any member lives. Once the group
+# is gone too, it exits and signals nothing.
+# wd_init GROUP — in the watchdog, first: sets WD_ME, WD_PP0 and WD_GRP;
+# under a lane it names itself in LDIR/wpid (atomically), so a lane killed
+# before its own write still leaves it tracked.
 wd_init() {
+  WD_GRP="${1:-}"
   WD_ME="$(exec sh -c 'echo $PPID')"    # this subshell's pid (no $BASHPID in sh)
-  WD_PP0="$(ps -o ppid= -p "${WD_ME:-0}" 2>/dev/null | tr -d ' ')"
+  WD_PP0="${LANE_PID:-$$}"
   if [ -n "${LDIR:-}" ] && [ -n "$WD_ME" ]; then
     printf '%s\n' "$WD_ME" > "$LDIR/wpid.$WD_ME" 2>/dev/null && mv -f "$LDIR/wpid.$WD_ME" "$LDIR/wpid" 2>/dev/null
   fi
   wd_hook start
 }
-# wd_parent_ok — 0 while the watchdog's birth parent is alive, 1 once it is gone.
+# wd_parent_ok — 0 while the process that forked the watchdog is alive and still its parent.
 wd_parent_ok() {
-  [ -n "${WD_PP0:-}" ] || return 0               # no birth read: stay
-  [ "$WD_PP0" != 1 ] || return 1                 # born after its parent died
   kill -0 "$WD_PP0" 2>/dev/null || return 1
   _wd_pp="$(ps -o ppid= -p "${WD_ME:-0}" 2>/dev/null | tr -d ' ')"
   [ -z "$_wd_pp" ] || [ "$_wd_pp" = "$WD_PP0" ]
 }
-# wd_check — returns while the parent is alive; else drops LDIR/wpid when it
-# names this watchdog and exits 0, signalling nothing.
+# wd_check — returns while the parent is alive, or while the capped group is;
+# else drops LDIR/wpid when it names this watchdog and exits 0, signalling nothing.
 wd_check() {
   wd_parent_ok && return 0
+  [ -z "${WD_GRP:-}" ] || ! kill -0 -"$WD_GRP" 2>/dev/null || return 0
   [ -z "${LDIR:-}" ] || [ "$(cat "$LDIR/wpid" 2>/dev/null)" != "$WD_ME" ] || rm -f "$LDIR/wpid"
   exit 0
 }
@@ -2053,10 +2061,11 @@ run_unit() {
   # Lifecycle (#63): it naps at most _poll s, idle check on or off, names
   # itself in LDIR/wpid as it starts (wd_init), and checks its parent after
   # every nap and before each signal (wd_check): once the lane or runner that
-  # forked it is gone, it exits and signals nothing.
+  # forked it is gone, it still caps the session while its group lives, then
+  # exits, signalling nothing to a group that is gone.
   ( _sp=; _why=; trap 'kill $_sp 2>/dev/null; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid.${WD_ME:-x}"; exit 0' TERM
     _end=$(( $(date +%s) + 1 )); [ "$_end" -ge "$UNIT_DEADLINE" ] || _end="$UNIT_DEADLINE"; _sz=""; _quiet=$(date +%s)
-    wd_init
+    wd_init "$CPID"
     while :; do
       _left=$(( _end - $(date +%s) )); [ "$_left" -gt 0 ] || break
       _nap="$_left"; [ "$_nap" -le "$_poll" ] || _nap="$_poll"

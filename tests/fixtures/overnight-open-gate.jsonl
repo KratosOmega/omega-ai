@@ -18,3 +18,10 @@
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N6","name":"Bash","input":{"command":"echo \"x\\\" ; studio-test\""}}]}}
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N7","name":"Bash","input":{"command":"ls /x/studio-gate-old"}}]}}
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N8","name":"Bash","input":{"command":"echo '$(studio-test) and `studio-test`'"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E13","name":"Bash","input":{"command":"if true; then studio-test; fi"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E14","name":"Bash","input":{"command":"while ! studio-test --file a.gd; do sleep 1; done"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E15","name":"Bash","input":{"command":"{ studio-run --seconds 5; }"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E16","name":"Bash","input":{"command":"ls tests/*.gd | xargs -n 1 studio-test --file"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E17","name":"Bash","input":{"command":"stdbuf -oL studio-test --file a.gd"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E18","name":"Bash","input":{"command":"caffeinate -i -t 60 studio-gate t -- sh -c true"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_N9","name":"Bash","input":{"command":"if grep -q studio-test x; then echo found; fi"}}]}}
