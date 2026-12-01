@@ -287,13 +287,20 @@ stories as parallel lanes of dependency chains:
   not fit the gate cap.
 - **One budget for heavy gate work across the machine** (#115). Every
   main-lane gate run (a whole suite, vitest, a Godot run; not the short lane,
-  not `worktree_setup`) takes a machine slot after its project's gate lock:
-  `machine.heavy_slots` in `.studio/config.json` (default 2, 1-8) slots under
-  `~/.claude-gamedev/state/machine/heavy/`, shared by every project and run on
-  the machine. A waiting run prints `gate: waiting for a machine slot — <who>
-  in <project> (pid <p>)`. A windowed timing or pixel series runs as
-  `studio-gate --windowed <who> -- <cmd>`: it takes every slot, and while it
-  waits no new heavy run starts, so the skills never wait for a low load.
+  not `worktree_setup`, not `studio-run`) takes a machine slot after its
+  project's gate lock: `machine.heavy_slots` in `.studio/config.json`
+  (default 2, 1-8) slots under `~/.claude-gamedev/state/machine/heavy/`, shared
+  by every project and run on the machine. One project has one main lane, so
+  the slots bound gate work across projects; two runs of one project are
+  already serialised by its own gate lock. A waiting run prints `gate: waiting
+  for a machine slot — <who> in <project> (pid <p>)`. A windowed timing or
+  pixel series runs as `studio-gate --windowed <who> -- <cmd>`: it waits until
+  no gate run of any kind is running anywhere on the machine, then holds the
+  machine (`heavy.windowed`): every other gate run, short lane, `setup` and
+  `studio-run` included, waits until it ends. While it waits, no new gate run
+  starts, for at most `STUDIO_GATE_WANTW_MAX_SECONDS` (default 900). A gate
+  nested inside another project's gate run never waits on its parent. So the
+  skills never wait for a low load.
   `start` and `--dry-run` warn when other runs are live on the machine, with
   each run's lanes and `session_minutes`; `start --lanes N <manifest>` caps
   this run's lanes. `status` adds ` · gate wait <d>` to a running unit (its

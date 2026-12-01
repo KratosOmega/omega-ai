@@ -1714,12 +1714,14 @@ elapsed_since() {
 }
 # gate_wait_of TAG — #115: the seconds unit TAG waited for the gate: the `wait s`
 # of its gate.times rows (project lane and machine slot) plus, while one of its
-# gates waits for a machine slot now, that wait so far (.studio/gate.slotwait/).
+# gates waits for a machine slot now, that wait so far (.studio/gate.slotwait/;
+# an entry whose pid is dead, a SIGKILLed gate's, is no wait now).
 gate_wait_of() {
   _gw_r="$(awk -v u="$1" 'NF == 8 && $8 == u && $5 ~ /^[0-9]+$/ { s += $5 } END { print s + 0 }' "$STATE_ROOT/.studio/gate.times" 2>/dev/null)"
   _gw_n="$(date +%s)"
   for _gw_f in "$STATE_ROOT"/.studio/gate.slotwait/*; do
     [ -f "$_gw_f" ] || continue
+    kill -0 "${_gw_f##*/}" 2>/dev/null || continue
     _gw_t=""; _gw_w=""; _gw_u=""; read -r _gw_t _gw_w _gw_u 2>/dev/null < "$_gw_f" || :
     [ "$_gw_u" = "$1" ] || continue
     case "$_gw_t" in ''|*[!0-9]*) continue ;; esac

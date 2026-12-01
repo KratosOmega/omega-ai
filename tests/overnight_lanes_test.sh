@@ -3392,10 +3392,13 @@ test_lanes_status_gate_wait() {
   _tag="$(cat "$(last_lanes_dir)/lanes/1/unit.tag")"
   printf '%s studio-test 30 0 600 main shareable %s\n' "$(date +%s)" "$_tag" >> "$P/.studio/gate.times"
   printf '%s studio-test 30 0 9000 main shareable other-unit\n' "$(date +%s)" >> "$P/.studio/gate.times"
-  mkdir -p "$P/.studio/gate.slotwait"; printf '%s studio-test %s\n' "$(( $(date +%s) - 60 ))" "$_tag" > "$P/.studio/gate.slotwait/999999"
+  sh -c 'sleep 30; :' studio-gate >/dev/null 2>&1 & _wpid=$!
+  mkdir -p "$P/.studio/gate.slotwait"; printf '%s studio-test %s\n' "$(( $(date +%s) - 60 ))" "$_tag" > "$P/.studio/gate.slotwait/$_wpid"
+  printf '%s studio-test %s\n' "$(( $(date +%s) - 6000 ))" "$_tag" > "$P/.studio/gate.slotwait/999999"
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/st.out" 2>&1
-  assert_contains "$TMP/st.out" "^    1-A-T1 · [0-9]*[sm] · .* · gate wait 11m$" "the unit's rows (600 s) and its slot wait now (60 s); another unit's rows are not counted"
-  rm -f "$P/.studio/gate.slotwait/999999"
+  assert_contains "$TMP/st.out" "^    1-A-T1 · [0-9]*[sm] · .* · gate wait 11m$" "the unit's rows (600 s) and its live slot wait now (60 s); another unit's rows and a dead waiter's entry are not counted"
+  kill "$_wpid" 2>/dev/null; wait "$_wpid" 2>/dev/null
+  rm -f "$P/.studio/gate.slotwait/$_wpid" "$P/.studio/gate.slotwait/999999"
   : > "$SCEN/release-gw"
   wait_pid_or_fail "$RPID" 90 "the run ends"
   assert_contains "$TMP/gw.out" "A T1 · ended: noprog · exit 0 · [0-9.]* min · mostly waiting for the gate (10 of [0-9.]* min)$" "a no-progress unit that mostly waited says so"
