@@ -375,6 +375,7 @@ XEOF
   assert_contains "$TMP/lk.out" "lk_test.p1of1 left processes running" "the job's block says it left processes"
   assert_contains "$TMP/lk.out" "^  left: [0-9]* [0-9]* [0-9:-]* $TMP/log-lk/lk_test.p1of1/tmp/bin/msleep 300$" "and names the one that escaped its group"
   assert_contains "$TMP/lk.out" "^  left: [0-9]* [0-9]* [0-9:-]* sleep 300$" "and the one left in its group"
+  assert_not_contains "$TMP/lk.out" "^  left: .*awk" "never its own listing"
   pkill -KILL -f "$TMP/log-lk/" 2>/dev/null; _gp="$(cat "$TMP/grp.pid" 2>/dev/null)"; case "$_gp" in ''|*[!0-9]*|0) ;; *) kill -KILL "$_gp" 2>/dev/null ;; esac; true
 }
 

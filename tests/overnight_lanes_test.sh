@@ -213,7 +213,8 @@ rmdir "$CALLS/n.lock"
 # #39: live-session counter. live/<pid> while this session runs; max holds the
 # largest count seen (updated under n.lock).
 mkdir -p "$CALLS/live"; : > "$CALLS/live/$$"
-trap 'rm -f "$CALLS/live/$$"' EXIT; trap 'rm -f "$CALLS/live/$$"; exit 143' TERM
+# A TERM (the session cap) also ends a `sleep` action's child, so it never outlives the session.
+_sl=""; trap 'rm -f "$CALLS/live/$$"' EXIT; trap 'rm -f "$CALLS/live/$$"; [ -z "$_sl" ] || kill "$_sl" 2>/dev/null; exit 143' TERM
 while ! mkdir "$CALLS/n.lock" 2>/dev/null; do sleep 0.1; done
 _lv="$(ls "$CALLS/live" | grep -c .)"; _mx="$(cat "$CALLS/max" 2>/dev/null || echo 0)"
 [ "$_lv" -le "$_mx" ] || echo "$_lv" > "$CALLS/max"
@@ -353,7 +354,7 @@ for act in "$@"; do
     "conflict "*)     conflict="${act#conflict }" ;;
     "cost "*)         cost="${act#cost }" ;;
     nocost)           cost="" ;;
-    "sleep "*)        sleep "${act#sleep }" ;;
+    "sleep "*)        sleep "${act#sleep }" & _sl=$!; wait "$_sl"; _sl="" ;;
     "waitfor "*)      _wf="$(printf '%s' "${act#waitfor }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
                       swait -s "$_wf"
                       [ -s "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
@@ -1354,6 +1355,9 @@ rw_kill() {
   done < "$TMP/rw.pids"
   rm -f "$TMP/rw.pids"
 }
+# end_dummy PID — end a `sh -c 'sleep N; :' studio-overnight` stand-in and its sleep: killing
+# the sh alone orphaned the sleep, which outlived the test (run_all's "left processes" note).
+end_dummy() { pkill -P "$1" 2>/dev/null; kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; }
 # pid_alive PID — the pid runs and is not a zombie.
 pid_alive() {
   kill -0 "$1" 2>/dev/null || return 1
@@ -4886,7 +4890,7 @@ test_lanes_manifest_refuses_live_single() {
   sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T21:00:00Z\n' "$_d" "$P/.studio/reports/overnight-20261004-210000" > "$P/.studio/overnight.lock"
   run_lanes start "$MFP"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$LS_STATUS" "a manifest start refuses while a single-plan run is live (AC5)"
   assert_contains "$LS_ERR" "a run is live" "names it"
 }
@@ -4899,7 +4903,7 @@ test_lanes_lock_race_single_vs_manifest() {
   # The single-plan start passed its preflight before the manifest run locked; the re-check catches it.
   sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T21:00:00Z\n' "$_d" "$P/.studio/reports/overnight-20261004-210000" > "$P/.studio/overnight.lock"
-  bg_wait m; kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  bg_wait m; end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$BG_STATUS" "the manifest start that re-checks after a single-plan lock appears loses"
   assert_missing "$P/.studio/runs/demo/lock" "the loser leaves no lock"
   assert_eq "" "$(ls -d "$P"/.studio/reports/overnight-demo-* 2>/dev/null)" "and no run dir"
@@ -4913,7 +4917,7 @@ test_lanes_reg_write_keeps_live_sibling() {
   run_lanes start "$MFP"
   assert_file "$HOME/.claude-gamedev/runs/overnight-sib-$_d" "a live sibling's entry is kept (AC6)"
   assert_missing "$HOME/.claude-gamedev/runs/overnight-dead-999999" "a dead one is dropped"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$HOME"/.claude-gamedev/runs/overnight-sib-*
+  end_dummy "$_d"; rm -f "$HOME"/.claude-gamedev/runs/overnight-sib-*
 }
 test_lanes_detach_with_other_run_live() {
   lanes_fixture det integration A:-
@@ -4991,7 +4995,7 @@ test_lanes_old_lock_counts_live() {
   sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-03T21:00:00Z\n' "$_d" "$_od" > "$P/.studio/overnight.lock"
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/out" 2>&1; _st=$?
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 0 "$_st" "an old-style manifest run on overnight.lock is live (AC31)"
 }
 test_lanes_old_lock_reaped_by_start() {
@@ -5046,7 +5050,7 @@ test_lanes_preflight_refuses_live_old_style_run() {
   sed 's/^# Run: demo/# Run: old/' "$P/$MFP" > "$P/docs/runs/os.md"
   run_lanes start --dry-run docs/runs/os.md
   _st2="$LS_STATUS"; _er2="$LS_ERR"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$_st" "a story shared with a live old-style run refuses (AC8, AC31)"
   assert_contains "$_er" "story A is used by live run old ($_od, pid $_d)" "names the old-style run"
   assert_eq 2 "$_st2" "a slug shared with a live old-style run refuses"
@@ -5073,7 +5077,7 @@ test_lanes_conflicts_lock_without_start() {
     printf 'recheck:\n'; mf_conflicts 1
     printf 'S9\tS9-b\tS9\t-\t-\t\n' >> "$MF_ROWS"; printf 'other:\n'; mf_conflicts 1
   ) 2>&1)"
-  kill "$_cs_d"; wait "$_cs_d" 2>/dev/null
+  end_dummy "$_cs_d"
   assert_eq "recheck:
 other:
 story S9 is used by live run alpha ($_cs_p/.studio/reports/overnight-alpha-20261004-210000, pid $_cs_d) — stop it ('$BIN/studio-overnight' stop --run alpha) or pick another id
