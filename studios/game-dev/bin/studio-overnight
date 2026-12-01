@@ -1958,12 +1958,19 @@ wd_parent_ok() {
   [ -z "$_wd_pp" ] || [ "$_wd_pp" = "$WD_PP0" ]
 }
 # wd_check — returns while the parent is alive, or while the capped group is;
-# else drops LDIR/wpid when it names this watchdog and exits 0, signalling nothing.
+# else drops its pid files (wd_drop) and exits 0, signalling nothing.
 wd_check() {
   wd_parent_ok && return 0
   [ -z "${WD_GRP:-}" ] || ! kill -0 -"$WD_GRP" 2>/dev/null || return 0
-  [ -z "${LDIR:-}" ] || [ "$(cat "$LDIR/wpid" 2>/dev/null)" != "$WD_ME" ] || rm -f "$LDIR/wpid"
-  exit 0
+  wd_drop; exit 0
+}
+# wd_drop — an orphaned watchdog that is leaving removes LDIR/wpid when it names
+# this watchdog and LDIR/cpid when it names the capped group: no one else is
+# left to, and a stale file would later make a sweep signal a reused pid.
+wd_drop() {
+  [ -n "${LDIR:-}" ] || return 0
+  [ "$(cat "$LDIR/wpid" 2>/dev/null)" != "$WD_ME" ] || rm -f "$LDIR/wpid"
+  [ -z "${WD_GRP:-}" ] || [ "$(cat "$LDIR/cpid" 2>/dev/null)" != "$WD_GRP" ] || rm -f "$LDIR/cpid"
 }
 # wd_hook AT — the STUDIO_OVERNIGHT_WD_HOOK test seam (AT: start | deadline, in _wd_at).
 wd_hook() { [ -z "${STUDIO_OVERNIGHT_WD_HOOK:-}" ] || { _wd_at="$1"; eval "$STUDIO_OVERNIGHT_WD_HOOK"; }; }
@@ -2092,6 +2099,7 @@ run_unit() {
     sleep "$GRACE" & _sp=$!; wait "$_sp"
     wd_check
     kill -KILL -"$CPID" 2>/dev/null || { pkill -KILL -P "$CPID"; kill -KILL "$CPID"; }
+    wd_parent_ok || wd_drop   # an orphan that had to KILL leaves no stale pid files
   ) > /dev/null 2>&1 &
   WPID=$!
   [ -z "${STUDIO_OVERNIGHT_WPID_HOOK:-}" ] || eval "$STUDIO_OVERNIGHT_WPID_HOOK"
