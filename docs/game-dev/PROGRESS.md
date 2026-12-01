@@ -14,6 +14,13 @@ approval page in `artifacts/`.
 
 ## Log
 
+### 2026-11-30 — A design worktree that holds the story branch no longer blocks its lane (#110)
+
+- Incident (phoenix, OMEG-210 / KAN-1934): the story branch was made during design, in a design worktree, so that worktree had it checked out. Autopilot seeded the story as not started (`set branch -`). At run time the lane could not enter it: `studio-state worktree` exits 1 on branch `-`, and execute's fallback `git worktree add <path> <Branch>` is refused while another worktree has the branch. The kickoff had to remove the design worktree by hand. A non-goal of #108's spec. Spec `specs/2026-11-30-issue-sweep.md` §4.5, plan `plans/2026-11-30-autopilot-design-worktree.md`.
+- Change (autopilot skill, step 3): before `set branch -`, the seed checks `git worktree list --porcelain`; a row whose Branch is checked out in a worktree other than the run worktree is seeded by the half-done path with that Branch, whose step 1 uses that worktree as it is. The half-done path's stop now names the main checkout only.
+- Change (runner): the manifest preflight (`start` and `--dry-run`) refuses a story whose pointer branch is `-` while a live worktree has its Branch checked out, naming the worktree and the fix (`git worktree remove <path>` once it is clean and pushed, or re-seed it half-done). A prunable entry whose directory is gone holds nothing.
+- Tests: `test_lanes_ready_design_worktree` (lanes suite) and the autopilot contract's #110 lines.
+
 ### 2026-11-22 — Handing a run to Multica frees the planning session (#108)
 
 - Incident (phoenix, 2026-11-22): a run could not start until the planning session was quit, and a quit Remote Control session cannot be reopened away from the computer. Nothing in `studio-overnight`, the bridge, the wrappers or `claude-gd` looks at sessions. The wait came from two places: autopilot's phase 1 entered the run worktree and never left it, and step 5 had no Multica choice, so the session wrote each kickoff by hand. Since OMEG-200 (2026-11-16) those kickoffs carried a rule that the planning session be quit first, and the agent obeyed it: OMEG-203 waited about 12.5 h, OMEG-210 until the session was quit. The real worry is about worktrees, not sessions: a session that entered a worktree is still in it after `/clear`, so a reused session would put its next job's edits on `run/<slug>`. After `ExitWorktree` the next `/clear` starts in the main checkout, which harms nothing. Spec `specs/2026-11-22-multica-handoff-frees-the-session.md`, plan `plans/2026-11-22-multica-handoff-frees-the-session.md`.

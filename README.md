@@ -131,6 +131,9 @@ stories as parallel lanes of dependency chains:
   chains and launch lines; `--detach` preflights in the foreground, then starts
   the runner in its own session, free of the chat's `CLAUDE*`, `OMEGA_*` and
   `STUDIO_*` variables (watch it with `status`, end it with `stop`).
+  Both refuse a story seeded as not started (branch `-`) whose Branch another
+  worktree has checked out, such as a design worktree: its lane could not
+  enter it. `/omega:autopilot` seeds such a story half-done on that worktree.
 - `studio-overnight next` reads the manifest and the ledgers and prints the one
   next planning command for the stories not yet planned.
 - `studio-overnight check-id <id>` says whether a story id is free. Ledgers are
