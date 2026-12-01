@@ -155,6 +155,19 @@ stories as parallel lanes of dependency chains:
   timed-out gate) are never repaired. A gate repair that runs out of time
   writes `Stop: gate repair out of time — done …; left …`; the story holds,
   and `resume` goes back to the gate repair, not to a fresh finish.
+- Every `Stop:` a unit writes names a human-owned category:
+  `Stop: [taste|scope|perm|env|human] <reason>` (the fixed-text stops such as
+  `gate red — …` keep their text). "Flaky", "nondeterminism" and "can't find
+  the cause" are not stop reasons, and relaxing a check is never the fix.
+  Under a lane, a task unit's Stop that names no category gets a
+  debug-repair session first (`/game-dev:execute --debug-repair`,
+  `model_repair`, `superpowers:systematic-debugging`): it finds the root
+  cause, commits `fix(stop): …`, verifies the failing tests and ledgers
+  `Repair: stop — <cause>; <fix>`, and the task runs again. Up to
+  `overnight.stop_repairs` per story (default 1, range 0-3; 0 holds at once).
+  A repair that stops itself, makes no progress, times out or stalls holds the
+  story (`debug repair made no progress — after <reason>`, …); a repair's own
+  Stop is never repaired.
 - One gate lock per project (`.studio/gate.lock`): `studio-test`, `studio-run`,
   the merge command and the final gate take it, so only one test or gate run
   happens at a time across all lanes. With no config keys that is the whole

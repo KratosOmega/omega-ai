@@ -94,7 +94,10 @@ envelope, in this order:
   The `task_timeouts` bound's hold reads `timed out on T<n> (session_minutes N;
   <k> capped units) — checkpoint: <text>` (the label's checkpoint, else the head
   of the runner's fallback note); the `max_units_per_task` bound's hold reads
-  `no finish on T<n> after <k> units — checkpoint: <text>` (#114); a `no
+  `no finish on T<n> after <k> units — checkpoint: <text>` (#114); a failed
+  debug repair (#69) holds with `debug repair made no progress — after
+  <reason>`, `debug repair timed out (session_minutes N) — after <reason>` or
+  `debug repair stalled (…) — after <reason>`; a `no
   progress on <label>` hold may end with `— checkpoint: <text>` too. To detect an operator stop, read the
   `control` event (action `stop`) and the story's next terminal `story_state`.
 - A hold writes `story_state` held, then (unless resumed or ended first) one
