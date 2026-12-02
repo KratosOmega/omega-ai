@@ -22,6 +22,8 @@
 # Exit 0 on every path and print nothing to allow: a parse problem, a
 # missing detector or an unreadable config never blocks a call. No jq, no
 # python, no lib/.
+# Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
+unset LC_ALL; LC_COLLATE=C
 trap 'exit 0' EXIT
 det="$(dirname "$0")/../bin/godot-cmd.awk"
 [ -f "$det" ] || exit 0
