@@ -98,6 +98,12 @@ approval page in `artifacts/`.
     - `test_machine_mach_held_needs_an_ancestor`
     - additions to the leftover, dead-holder and nested-reservation tests
     - `STUDIO_GATE_MACH_HELD` in `test_lanes_models_and_env`
+- Review round 8 (last):
+  - The ancestor check retries an empty ppid read of a live pid, then trusts the variable, so fork pressure never un-nests a real child.
+  - An unremovable stale `heavy.windowed` fails a window open like an untakeable slot.
+  - Reclaim errors stay quiet.
+  - The header says a starved window can wait without bound (only a unit's deadline ends it).
+  - Tests: `test_machine_ancestor_check_survives_empty_ps` (a `ps` shim) and `test_machine_unremovable_window_marker_fails_open`; the starved-window test uses a 30 s bound.
 - Unchanged: the project lanes (main lane, short slot, `gate.wantx`); queueing a new run behind a live one (#115 item 3's second half, a non-goal); the installed copy (nothing is installed; the live runs keep the old gate until the operator reinstalls).
 
 ### 2026-11-30 — A whole suite that outgrew the gate cap runs as the project's sharded gate, or stops before it starts (#112)

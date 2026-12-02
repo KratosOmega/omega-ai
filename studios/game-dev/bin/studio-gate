@@ -57,8 +57,10 @@
 #   others back (one `gate: windowed: waited …` line) and keeps waiting. It
 #   also lets an older heavy or light waiter go first, by the invariant below
 #   (heavy.waiters/<pid>, `<since> <who> <class> <project>`, written while one
-#   waits; one `since` per wait). It takes every slot or none: a slot it cannot
-#   take is a named wait (`heavy/<i> … cannot be taken`), never a busy mutex.
+#   waits; one `since` per wait). It takes every slot or none: a slot (or a
+#   stale heavy.windowed) it cannot take, with no live holder, fails it open
+#   with one line (`gate: machine slot …/<name> cannot be taken …`), leaving
+#   heavy.open/<pid>; never a busy-mutex spin.
 # Ordering invariant (reviews 5-6): a windowed W waits only on an older waiter
 # that can make progress now. A shareable or short waiter that a live gate.wantx
 # of its own project shuts out (another caller's reservation, D5) cannot, and is
@@ -93,6 +95,11 @@
 # invariant), E6 and E8 enter windowed callers, E2 exclusive ones: no cycle
 # passes through E2. A starved window (past WANTW_MAX) drops its gate.wantx too:
 # its E2 edges go, and the scan may then wait on the waiters it had shut out.
+# No cycle is not no starvation: a starved window can wait without bound, at
+# the machine (overlapping heavy runs, a long light run) and at its project lane
+# once it holds no reservation. The run cap does not count waiting; a unit's
+# deadline ends it (the runner ends a unit's gates, waiting ones included), and
+# outside a unit only the caller does.
 # Checked: the same-project case (W skips the waiter its own reservation shuts
 # out), the two-project four-party case (each W skips the waiter the other's
 # reservation shuts out), a nested gate under a slot or window holder versus a
@@ -304,11 +311,21 @@ mach_holds() {
 }
 # is_ancestor PID — PID is an ancestor of this gate (a ppid walk from $$, at
 # most 64 steps): a holder named by a leaked variable or a reused pid is not.
+# An empty ppid read of a live pid (ps failing under fork pressure) is retried
+# 3 times; still empty, the variable is trusted (review 8: this rule only stops
+# over-admission, and an un-nested real child would wait on its own parent for
+# ever).
 is_ancestor() {
   _ia="$$"; _ii=0
   while [ "$_ii" -lt 64 ]; do
-    _ia="$(ps -o ppid= -p "$_ia" 2>/dev/null | tr -d ' ')"
-    case "$_ia" in ''|0|1) return 1 ;; esac
+    _ip="$_ia"; _ir=0
+    _ia="$(ps -o ppid= -p "$_ip" 2>/dev/null | tr -d ' ')"
+    while [ -z "$_ia" ] && [ "$_ir" -lt 3 ] && kill -0 "$_ip" 2>/dev/null; do
+      sleep 0.1; _ir=$((_ir + 1))
+      _ia="$(ps -o ppid= -p "$_ip" 2>/dev/null | tr -d ' ')"
+    done
+    if [ -z "$_ia" ]; then kill -0 "$_ip" 2>/dev/null && return 0; return 1; fi
+    case "$_ia" in 0|1) return 1 ;; esac
     [ "$_ia" != "$1" ] || return 0
     _ii=$((_ii + 1))
   done
@@ -463,13 +480,18 @@ slot_try() {
   _st_now="$(date +%s)"; _st_me="${SW_SINCE:-$_st_now}"
   for _sd in "$HEAVY"/*; do
     # A slot is always a dir: anything else there (a plain file) is reclaimed.
-    if [ ! -d "$_sd" ]; then { [ -e "$_sd" ] || [ -L "$_sd" ]; } && rm -f "$_sd"; continue; fi
+    if [ ! -d "$_sd" ]; then { [ -e "$_sd" ] || [ -L "$_sd" ]; } && rm -f "$_sd" 2>/dev/null; continue; fi
     case "${_sd##*/}" in *.gone.*) continue ;; esac
-    if mach_stale "$_sd"; then rm -rf "$_sd"; continue; fi
+    # Quiet: an unremovable stale slot is handled below, not printed every poll.
+    if mach_stale "$_sd"; then rm -rf "$_sd" 2>/dev/null; continue; fi
     [ -n "$_st_any" ] || _st_any="$_sd"
   done
+  _st_wun=0
   if [ -d "$WINMARK" ]; then
-    if mach_stale "$WINMARK"; then rm -rf "$WINMARK"
+    if mach_stale "$WINMARK"; then
+      rm -rf "$WINMARK" 2>/dev/null
+      # A stale marker that cannot be removed is no wait that ends (review 8).
+      [ ! -d "$WINMARK" ] || _st_wun=1
     elif [ "$(rd "$WINMARK" pid)" != "$$" ]; then _st_win="$WINMARK"; fi
   fi
   for _f in "$LIGHT"/*; do
@@ -520,8 +542,11 @@ slot_try() {
     windowed)
       if [ -z "$_st_any" ] && [ -z "$_st_win" ] && [ -z "$_st_lt" ] && [ -z "$_st_ww" ] && [ -z "$_st_ow" ]; then
         if ! mkdir "$WINMARK" 2>/dev/null; then
-          # Only a real probe says the dir cannot be written; else retry (busy).
+          # Only a real probe says the dir cannot be written; a stale marker that
+          # cannot be removed fails open like an untakeable slot (return 4);
+          # else retry (busy).
           mach_writable "$MACH" || { mmutex_drop; return 3; }
+          if [ "$_st_wun" = 1 ]; then SB_WHO="${WINMARK##*/}"; mmutex_drop; return 4; fi
           mmutex_drop; return 2
         else
           OWN_WIN=1
