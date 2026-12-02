@@ -25,8 +25,9 @@
 # <who> -- <segment>`), each segment cut and JSON-escaped by the detector,
 # so the output is always valid JSON.
 #
-# Exit 0 on every path and print nothing to allow: a parse problem, a
-# missing detector or an unreadable config never blocks a call. It reads all
+# Exit 0 on every path and print nothing to allow: a missing detector or an
+# unreadable config never blocks a call. A detector error is not an allow:
+# a text naming Godot or a guarded script is then refused (parse_fail). It reads all
 # of stdin before anything else. No jq, no
 # python, no lib/.
 #
@@ -36,7 +37,8 @@
 # xargs, find -exec, perl/python/node one-liners, caffeinate, arch or script,
 # env -S or -P, timeout --kill-after's own argument, variable indirection
 # (x=./merge.sh; $x), a symlink or copy of the script, or a cd through
-# CDPATH. The config is read with a flat sed: a gate_command or
+# CDPATH, or $'…' escapes that spell the name (only the $ is dropped). The
+# config is read with a flat sed: a gate_command or
 # merge_command value holding \" is not decoded, and fails open.
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
 unset LC_ALL; LC_COLLATE=C
@@ -109,7 +111,23 @@ cfg_script() {
 cfg_files
 cfg_script gate_command; G="$CS"
 M=""; [ -z "${STUDIO_UNIT_TAG:-}" ] || { cfg_script merge_command; M="$CS"; }
-out="$(printf '%s' "$input" | LC_ALL=C awk -v mode=json -v out=hook -v gs="$G" -v ms="$M" -v top="${_cf_t:-}" -v pwd="${PWD:-}" -f "$det" 2>/dev/null)" || exit 0
+# parse_fail — the detector failed (an awk error). That never means allow:
+# when the text, lowercased without quotes or backslashes, names Godot or a
+# guarded script's basename, refuse it; otherwise allow.
+parse_fail() {
+  _pf_n="$(printf '%s' "$input" | LC_ALL=C tr -d "'\"\\\\" | LC_ALL=C tr 'A-Z' 'a-z')"
+  _pf_hit=""
+  case "$_pf_n" in *godot*) _pf_hit=1 ;; esac
+  for _pf_s in ${M:+"$M"} ${G:+"$G"}; do
+    _pf_b="$(printf '%s' "${_pf_s##*/}" | LC_ALL=C tr 'A-Z' 'a-z')"
+    case "$_pf_n" in *"$_pf_b"*) _pf_hit=1 ;; esac
+  done
+  [ -n "$_pf_hit" ] || exit 0
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' \
+    "game-dev: the guard could not parse this command, and it names Godot or a guarded script (merge_command or gate_command), so it is refused. Split it into simpler commands."
+  exit 0
+}
+out="$(printf '%s' "$input" | LC_ALL=C awk -v mode=json -v out=hook -v gs="$G" -v ms="$M" -v top="${_cf_t:-}" -v pwd="${PWD:-}" -f "$det" 2>/dev/null)" || parse_fail
 [ -n "$out" ] || exit 0
 cls="$(printf '%s\n' "$out" | sed -n 1p)"
 seg="$(printf '%s\n' "$out" | sed -n 2p)"
