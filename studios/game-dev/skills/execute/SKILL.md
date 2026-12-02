@@ -169,7 +169,16 @@ is `STUDIO_STORY`:
   with "gate: " and contains "— stopped", without "gate: ">` (no such line:
   `ran past the gate cap`; the line names the cap, the load readings and,
   when the gate already ran it again under load, both durations; the gate
-  retries on its own, so never run it again yourself), then end the turn. A unit whose log stays silent for `idle_minutes`
+  retries on its own, so never run it again yourself), then end the turn.
+  A bare `studio-test` (no arguments) inside a unit may exit 124 without
+  starting: its line ends `— stopped before it started: set gate_covers_tests,
+  or run the suite in shards`, because the suite's learned median × 1.2 is
+  past the cap. It is the same Stop, quoting that line; a whole suite past the
+  cap fails the same way every time, so no subagent and no later unit runs it
+  again to try. When the project sets `gate_covers_tests`, a bare `studio-test`
+  runs the project's `gate_command` (`studio-setup gate`, its sharded suite)
+  instead: exit 0, 1 or 124 keep their meaning, and a red run names its log.
+  A unit whose log stays silent for `idle_minutes`
   outside a gate is ended and recorded `stalled`. Either way the runner
   ends any gate the unit leaves behind. §2 carries this rule into every subagent brief.
 - **Pass `timeout` only on gate-routed commands.**
@@ -429,7 +438,7 @@ The hook's `WRAP-UP` notice reaches subagents too: `tests/probes/deadline_notice
 Every implementer and fixer brief also carries: "commit each fix that passes its owning tests as it lands; never batch fixes to the end of the task; never push: the orchestrator pushes; run one test file with
 `studio-test --file <test file>`; never build a Godot or GUT command by
 hand; run a Godot script or import as `studio-gate godot -- <command>`; a gate-routed command
-that exits 124 is `Stop: gate timed out`; a targeted vitest runs as
+that exits 124 is `Stop: gate timed out`, never run again; a targeted vitest runs as
 `studio-vitest <file>…`, tsc as `studio-tsc` — each changes into the node dir and runs under the gate;
 never a `cd <node dir> &&` chain, never `sh -c` inside the gate; the whole suite runs only when `Verify:` includes `suite`".
 
@@ -780,6 +789,8 @@ A finish records operator messages at §0's recording point and commits them wit
      `ERROR:` in the run log);
    - `studio-setup gate` — exit 0 (it runs the project's `gate_command` under the
      gate lock; silent when unset). A non-zero exit is a red gate.
+     When `studio-test` printed `gate_covers_tests is set`, it already ran
+     `gate_command`: skip this line, and its green line counts for both.
 
    Exit 2 from `studio-test` or `studio-run`: stop and show the printed
    message — usually `GODOT_PATH` is unset; `studio-dispatch` also exits 2
@@ -974,7 +985,8 @@ runs exactly one unit, writes its state, commits, pushes, and ends the turn.
   - Never more than one.
 - **Check unit:** the work an adopted story arrived with (tasks 1..k) is checked as a whole
   before anything builds on it. It runs, in order:
-  1. `studio-test`, then `studio-setup gate`;
+  1. `studio-test`, then `studio-setup gate` (once: when `studio-test` printed
+     `gate_covers_tests is set`, it already ran `gate_command`, so skip `studio-setup gate`);
   2. a review with the final-review rubric (§5's reviewer brief) of the range in
      `studio-brief check <k>` against tasks 1..k;
   3. fixes in this unit, each committed `fix(check): <summary>` with
