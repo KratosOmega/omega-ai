@@ -248,3 +248,42 @@ handles a partial cache itself.
     killer;
   - that the nav failure is a load flake (one failure in three 4-shard runs, 0 in 5 alone);
   - the rig's cost in the running game and editor. The parse cost was measured in tests only.
+
+## Re-measure 2026-11-30 (#112)
+
+§1's trigger ("the finish gate grows past about 45 minutes") was met in November. These numbers
+come from issue #112 and from phoenix's `.studio/gate.times`, read on 2026-12-01 (read only; the
+machine is now the 12-core M6 Mac mini, and the cap is `min(60, session_minutes/2)` = 60 min at
+phoenix's `session_minutes` 180).
+
+| Who (rows) | Runs | Median | Range | Note |
+|---|---|---|---|---|
+| `studio-test`, one process, newest 50 passes | 50 | 1,847 s (31 min) | 1,724–2,973 s | mixes branches: KAN-1935 (median 1,748 s) and KAN-1934 (up to 2,973 s) |
+| `studio-test`, KAN-1934 story branch | 58 | 1,703 s | 1,628–2,973 s | grew 29 → 47–49 min over the story, as its tests landed (#112) |
+| `studio-test` stopped by the cap (rc 124) | 5 | — | 3,600 s each | KAN-1934 T79 and its retry (11-27), KAN-1940 finish (11-30 09:37Z), KAN-1951 finish (11-30 23:34Z), KAN-1961 finish (12-01 03:55Z) |
+| `gate` (`gate_command`, the sharded `.github/scripts/run-tests.sh`), passes | 27 | 2,294 s (38 min) | 1,365–3,041 s | two or more lanes live; KAN-1940's `GUT_SHARDS=6` run: 33,634 tests green |
+
+- **The one-process suite is past the cap on an idle machine.** KAN-1934's T79 merge of
+  `origin/main` brought in about 130 test files from two sibling stories, for an estimated
+  65–70 min. Its two whole-suite runs stopped at the cap at 98% done (`load 5.57→1.50`); the
+  finish stops of KAN-1940 (`load 1.44→1.62`) and KAN-1951 (`load 2.65→2.18`) were at low load
+  too. Load is not the cause, so the gate's retry under load correctly did not fire.
+- **The project-wide median hides it.** The learned median over the newest 50 passes is 31 min
+  (× 1.2 = 37 min, under 60), because sibling branches with smaller suites dominate the rows.
+  `gate.times` does not record a row's branch, so the early stop below would not have fired for
+  these four stops; it catches a project whose suite outgrew the cap everywhere.
+- **What was built (#112):**
+  - `gate_covers_tests` (project config): a bare `studio-test` runs the project's `gate_command`
+    (`studio-setup gate`) as one gate hold, exit codes 0/1/124. phoenix should set it (the
+    operator does, after the live runs end), since its sharded `run-tests.sh` covers GUT: the
+    finish gate then runs the suite once, in shards, in 23–51 min under concurrent load.
+  - Without it, a unit's bare `studio-test` stops before it starts (exit 124) when the learned
+    median × 1.2 is past the cap, with the line `set gate_covers_tests, or run the suite in
+    shards`; the execute skill makes it a Stop that is never re-run.
+  - The start warning `gate run cap: …` says whether `gate_covers_tests` is set.
+- **Next step: option 1, `studio-test` shards GUT itself** (§1's candidate: LPT over the last
+  JUnit per-file times, merged JUnit, one gate hold). §1's isolation blockers look fixed on
+  phoenix's side: it runs its own 6–8-shard gate green (`tools/gut_shard.py`). **Trigger:** a
+  project without a sharded `gate_command` reaches the early stop, or phoenix's `gate` median
+  × 1.2 passes the 60-min cap (today 38 min × 1.2 = 46 min). Re-measure then with §1's table
+  (serial vs 4 and 8 shards, peak RSS, shard-only failures over three runs).
