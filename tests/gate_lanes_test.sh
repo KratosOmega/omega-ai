@@ -1155,6 +1155,33 @@ test_machine_stuck_mutex_frees_the_lane() {
   kill "$_fp" 2>/dev/null; wait "$_fp" 2>/dev/null
   assert_eq 0 "$(lanes_done X)" "once the owner is gone the waiter runs"
 }
+# Round 3 (first come, first served): a waiter killed by a signal leaves its
+# heavy.waiters entry behind; a windowed caller prunes it (and a reused pid's)
+# instead of waiting on it forever.
+test_machine_killed_waiter_never_holds_a_window() {
+  lanes_repo kwa; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo kwb; PB="$LR"; lanes_heavy "$PB" 1
+  lanes_repo kwc; PC="$LR"
+  lanes_suite h "$PA"; lanes_wait_mark '^s h '
+  lanes_suite k "$PB"; lanes_wait_err k 'waiting for a machine slot'
+  _kp="$(cat "$TMP/pid.k")"
+  lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.waiters/$_kp"
+  kill -KILL "$_kp" 2>/dev/null
+  lanes_done k >/dev/null
+  assert_file "$STUDIO_MACHINE_DIR/heavy.waiters/$_kp" "a SIGKILLed waiter leaves its entry"
+  sleep 30 & _np=$!   # a live pid that is no studio-gate (a reused pid)
+  printf '1 studio-test /x\n' > "$STUDIO_MACHINE_DIR/heavy.waiters/$_np"
+  next_second
+  lanes_go W; lanes_win W "$PC"
+  lanes_wait_err W 'windowed: waiting'
+  lanes_go h
+  assert_eq 0 "$(lanes_done h)" "the holder exits 0"
+  assert_eq 0 "$(lanes_done W)" "the windowed run runs once the holder is done"
+  assert_not_contains "$TMP/err.W" 'waiting since before this run' "it never waited on the dead or reused-pid waiter"
+  assert_missing "$STUDIO_MACHINE_DIR/heavy.waiters/$_kp" "the killed waiter's entry is pruned"
+  assert_missing "$STUDIO_MACHINE_DIR/heavy.waiters/$_np" "the reused pid's entry is pruned"
+  kill "$_np" 2>/dev/null; wait "$_np" 2>/dev/null
+}
 
 TESTS_EXCLUSIVE="test_lanes_waiting_messages test_lanes_signal_after_command_keeps_rc \
   test_lanes_short_cap_reruns_in_main test_lanes_short_cap_under_run_cap_is_124 test_lanes_short_cap_term_ignorer \
@@ -1298,4 +1325,5 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_no_hold_and_wait test_machine_nested_grandchild test_machine_setup_budget_skips_the_wait \
   test_machine_dir_read_only_fails_open test_machine_want_first_come_first_served test_machine_windowed_waits_for_a_light_run \
   test_machine_nested_windowed_says_so \
-  test_machine_contention_never_fails_open test_machine_exclusive_keeps_reservation test_machine_stuck_mutex_frees_the_lane
+  test_machine_contention_never_fails_open test_machine_exclusive_keeps_reservation test_machine_stuck_mutex_frees_the_lane \
+  test_machine_killed_waiter_never_holds_a_window
