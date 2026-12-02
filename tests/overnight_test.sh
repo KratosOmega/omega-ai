@@ -733,7 +733,7 @@ test_single_plan_unit_lacks_suite_every() {
 }
 test_help_lists_new_keys() {
   sh "$RUNNER" --help > "$TMP/help2.txt" 2>&1
-  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
+  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "gate_covers_tests  *false  *true|false" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
     assert_contains "$TMP/help2.txt" "$w" "help lists $w"
   done
   # node_workers and node_dir are top-level keys (AC15): under the top-level note, not the overnight block.

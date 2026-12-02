@@ -498,6 +498,12 @@ Config: .studio/config.json "overnight" (defaults, ranges):
   worktree_setup_minutes 20  1-120    cap on one worktree_setup run
   gate_command         ""             command the finish gate runs after the tests
                                     (studio-setup gate); no backslash. Unset = none
+  gate_covers_tests    false true|false  gate_command runs the tests too (e.g. a sharded
+                                    run-tests.sh): a bare studio-test runs it instead of the
+                                    one-process suite (one gate hold; exit 0, 1 or 124).
+                                    true needs gate_command. Unset, a unit's bare studio-test
+                                    whose median x 1.2 is past the gate cap stops before it
+                                    starts (exit 124)
   retries              1     0-3      retries of an unchanged unit (an uncapped one: ended
                                     before its wrap-up time without finishing its task)
   task_timeouts        2     1-5      capped units of one task (killed at the session cap, or
@@ -809,6 +815,14 @@ preflight() {
   cfg_str merge_command '' '.*'
   cfg_nobs worktree_setup
   cfg_nobs gate_command
+  # #112: gate_covers_tests (true|false, bare or quoted): a bare studio-test runs gate_command.
+  GATE_COVERS_TESTS=false
+  case "$(cfg_raw gate_covers_tests)" in
+    ''|false|'"false"') ;;
+    true|'"true"') GATE_COVERS_TESTS=true
+      [ -n "${GATE_COMMAND:-}" ] || refuse "config gate_covers_tests is true but gate_command is empty: set gate_command to the command that runs the tests" ;;
+    *) refuse "config overnight.gate_covers_tests must be true or false, got $(cfg_raw gate_covers_tests)" ;;
+  esac
   cfg worktree_setup_minutes 20 1 120 int
   MERGE_BASENAME=""
   if [ -n "${MERGE_COMMAND:-}" ]; then
@@ -1111,7 +1125,9 @@ gate_room_check() {
     _gr_cn=$(( (_gr_m * 12 / 10 + 59) / 60 ))
     if [ "$_gr_cn" -le 60 ]; then _gr_fix="set overnight.session_minutes to at least $((_gr_cn * 2)) in .studio/config.json"
     else _gr_fix="the cap tops out at 60 min (session_minutes 120 or more): speed up or split the suite"; fi
-    say "warning: gate run cap: the slowest recent studio-test or gate run took $(( (_gr_m + 59) / 60 )) min; × 1.2 is past the gate run cap of $GATE_MIN min (min(60, session_minutes/2)) — $_gr_fix (studio-gate stops a run past the cap, exit 124)"
+    if [ "${GATE_COVERS_TESTS:-false}" = true ]; then _gr_cov="gate_covers_tests is set: a bare studio-test runs gate_command"
+    else _gr_cov="gate_covers_tests is not set: a bare studio-test runs the whole suite in one process"; fi
+    say "warning: gate run cap: the slowest recent studio-test or gate run took $(( (_gr_m + 59) / 60 )) min; × 1.2 is past the gate run cap of $GATE_MIN min (min(60, session_minutes/2)) — $_gr_fix (studio-gate stops a run past the cap, exit 124); $_gr_cov"
   fi
   _gr_s=$(( ${_gr_t:-0} + ${_gr_g:-0} ))
   [ "$_gr_s" -gt 0 ] 2>/dev/null || return 0
