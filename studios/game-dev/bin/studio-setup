@@ -154,8 +154,21 @@ timed_gate() {
   if [ -d "$STATE_ROOT/.studio" ] && ! { [ -n "${STUDIO_GATE_HELD:-}" ] \
        && [ "$(cat "$STATE_ROOT/.studio/gate.lock/pid" 2>/dev/null)" = "$STUDIO_GATE_HELD" ] \
        && kill -0 "$STUDIO_GATE_HELD" 2>/dev/null; }; then
+    # Started: the marker holds our nonce, or the gate process, once seen as a
+    # studio-gate, has exec'd into the command (re-entry under a short-lane
+    # parent: its args no longer name studio-gate, and its marker may already
+    # have been swept as a non-gate's). Before it is first seen as a gate the
+    # fork may still show this script's own args, which prove nothing.
+    _tg_seen=0
     while kill -0 "$_tg" 2>/dev/null \
-          && [ "$(cat "$STATE_ROOT/.studio/gate.run.$_tg" 2>/dev/null)" != "$_tg_nonce" ]; do sleep "$SETUP_POLL"; done
+          && [ "$(cat "$STATE_ROOT/.studio/gate.run.$_tg" 2>/dev/null)" != "$_tg_nonce" ]; do
+      case " $(ps -o args= -p "$_tg" 2>/dev/null) " in
+        *"/studio-gate "*|*" studio-gate "*) _tg_seen=1 ;;
+        '  ') ;;
+        *) [ "$_tg_seen" = 0 ] || break ;;
+      esac
+      sleep "$SETUP_POLL"
+    done
   fi
   _t0=$(date +%s); _to=0
   while kill -0 "$_tg" 2>/dev/null; do

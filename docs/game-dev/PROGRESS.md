@@ -76,6 +76,15 @@ approval page in `artifacts/`.
     - `test_machine_long_waiter_not_overtaken`
     - `test_machine_one_since_per_wait` (a `date` shim that moves a second on every call)
     - `test_machine_own_leftovers_and_untakeable_slot`
+- Review round 6, two gaps in the round-5 argument:
+  - An exclusive caller's `gate.wantx` was removed at admission. It now stands until the caller holds its machine entry, so a windowed run's scan sees its own reservation and skips the waiter it shuts out (the same-project and four-party deadlocks).
+  - A nested gate now ignores reservations: its parent holds what the reservation's owner waits for. The header gains the holder-to-nested-gate edge.
+  - Between windowed callers the want wait has no time bound.
+  - A plain file at `heavy/<i>` is reclaimed. A slot that truly cannot be taken fails open with one line naming it. The window marker's write is checked.
+  - `who` is one token in one-line entries.
+  - studio-setup's timer also starts when its gate re-enters by exec under a short-lane parent.
+  - The header's first-come claim is narrowed to registered waiters.
+  - Tests: `test_machine_nested_gate_ignores_reservation`; the first-come tests are deterministic (a slower older poller, both registered before release); the leftover check runs before any wait; a plain-file slot is reclaimed.
 - Unchanged: the project lanes (main lane, short slot, `gate.wantx`); queueing a new run behind a live one (#115 item 3's second half, a non-goal); the installed copy (nothing is installed; the live runs keep the old gate until the operator reinstalls).
 
 ### 2026-11-30 — A whole suite that outgrew the gate cap runs as the project's sharded gate, or stops before it starts (#112)
