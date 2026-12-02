@@ -50,6 +50,20 @@ approval page in `artifacts/`.
   - `status` shows each gate waiting for a machine slot.
   - Tests: `test_machine_contention_never_fails_open`, `test_machine_exclusive_keeps_reservation`, `test_machine_stuck_mutex_frees_the_lane`, additions to `test_machine_dead_holder_reclaimed`, `test_machine_dir_read_only_fails_open` and `test_machine_two_projects_share_one_slot` (gate_lanes), and the waiter's gate line in `test_lanes_status_gate_wait` (overnight_lanes).
   - Known gap, pre-existing: a `studio-setup` run under a short-lane parent gate gets no run marker (the nested gate execs without one), so its timer, as before #115, does not start until the command ends.
+- Review round 4:
+  - A windowed run lets earlier heavy and light waiters go first, through a machine-wide `heavy.waiters/<pid>` registry: first come, first served in both directions.
+  - It skips waiters of its own project, which its own reservation may shut out of the lane (a deadlock otherwise); the lane and D5 order those. `WANTW_MAX` bounds it too.
+  - One `since` per wait: the want and the waiter entries use the value slot_try compared.
+  - A waiter whose first try hit a busy mutex is registered too.
+  - A windowed run takes every slot or none.
+  - studio-setup's timer keys off a nonce the gate writes into its run marker, instead of removing a marker after the fork.
+  - At start a gate drops its own pid's leftover machine entries.
+  - Tests:
+    - `test_machine_windowed_and_older_waiter_same_project`
+    - `test_machine_killed_waiter_never_holds_a_window`
+    - the since check in `test_machine_windowed_takes_every_slot`
+    - the registration check in `test_machine_stuck_mutex_frees_the_lane`
+    - the bounded-want, stuck-mutex, setup-budget and contention tests now outlast a loaded machine: a 120 s holder, a 20 s bound, a 10 s budget, and tags that differ in more than case.
 - Unchanged: the project lanes (main lane, short slot, `gate.wantx`); queueing a new run behind a live one (#115 item 3's second half, a non-goal); the installed copy (nothing is installed; the live runs keep the old gate until the operator reinstalls).
 
 ### 2026-11-30 — A whole suite that outgrew the gate cap runs as the project's sharded gate, or stops before it starts (#112)

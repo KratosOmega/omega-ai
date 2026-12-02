@@ -55,8 +55,10 @@
 #   `since` (and a later windowed caller), for at most
 #   STUDIO_GATE_WANTW_MAX_SECONDS (default 900); past that it stops holding
 #   others back (one `gate: windowed: waited …` line) and keeps waiting. It
-#   also lets every heavy or light waiter that began to wait before it go first
-#   (heavy.waiters/<pid>, `<since> <who> <project>`, written while one waits).
+#   also lets every heavy or light waiter of another project that began to wait
+#   before it go first (heavy.waiters/<pid>, `<since> <who> <project>`, written
+#   while one waits; one `since` per wait; within its own project the lane and
+#   gate.wantx order them; WANTW_MAX bounds it too). It takes every slot or none.
 # Every mode waits while another live run holds heavy.windowed. No hold-and-wait:
 # a caller whose machine entry is blocked gives its project lane back and queues
 # again (its slotwait entry, `since` and want keep its place; an exclusive
@@ -73,8 +75,10 @@
 # `gate: waiting for a machine slot — <who> in <project> (pid <p>[, windowed[,
 # waiting]])` (light: `gate: waiting for a windowed run — …`; windowed: `gate:
 # windowed: waiting for every machine slot — …`), again every 60 s. The command
-# starts with both held; .studio/gate.run.<pid> marks that start (studio-setup's
-# timer keys off it), and the run cap's timer starts there; the row's wait counts
+# starts with both held; .studio/gate.run.<pid> marks that start, holding the
+# launcher's STUDIO_GATE_RUN_NONCE (studio-setup's timer keys off it; a gate drops
+# its own pid's leftover machine entries and markers at start), and the run cap's
+# timer starts there; the row's wait counts
 # both waits. A machine dir that cannot be created or written (the mutex link,
 # a slot, the marker or a light entry; decided by a real write probe, never by a
 # link or dir another gate's release made vanish): one line, and the run goes on without a
@@ -205,8 +209,9 @@ if [ -n "${STUDIO_GATE_HELD:-}" ] && alive "$STUDIO_GATE_HELD" \
 fi
 # Run markers a SIGKILLed gate left (unit_reap can KILL one) are dropped: a
 # reused pid would otherwise start studio-setup's budget at once. Our own pid's
-# leftover goes too: this gate has started nothing yet.
-rm -f "$RUNMARK"
+# leftover goes too: this gate has started nothing yet; so do the machine entries
+# a SIGKILLed gate with our reused pid left (review 4): they are not ours.
+rm -f "$RUNMARK" "$WAITERS/$$" "$LIGHT/$$" "$WANTW/$$"
 for _rm in "$ROOT"/.studio/gate.run.*; do
   [ -f "$_rm" ] || continue
   live_gate "${_rm##*.}" || rm -f "$_rm"
@@ -251,7 +256,7 @@ fi
 # Wait bookkeeping across requeues (no hold-and-wait, below): SW_SINCE, when this
 # attempt first found the machine blocked; SW_N its blocked polls; SW_SAID, the
 # want's bound line printed.
-SW_SINCE=""; SW_N=0; SW_SAID=0; MX_STUCK=0
+SW_SINCE=""; SW_N=0; SW_SAID=0; MX_STUCK=0; SW_REG=0
 PHYS=""
 if [ "$CLS" = short ]; then
   MODE=any
@@ -405,9 +410,16 @@ slot_try() {
       [ -f "$_f" ] || continue
       _p="${_f##*/}"; [ "$_p" != "$$" ] || continue
       if ! live_gate "$_p"; then rm -f "$_f"; continue; fi
-      _st_s="$(cut -d' ' -f1 "$_f" 2>/dev/null)"
+      _st_l="$(cat "$_f" 2>/dev/null)"
+      _st_s="${_st_l%% *}"
       case "$_st_s" in ''|*[!0-9]*) continue ;; esac
       [ "$_st_s" -lt "$_st_me" ] || continue
+      # Not a waiter of this project: within one project the lane and its
+      # reservation (gate.wantx, D5) order runs, and that waiter may be shut out
+      # of the lane by our own reservation (review 4: a deadlock).
+      [ "${_st_l#* * }" != "$ROOT" ] || continue
+      # The safety net, as for a want: an entry older than WANTW_MAX holds no one back.
+      [ $((_st_now - _st_s)) -lt "$WANTW_MAX" ] || continue
       [ -n "$_st_ow" ] || _st_ow="$_f"
     done
   fi
@@ -420,7 +432,17 @@ slot_try() {
           mmutex_drop; return 2
         else
           mach_entry "$WINMARK"; OWN_WIN=1
-          _i=0; while [ "$_i" -lt "$HEAVY_N" ]; do slot_mk "$_i"; _i=$((_i + 1)); done
+          # Every slot, or none: a slot it cannot take (a dir that came back, or a
+          # write that failed) gives back what it took and the try is retried, so
+          # a window never runs beside a heavy slot (review 4, 5c).
+          _i=0; while [ "$_i" -lt "$HEAVY_N" ]; do
+            if ! slot_mk "$_i"; then
+              slot_release
+              mach_writable "$HEAVY" || { mmutex_drop; return 3; }
+              mmutex_drop; return 2
+            fi
+            _i=$((_i + 1))
+          done
           rm -f "$WANTW/$$"; mmutex_drop; return 0
         fi
       fi
@@ -521,24 +543,31 @@ mach_enter() {
     if [ "$_me_busy" -ge "$_me_lim" ]; then _me_mx=1; MX_STUCK=1; break; fi
     sleep "$GATE_POLL"
   done
+  # One `since` per wait (review 4): the one slot_try compared and wrote into the
+  # want (_st_me), not a later clock read, else the want and the waiter entries
+  # disagree by a second and two waiters can each yield to the other.
+  if [ -z "$SW_SINCE" ]; then
+    if [ "$_me_mx" = 0 ] && [ -n "${_st_me:-}" ]; then SW_SINCE="$_st_me"; else SW_SINCE="$(date +%s)"; fi
+  fi
+  # Registered once per wait, whatever path got here (a first try that hit the
+  # busy mutex included): the slotwait entry (status, gate_wait_of) and, for a
+  # heavy or light waiter, its place in the machine-wide line (heavy.waiters: a
+  # windowed caller that began to wait later lets it go first).
+  if [ "$SW_REG" = 0 ]; then
+    SW_REG=1
+    # The shared dir is never removed, so a concurrent writer never loses it.
+    mkdir -p "$SLOTWAIT" 2>/dev/null && ( printf '%s %s %s\n' "$SW_SINCE" "$WHO" "${TAG:--}" > "$SLOTWAIT/$$" ) 2>/dev/null
+    if [ "$MMODE" != windowed ]; then
+      mkdir -p "$WAITERS" 2>/dev/null && ( printf '%s %s %s\n' "$SW_SINCE" "$WHO" "$ROOT" > "$WAITERS/$$" ) 2>/dev/null
+    fi
+  fi
   if [ "$_me_mx" = 1 ]; then
-    [ -n "$SW_SINCE" ] || SW_SINCE="$(date +%s)"
     if [ $((SW_N % (60 * GATE_TPS))) -eq 0 ]; then
       printf "gate: waiting for the machine's mutex (pid %s) — the project lane is free meanwhile\n" \
         "$(readlink "$MMUTEX" 2>/dev/null || echo '?')" >&2
     fi
     SW_N=$((SW_N + 1))
     return 1
-  fi
-  if [ -z "$SW_SINCE" ]; then
-    SW_SINCE="$(date +%s)"
-    # The shared dir is never removed, so a concurrent writer never loses it.
-    mkdir -p "$SLOTWAIT" 2>/dev/null && ( printf '%s %s %s\n' "$SW_SINCE" "$WHO" "${TAG:--}" > "$SLOTWAIT/$$" ) 2>/dev/null
-    # A heavy or light waiter's place in the machine-wide line: a windowed caller
-    # that began to wait later lets it go first (slot_try).
-    if [ "$MMODE" != windowed ]; then
-      mkdir -p "$WAITERS" 2>/dev/null && ( printf '%s %s %s\n' "$SW_SINCE" "$WHO" "$ROOT" > "$WAITERS/$$" ) 2>/dev/null
-    fi
   fi
   if [ $((SW_N % (60 * GATE_TPS))) -eq 0 ]; then
     case "$MMODE" in
@@ -798,7 +827,9 @@ run_once() {
   # grandchild gate in a third project is nested too).
   _mh="${NESTED_BY:-${STUDIO_GATE_MACH_HELD:-}}"
   [ -z "$OWN_SLOTS" ] && [ "$OWN_WIN" = 0 ] && [ "$OWN_LIGHT" = 0 ] || _mh="$$"
-  : 2>/dev/null > "$RUNMARK"
+  # The marker holds the launcher's nonce (STUDIO_GATE_RUN_NONCE, studio-setup's),
+  # so a launcher never mistakes a reused pid's leftover for this start.
+  ( printf '%s\n' "${STUDIO_GATE_RUN_NONCE:-}" > "$RUNMARK" ) 2>/dev/null
   if [ "$LANE" = short ]; then
     STUDIO_GATE_MACH_HELD="$_mh" STUDIO_GATE_HELD="$$" STUDIO_GATE_LANE=short STUDIO_GATE_DEMOTE="$DEMOTE" nice -n 10 "$@" &
   else
@@ -961,7 +992,7 @@ row_lane() {
 # from the first evaluated poll (I1). After 60 s of busy polls only (a stuck
 # mutex owner) the line is printed anyway, naming the main lock's holder.
 while :; do
-  T_REQ="$(date +%s)"; waited=0; SAID=0; EVALD=0; SW_SINCE=""; SW_N=0; SW_SAID=0; MX_STUCK=0
+  T_REQ="$(date +%s)"; waited=0; SAID=0; EVALD=0; SW_SINCE=""; SW_N=0; SW_SAID=0; MX_STUCK=0; SW_REG=0
   [ -z "$LOAD_WAIT" ] || load_wait
   BLK_WHO=""; BLK_PID=""; BLK_NOTE=""; BLK_STUCK=""; REASON=""
   # The project lane, then the machine (#115); a machine that is blocked gives
