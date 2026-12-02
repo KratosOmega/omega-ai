@@ -54,7 +54,9 @@
 #   holds back only a heavy or light caller whose own wait began at or after its
 #   `since` (and a later windowed caller), for at most
 #   STUDIO_GATE_WANTW_MAX_SECONDS (default 900); past that it stops holding
-#   others back (one `gate: windowed: waited …` line) and keeps waiting.
+#   others back (one `gate: windowed: waited …` line) and keeps waiting. It
+#   also lets every heavy or light waiter that began to wait before it go first
+#   (heavy.waiters/<pid>, `<since> <who> <project>`, written while one waits).
 # Every mode waits while another live run holds heavy.windowed. No hold-and-wait:
 # a caller whose machine entry is blocked gives its project lane back and queues
 # again (its slotwait entry, `since` and want keep its place; an exclusive
@@ -163,7 +165,7 @@ WANTX="$ROOT/.studio/gate.wantx"
 DEMOTE="$ROOT/.studio/gate.short.demote.$$"
 MACH="${STUDIO_MACHINE_DIR:-${HOME:-}/.claude-gamedev/state/machine}"
 HEAVY="$MACH/heavy"; WANTW="$MACH/heavy.wantw"; MMUTEX="$MACH/heavy.mutex"
-LIGHT="$MACH/heavy.light"; WINMARK="$MACH/heavy.windowed"
+LIGHT="$MACH/heavy.light"; WINMARK="$MACH/heavy.windowed"; WAITERS="$MACH/heavy.waiters"
 SLOTWAIT="$ROOT/.studio/gate.slotwait"
 # RUNMARK: written when the command starts (both locks held), removed on exit:
 # studio-setup's timed_gate starts its budget at it, never during a wait.
@@ -394,9 +396,24 @@ slot_try() {
     else [ "$_st_s" -le "$_st_me" ] || continue; fi
     [ -n "$_st_ww" ] || _st_ww="$_p"
   done
+  # First come, first served the other way too: a windowed caller waits for a
+  # heavy or light waiter anywhere on the machine that began to wait before it
+  # (heavy.waiters/<pid>: `<since> <who> <project>`, written while blocked).
+  _st_ow=""
+  if [ "$MMODE" = windowed ]; then
+    for _f in "$WAITERS"/*; do
+      [ -f "$_f" ] || continue
+      _p="${_f##*/}"; [ "$_p" != "$$" ] || continue
+      if ! live_gate "$_p"; then rm -f "$_f"; continue; fi
+      _st_s="$(cut -d' ' -f1 "$_f" 2>/dev/null)"
+      case "$_st_s" in ''|*[!0-9]*) continue ;; esac
+      [ "$_st_s" -lt "$_st_me" ] || continue
+      [ -n "$_st_ow" ] || _st_ow="$_f"
+    done
+  fi
   case "$MMODE" in
     windowed)
-      if [ -z "$_st_any" ] && [ -z "$_st_win" ] && [ -z "$_st_lt" ] && [ -z "$_st_ww" ]; then
+      if [ -z "$_st_any" ] && [ -z "$_st_win" ] && [ -z "$_st_lt" ] && [ -z "$_st_ww" ] && [ -z "$_st_ow" ]; then
         if ! mkdir "$WINMARK" 2>/dev/null; then
           # Only a real probe says the dir cannot be written; else retry (busy).
           mach_writable "$MACH" || { mmutex_drop; return 3; }
@@ -442,6 +459,9 @@ slot_try() {
   elif [ -n "$_st_lt" ]; then
     _l="$(cat "$_st_lt" 2>/dev/null)"; SB_PID="${_st_lt##*/}"
     SB_WHO="$(printf '%s\n' "$_l" | cut -d' ' -f2)"; SB_PROJ="$(printf '%s\n' "$_l" | cut -d' ' -f3-)"
+  elif [ -n "$_st_ow" ]; then
+    _l="$(cat "$_st_ow" 2>/dev/null)"; SB_PID="${_st_ow##*/}"; SB_NOTE=", waiting since before this run"
+    SB_WHO="$(printf '%s\n' "$_l" | cut -d' ' -f2)"; SB_PROJ="$(printf '%s\n' "$_l" | cut -d' ' -f3-)"
   fi
   mmutex_drop; return 1
 }
@@ -464,7 +484,7 @@ slot_release() {
 mach_open() {
   printf 'gate: machine dir %s cannot be %s — running without a machine slot\n' "$MACH" "$1" >&2
   # A want left behind would hold every new run back for WANTW_MAX.
-  MACH_ON=0; rm -f "$SLOTWAIT/$$" "$WANTW/$$"
+  MACH_ON=0; rm -f "$SLOTWAIT/$$" "$WANTW/$$" "$WAITERS/$$"
 }
 # mach_enter — once the project lane is ours (either lane): one try to enter the
 # machine. 0: entered, or not needed (nested, fail open). 1: blocked, and the
@@ -493,7 +513,7 @@ mach_enter() {
   while :; do
     slot_try; _me_r=$?
     case "$_me_r" in
-      0) MX_STUCK=0; rm -f "$SLOTWAIT/$$"; return 0 ;;
+      0) MX_STUCK=0; rm -f "$SLOTWAIT/$$" "$WAITERS/$$"; return 0 ;;
       3) mach_open written; return 0 ;;
       1) MX_STUCK=0; break ;;
     esac
@@ -514,6 +534,11 @@ mach_enter() {
     SW_SINCE="$(date +%s)"
     # The shared dir is never removed, so a concurrent writer never loses it.
     mkdir -p "$SLOTWAIT" 2>/dev/null && ( printf '%s %s %s\n' "$SW_SINCE" "$WHO" "${TAG:--}" > "$SLOTWAIT/$$" ) 2>/dev/null
+    # A heavy or light waiter's place in the machine-wide line: a windowed caller
+    # that began to wait later lets it go first (slot_try).
+    if [ "$MMODE" != windowed ]; then
+      mkdir -p "$WAITERS" 2>/dev/null && ( printf '%s %s %s\n' "$SW_SINCE" "$WHO" "$ROOT" > "$WAITERS/$$" ) 2>/dev/null
+    fi
   fi
   if [ $((SW_N % (60 * GATE_TPS))) -eq 0 ]; then
     case "$MMODE" in
@@ -611,7 +636,7 @@ lane_release() {
   OWNED=0; OWN_DIR=""
 }
 release() {
-  lane_release; rm -f "$WANTX/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK"
+  lane_release; rm -f "$WANTX/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK" "$WAITERS/$$"
   if [ -n "$REG" ]; then rm -f "$REG/$$"; rmdir "$REG" 2>/dev/null; fi
 }
 

@@ -1094,23 +1094,30 @@ test_machine_nested_windowed_says_so() {
 # 1: under contention for the machine mutex (0.1 s polls, many waiters) no gate
 # reads a vanished link or slot dir as "cannot be written" and fails open.
 test_machine_contention_never_fails_open() {
+  # Every repo first: under load their setup can outlast a stub's 30 s hold. The
+  # holder holds on its own file for up to 120 s. Tags differ in more than case
+  # (macOS: err.w1 and err.W1 are one file).
   lanes_repo cta; PA="$LR"; lanes_heavy "$PA" 1
-  lanes_suite h "$PA"; lanes_wait_mark '^s h '
-  for _k in 1 2 3 4 5 6; do
-    lanes_repo "ct$_k"; lanes_heavy "$LR" 1; lanes_go "w$_k"; lanes_suite "w$_k" "$LR"
-  done
-  lanes_repo ctw1; lanes_go W1; lanes_win W1 "$LR"
-  lanes_repo ctw2; lanes_go W2; lanes_win W2 "$LR"
+  for _k in 1 2 3 4 5 6; do lanes_repo "ct$_k"; lanes_heavy "$LR" 1; done
+  lanes_repo ctv1; lanes_repo ctv2
+  lanes_bg h "$PA" -- sh "$LANES_GATE" hold -- sh -c '
+    printf "s h\n" >> "$LANES_MARKS"
+    i=0; while [ ! -f "$1" ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
+    printf "e h\n" >> "$LANES_MARKS"' sh "$LANES_HOLD_DIR/hold-h"
+  lanes_wait_mark '^s h'
+  for _k in 1 2 3 4 5 6; do lanes_go "w$_k"; lanes_suite "w$_k" "$TMP/ct$_k"; done
+  lanes_go v1; lanes_win v1 "$TMP/ctv1"
+  lanes_go v2; lanes_win v2 "$TMP/ctv2"
   for _k in 1 2 3 4 5 6; do lanes_wait_err "w$_k" 'waiting for a machine slot'; done
-  lanes_wait_err W1 'windowed: waiting'; lanes_wait_err W2 'windowed: waiting'
+  lanes_wait_err v1 'windowed: waiting'; lanes_wait_err v2 'windowed: waiting'
   next_second; next_second   # let them contend for the mutex for a while
   assert_eq 0 "$(awk '$1 == "s" && $2 != "h" { n++ } END { print n + 0 }' "$LANES_MARKS")" "nobody ran inside the holder's run"
-  lanes_go h
-  for _t in h w1 w2 w3 w4 w5 w6 W1 W2; do assert_eq 0 "$(lanes_done "$_t")" "$_t exits 0"; done
+  : > "$LANES_HOLD_DIR/hold-h"
+  for _t in h w1 w2 w3 w4 w5 w6 v1 v2; do assert_eq 0 "$(lanes_done "$_t")" "$_t exits 0"; done
   _open=0; _over=0
-  for _t in w1 w2 w3 w4 w5 w6 W1 W2; do
+  for _t in w1 w2 w3 w4 w5 w6 v1 v2; do
     ! grep -q 'cannot be written' "$TMP/err.$_t" || _open=$((_open + 1))
-    for _u in h w1 w2 w3 w4 w5 w6 W1 W2; do
+    for _u in h w1 w2 w3 w4 w5 w6 v1 v2; do
       [ "$_t" = "$_u" ] || [ "$(lanes_overlap "$_t" "$_u")" = no ] || _over=$((_over + 1))
     done
   done
