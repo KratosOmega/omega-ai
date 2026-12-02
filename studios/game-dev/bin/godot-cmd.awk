@@ -21,7 +21,7 @@
 # >& <& &> &>> (as in 2>&1) are redirections, not separators. A simple
 # command is a Godot invocation when its first word (quotes removed; after
 # NAME=value assignments, the keywords ! { if then else elif do while until,
-# and the wrappers env, exec, command, time, nohup, nice, timeout/gtimeout
+# and the wrappers env, exec, sudo (with -u/-g and the like), command, time, nohup, nice, timeout/gtimeout
 # <n>) has a basename starting "godot" in any case, or is $GODOT, $GODOT_PATH
 # or $GODOT_BIN (braces allowed). Its verdict:
 #   b  a word names gut_cmdln (a hand-built GUT run);
@@ -220,9 +220,11 @@ function tick_end(s, from,   n, k, c) {
 }
 # normalize CMD — CMD lowercased, with backslash-newlines, the $ of $'…' and
 # $"…", quotes and backslashes removed: the words as the shell runs them.
+# pipetext — the current pipeline's text (PSTART to CURK), its # comments
+# dropped, normalized: what a pipe into a shell may feed it.
 # prefilter CMD — 1 when CMD may hold a Godot run or a run of gs or ms.
 function normalize(cmd,   t) {
-  t = nocomment(cmd); gsub(/\\\n/, "", t); gsub(/\$\047/, "\047", t); gsub(/\$"/, "\"", t); gsub(/[\047"\\]/, "", t)
+  t = cmd; gsub(/\\\n/, "", t); gsub(/\$\047/, "\047", t); gsub(/\$"/, "\"", t); gsub(/[\047"\\]/, "", t)
   return tolower(t)
 }
 # nocomment CMD — CMD without its # comments: a # at a word start, outside
@@ -245,6 +247,7 @@ function nocomment(cmd,   o, k, n, c, q, p) {
   }
   return o
 }
+function pipetext() { return normalize(nocomment(substr(CMD, PSTART, CURK - PSTART))) }
 function prefilter(cmd,   t) {
   t = normalize(cmd)
   return t ~ /godot/ || ((MB != "" || GB != "") && t ~ /[*?[]/) || (MB != "" && index(t, tolower(bn(MB)))) || (GB != "" && index(t, tolower(bn(GB))))
@@ -375,9 +378,9 @@ function close_run(s, from, r,   n, k, m) {
 function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh, body) {
   CMD = cmd; CLN = ln; CCOL = col; CSRC = (src == "" ? cmd : src)
   n = length(cmd); q = ""; cur = ""; inw = 0; nw = 0; nh = 0; NH = 0; PREVSEP = ""
-  if (mode == "json") CMDN = normalize(cmd)
+  PSTART = 1
   for (k = 1; k <= n; k++) {
-    c = substr(cmd, k, 1)
+    c = substr(cmd, k, 1); CURK = k
     # md: \ + newline is a line continuation (a joined fenced command).
     if (mode == "md" && q == "" && c == "\\" && substr(cmd, k + 1, 1) == "\n") { k++; continue }
     if (mode == "md" && q == "" && c == "\\" && substr(cmd, k + 1, 2) == "\r\n") { k += 2; continue }
@@ -441,8 +444,11 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh, body) {
         }
       }
       if (HDSH) enqueue(body)
-      HDSH = 0; nh = 0; NH = 0; continue
+      HDSH = 0; nh = 0; NH = 0; PSTART = k + 1; continue
     }
+    # json: a < or > (or &>) ends the word before it, unless that word is a
+    # file-descriptor number (2>&1): ./merge.sh>log runs ./merge.sh.
+    if (mode == "json" && inw && cur !~ /^[0-9]*$/ && (c == "<" || c == ">" || (c == "&" && substr(cmd, k + 1, 1) == ">"))) flush()
     # #66: >& <& &> &>> are redirections (2>&1), part of the word.
     if (c == "&" && (substr(cmd, k - 1, 1) == ">" || substr(cmd, k - 1, 1) == "<" || substr(cmd, k + 1, 1) == ">")) {
       if (!inw) ws_ = k; cur = cur c; inw = 1; we_ = k; continue
@@ -457,7 +463,7 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh, body) {
     if (!inw) ws_ = k
     cur = cur c; inw = 1; we_ = k
   }
-  endcmd("end")
+  CURK = n + 1; endcmd("end")
 }
 function flush() { if (inw) { nw++; w[nw] = cur; wsp[nw] = ws_; wep[nw] = we_ }; cur = ""; inw = 0 }
 # endcmd SEP — end the simple command at separator SEP (&& || | ( ) or end
@@ -469,7 +475,11 @@ function endcmd(sep) {
   else if (mode == "json" && sep == "end" && (PREVSEP == "&&" || PREVSEP == "||" || PREVSEP == "|")) return
   nw = 0
   # A ( right after | is still fed by the pipe: | carries into the subshell.
-  if (mode == "json") { link(sep); if (!(sep == "(" && PREVSEP == "|")) PREVSEP = sep }
+  if (mode == "json") {
+    link(sep)
+    if (sep != "|" && !(sep == "(" && PREVSEP == "|")) PSTART = CURK + 1
+    if (!(sep == "(" && PREVSEP == "|")) PREVSEP = sep
+  }
 }
 # link SEP — the cwd sets after separator SEP. && keeps CUR; || and | fall
 # back to OUTER (an earlier command, a cd among them, may have failed or ran
@@ -500,6 +510,7 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, r) {
       if (t ~ /(^|[^A-Za-z0-9_])(cd|pushd|popd)([^A-Za-z0-9_]|$)/) { CUR = sadd(CUR, "?"); OUTER = sadd(OUTER, "?") }
       enqueue(t); return
     }
+    if (b == "sudo") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "--") { i++; break }; if (w[i] ~ /^-[ugCphrtUD]$/) i++; i++ }; continue }
     if (b == "command" || b == "builtin" || b == "time" || b == "nohup" || b == "eval") { i++; while (i <= nw && w[i] ~ /^-/) i++; continue }
     if (b == "nice") { i++; if (w[i] == "-n") i += 2; else while (i <= nw && w[i] ~ /^-/) i++; continue }
     if (b == "timeout" || b == "gtimeout") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "-s" || w[i] == "-k") i++; i++ }; i++; continue }
@@ -510,8 +521,8 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, r) {
   if (mode == "json") {
     RWIN = ""; RWPIPE = 0; r = run_word(i)
     # A shell fed by a pipe runs what the text names (fail closed by basename).
-    if (RWPIPE && GB != "" && index(CMDN, tolower(bn(GB)))) { add_seg("g", i); return }
-    if (RWPIPE && MB != "" && index(CMDN, tolower(bn(MB)))) { add_seg("m", i); return }
+    if (RWPIPE && GB != "" && index(pipetext(), tolower(bn(GB)))) { add_seg("g", i); return }
+    if (RWPIPE && MB != "" && index(pipetext(), tolower(bn(MB)))) { add_seg("m", i); return }
     if (r && names(w[r], GB, r > i)) { add_seg("g", i); return }
     if (r && names(w[r], MB, r > i)) { add_seg("m", i); return }
     # A shell reading FILE on its stdin (sh < FILE) runs it: by basename.
@@ -627,7 +638,7 @@ function names(x, p, arg,   f, n, k, A, c, tp) {
   if (p == "") return 0
   if (x ~ /[*?[]/) return globhit(x, p)
   if (substr(x, 1, 1) == "/") return hit(x, p)
-  if (substr(x, 1, 1) == "$") return hit(x, p) || tolower(bn(x)) == tolower(bn(p))
+  if (substr(x, 1, 1) == "$" || substr(x, 1, 1) == "~") return hit(x, p) || tolower(bn(x)) == tolower(bn(p))   # $VAR/… or ~/…: the base is unknown
   if (!arg && index(x, "/") == 0) return hit(x, p)
   tp = tolower(TOP)
   n = split(CUR, A, SUBSEP)

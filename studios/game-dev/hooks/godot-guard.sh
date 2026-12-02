@@ -38,7 +38,9 @@
 # env -S or -P, timeout --kill-after's own argument, variable indirection
 # (x=./merge.sh; $x), a symlink or copy of the script, or a cd through
 # CDPATH, $'…' escapes that spell the name (only the $ is dropped), brace
-# expansion ({./merge.sh,} or ./mer{g,}e.sh), text nested deeper than 3
+# expansion ({./merge.sh,} or ./mer{g,}e.sh), a redirection before the
+# command (> log ./merge.sh), a script read through a substitution
+# (bash -c "$(cat merge.sh)"), text nested deeper than 3
 # levels, or a cost quadratic in a pathological input (a 100 KB word, 2000
 # pipe segments). The config is read with a flat sed: a gate_command or
 # merge_command value holding \" is not decoded, and fails open.
