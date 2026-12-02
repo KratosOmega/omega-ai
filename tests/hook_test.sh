@@ -1532,6 +1532,29 @@ test_guard_gate_cwd_and_cd() {
   done
   gs_guard "$GQ/other" './run-tests.sh'; assert_allowed "cwd other: an unrelated run-tests.sh"
 }
+# Review 2 (#125): the gate script through a cd that may not have run, other
+# spellings, absolute wrappers, eval text, here-strings and heredocs fed to a
+# shell, a shell's stdin and globs.
+test_guard_gate_review2() {
+  gs_proj r2 .github/scripts/run-tests.sh
+  for c in 'false && cd x; .github/scripts/run-tests.sh' 'cd x; .github/scripts/run-tests.sh' 'true || cd x; .github/scripts/run-tests.sh' \
+           '.GitHub/scripts/Run-Tests.sh' ".github/scripts/run-t${_q}${_q}ests.sh" '/usr/bin/env .github/scripts/run-tests.sh' \
+           'eval .github/scripts/run-tests.sh' 'eval \"cd .github/scripts && ./run-tests.sh\"' \
+           'bash <<< .github/scripts/run-tests.sh' 'bash <<< \"cd .github/scripts; ./run-tests.sh\"' \
+           "bash <<${_q}EOF${_q}\\n.github/scripts/run-tests.sh\\nEOF" 'sh <<EOF\ncd .github/scripts && ./run-tests.sh\nEOF' \
+           'sh < .github/scripts/run-tests.sh' 'ksh .github/scripts/run-tests.sh' 'exec -a x .github/scripts/run-tests.sh' \
+           '.github/scripts/run-*.sh'; do
+    gs_guard "$GQ" "$c"; assert_g_denied "review 2: $c"
+  done
+  for c in 'cd x && .github/scripts/run-tests.sh' "cat <<${_q}EOF${_q}\\n.github/scripts/run-tests.sh\\nEOF" \
+           'cat <<< .github/scripts/run-tests.sh' 'eval echo .github/scripts/run-tests.sh'; do
+    gs_guard "$GQ" "$c"; assert_allowed "review 2, text not a run: $c"
+  done
+  mg_proj r2m 'merge.sh <pr>'
+  for c in "bash <<${_q}EOF${_q}\\n./merge.sh 1\\nEOF" 'eval \"./merge.sh 1\"' 'bash <<< \"cd x; ./merge.sh 1\"'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "review 2, the merge script fed to a shell: $c" merge.sh
+  done
+}
 test_guard_gate_paths_and_interpreters() {
   gs_proj ph .github/scripts/run-tests.sh
   for c in 'web-tools/run-tests.sh' 'cd web-tools && ./run-tests.sh' 'command -v .github/scripts/run-tests.sh' 'run-tests.sh'; do
@@ -1718,7 +1741,7 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_guard_reads_stdin_without_detector test_guard_unesc_bf_u \
   test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd \
   test_guard_gate_script_denied test_guard_gate_script_allowed test_guard_gate_command_sources test_guard_gate_fail_open test_guard_gate_unsafe_value \
-  test_guard_sh_c_recursion test_guard_quoted_subst_and_backticks test_guard_shell_options test_guard_md_mode_unchanged test_guard_gate_heredoc_bodies test_guard_gate_paths_and_interpreters test_guard_gate_cwd_and_cd \
+  test_guard_sh_c_recursion test_guard_quoted_subst_and_backticks test_guard_shell_options test_guard_md_mode_unchanged test_guard_gate_heredoc_bodies test_guard_gate_paths_and_interpreters test_guard_gate_cwd_and_cd test_guard_gate_review2 \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \
