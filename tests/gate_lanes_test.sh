@@ -1219,36 +1219,50 @@ test_machine_cross_project_cycle_breaks() {
 }
 # Review 5 (2): an exclusive waiter of the windowed run's own project is never
 # shut out by its reservation (exclusive callers ignore gate.wantx), so the
-# windowed run must let the older one go first.
+# windowed run must let the older one go first. Deterministic (review 6): both
+# are registered before the slot frees, and the older one polls 10 times slower,
+# so a windowed run that does not yield wins the race every time.
+# exclusive-scan: test_machine_exclusive_same_project_waiter_not_overtaken out (d) the 1 s poll slows the older waiter on purpose (the code under test must make it go first anyway); nothing must beat a short window
 test_machine_exclusive_same_project_waiter_not_overtaken() {
   lanes_repo esa; PA="$LR"; lanes_heavy "$PA" 1
   lanes_repo esc; PC="$LR"; lanes_heavy "$PC" 1
   lanes_hold c "$PC"; lanes_wait_mark '^s c'
-  lanes_go X; lanes_x X "$PA"; lanes_wait_err X 'waiting for a machine slot'
+  lanes_go X
+  lanes_bg X "$PA" -- env STUDIO_GATE_POLL_SECONDS=1 sh "$LANES_GATE" x -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  lanes_wait_err X 'waiting for a machine slot'
+  lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.waiters/$(cat "$TMP/pid.X")"
   next_second
-  lanes_go W; lanes_win W "$PA"; lanes_wait_err W 'windowed: waiting'
+  lanes_go W; lanes_win W "$PA"
+  lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.wantw/$(cat "$TMP/pid.W")"
   lanes_unhold c
   assert_eq "0 0 0" "$(lanes_done c) $(lanes_done X) $(lanes_done W)" "all exit 0"
   assert_eq "c X W" "$(awk '$1 == "s" { printf "%s%s", s, $2; s = " " }' "$LANES_MARKS")" "the older exclusive waiter runs before the later window"
 }
 # Review 5 (3): a waiter that has waited longer than WANTW_MAX is still older:
 # a later windowed run lets it go first (the scan has no time bound).
+# Deterministic as above: the older waiter polls 10 times slower.
+# exclusive-scan: test_machine_long_waiter_not_overtaken out (d) the 1 s poll slows the older waiter on purpose (the code under test must make it go first anyway); nothing must beat a short window
 test_machine_long_waiter_not_overtaken() {
   lanes_repo lwa; PA="$LR"; lanes_heavy "$PA" 1
   lanes_repo lwb; PB="$LR"
   lanes_repo lwc; PC="$LR"; lanes_heavy "$PC" 1
   STUDIO_GATE_WANTW_MAX_SECONDS=7; export STUDIO_GATE_WANTW_MAX_SECONDS
   lanes_hold c "$PC"; lanes_wait_mark '^s c'
-  lanes_go h; lanes_suite h "$PA"; lanes_wait_err h 'waiting for a machine slot'
+  lanes_go h
+  lanes_bg h "$PA" -- env STUDIO_GATE_POLL_SECONDS=1 sh "$BIN/studio-test"
+  lanes_wait_err h 'waiting for a machine slot'
+  lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.waiters/$(cat "$TMP/pid.h")"
   sleep 8   # h has now waited past WANTW_MAX
-  lanes_go W; lanes_win W "$PB"; lanes_wait_err W 'windowed: waiting'
+  lanes_go W; lanes_win W "$PB"
+  lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.wantw/$(cat "$TMP/pid.W")"
   lanes_unhold c
   assert_eq "0 0 0" "$(lanes_done c) $(lanes_done h) $(lanes_done W)" "all exit 0"
   unset STUDIO_GATE_WANTW_MAX_SECONDS
   assert_eq "c h W" "$(awk '$1 == "s" { printf "%s%s", s, $2; s = " " }' "$LANES_MARKS")" "the long waiter still goes first"
 }
 # Review 4/5 (2, 4): one waiter, one `since`. A `date` that moves a second on
-# every call makes the old code's two clock reads disagree.
+# every call makes two clock reads disagree. This guards the pre-review-4 code
+# (its second clock read after slot_try); a24b0b5 and later already pass it.
 test_machine_one_since_per_wait() {
   lanes_repo osa; PA="$LR"; lanes_heavy "$PA" 1
   lanes_repo osb; PB="$LR"
@@ -1264,11 +1278,13 @@ test_machine_one_since_per_wait() {
   lanes_go W; lanes_unhold c
   assert_eq "0 0" "$(lanes_done c) $(lanes_done W)" "both exit 0"
 }
-# Review 4/5 (5b, 5c, 6): a gate drops its own pid's leftover machine entries at
-# start; a slot a window cannot take (a plain file at heavy/<i>) is a named wait,
-# never a "busy mutex" wait.
+# Review 4/5/6 (5b, 6): a gate drops its own pid's leftover machine entries at
+# start, before it waits for anything: checked while it still waits for its
+# project lane (mach_enter's success and release would remove them later). A
+# plain file at heavy/<i> (slots are dirs) is reclaimed, never waited on.
 test_machine_own_leftovers_and_untakeable_slot() {
   lanes_repo ola; P="$LR"
+  lanes_hold L "$P"; lanes_wait_mark '^s L'
   rm -f "$TMP/ol-go"
   lanes_bg o "$P" -- sh -c 'i=0; while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; shift; exec "$@"' sh "$TMP/ol-go" \
     sh "$LANES_GATE" ol -- sh -c 'exec sh "$0"' "$LANES_STUB"
@@ -1278,18 +1294,39 @@ test_machine_own_leftovers_and_untakeable_slot() {
   printf '1 studio-run /old\n' > "$STUDIO_MACHINE_DIR/heavy.light/$_op"
   printf '1 studio-run -\n' > "$P/.studio/gate.slotwait/$_op"
   lanes_go o; : > "$TMP/ol-go"
-  assert_eq 0 "$(lanes_done o)" "the gate runs"
-  assert_missing "$STUDIO_MACHINE_DIR/heavy.light/$_op" "a light entry its pid's dead gate left is dropped"
-  assert_missing "$P/.studio/gate.slotwait/$_op" "and the slotwait entry"
+  lanes_wait_err o '^gate: waiting for hold'
+  assert_missing "$STUDIO_MACHINE_DIR/heavy.light/$_op" "a light entry its pid's dead gate left is dropped at start"
+  assert_missing "$P/.studio/gate.slotwait/$_op" "and the slotwait entry, before any wait"
+  lanes_unhold L
+  assert_eq "0 0" "$(lanes_done L) $(lanes_done o)" "both run"
   lanes_repo olw; PW="$LR"; lanes_heavy "$PW" 2
   mkdir -p "$STUDIO_MACHINE_DIR/heavy"; : > "$STUDIO_MACHINE_DIR/heavy/1"
   lanes_go W; lanes_win W "$PW"
-  lanes_wait_err W 'cannot be taken'
-  assert_contains "$TMP/err.W" '^gate: windowed: waiting for every machine slot — heavy/1 in .* (pid -, cannot be taken)$' "the window names the slot it cannot take"
+  assert_eq 0 "$(lanes_done W)" "a plain file at heavy/1 is reclaimed: the window runs"
   assert_not_contains "$TMP/err.W" 'mutex' "never a busy-mutex wait"
-  assert_eq 0 "$(starts W)" "and does not run without it"
-  rm -f "$STUDIO_MACHINE_DIR/heavy/1"
-  assert_eq 0 "$(lanes_done W)" "once the slot can be taken it runs"
+  assert_eq "" "$(ls -A "$STUDIO_MACHINE_DIR/heavy" 2>/dev/null)" "and leaves no slot behind"
+}
+# Review 5/6 (2): a nested gate never waits on a reservation whose owner waits for
+# the nested gate's own parent. R (A) holds the only slot and runs a gate in B;
+# an exclusive X in B, and then a windowed W in B, are blocked by R and hold B's
+# gate.wantx. R's nested shareable gate must still get B's lane.
+test_machine_nested_gate_ignores_reservation() {
+  lanes_repo nra; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo nrb; PB="$LR"; lanes_heavy "$PB" 1
+  for _who in X W; do
+    rm -f "$TMP/nr-go"; : > "$LANES_MARKS"
+    lanes_go R; lanes_go "$_who"
+    lanes_bg R "$PA" -- sh "$LANES_GATE" outer -- sh -c '
+      i=0; while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+      cd "$2" && exec sh "$3"' sh "$TMP/nr-go" "$PB" "$BIN/studio-test"
+    lanes_wait_file "$STUDIO_MACHINE_DIR/heavy/0/pid"
+    if [ "$_who" = X ]; then lanes_x X "$PB"; else lanes_win W "$PB"; fi
+    lanes_wait_err "$_who" 'waiting'
+    lanes_wait_file "$PB/.studio/gate.wantx/$(cat "$TMP/pid.$_who")"
+    : > "$TMP/nr-go"
+    assert_eq 0 "$(lanes_done R)" "$_who: the nested gate gets B's lane past the reservation: no cycle"
+    assert_eq 0 "$(lanes_done "$_who")" "$_who: then the reservation's owner runs"
+  done
 }
 # Round 3 (first come, first served): a waiter killed by a signal leaves its
 # heavy.waiters entry behind; a windowed caller prunes it (and a reused pid's)
@@ -1468,4 +1505,5 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_killed_waiter_never_holds_a_window \
   test_machine_windowed_and_older_waiter_same_project \
   test_machine_cross_project_cycle_breaks test_machine_exclusive_same_project_waiter_not_overtaken test_machine_long_waiter_not_overtaken \
-  test_machine_one_since_per_wait test_machine_own_leftovers_and_untakeable_slot
+  test_machine_one_since_per_wait test_machine_own_leftovers_and_untakeable_slot \
+  test_machine_nested_gate_ignores_reservation
