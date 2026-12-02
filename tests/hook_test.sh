@@ -1341,9 +1341,13 @@ test_guard_merge_review2_cd() {
   mg_proj r2 'merge.sh <pr>'; mkdir -p "$MQ/docs"; : > "$MQ/merge.sh"
   for c in 'true || cd docs; ./merge.sh 1' 'cd nope; ./merge.sh 1' 'cd docs; ./merge.sh 1' 'cd docs | ./merge.sh 1' \
            'f(){ cd docs; }; ./merge.sh 1' 'cd docs & ./merge.sh 1' 'if false; then cd docs; fi; ./merge.sh 1' \
-           'false && cd docs; ./merge.sh 1' 'cd docs && cd .. && ./merge.sh 1' 'cd docs && x || ./merge.sh 1' \
-           'cd - && ./merge.sh 1' 'pushd +1 && ./merge.sh 1' 'cd -L docs; ./merge.sh 1'; do
+           'false && cd docs; ./merge.sh 1' 'cd docs && x || ./merge.sh 1' \
+           'pushd +1 && ./merge.sh 1' 'cd -L docs; ./merge.sh 1'; do
     mg_guard "$MQ" "$c" u1; assert_m_denied "a cd that may not have run: $c" merge.sh
+  done
+  # Guards: denied before review 2 too, kept so they stay denied.
+  for c in 'cd docs && cd .. && ./merge.sh 1' 'cd - && ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "guard: $c" merge.sh
   done
   for c in 'cd docs && ./merge.sh 1' 'cd nope && ./merge.sh 1' '(cd docs; x); cd docs && ./merge.sh 1'; do
     mg_guard "$MQ" "$c" u1; assert_allowed "a cd that starts its list, && after it: $c"
@@ -1368,6 +1372,52 @@ test_guard_merge_review2_locale() {
   printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"./merge.sh 1"}}\n' "$MQ" > "$TMP/gg.in"
   ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
   assert_m_denied "an invalid byte in config.json under a UTF-8 locale" merge.sh
+}
+# Review 3 (#119): [ and [[ run words, ! before a cd, eval and builtin cd,
+# $'…' quoting, a shell fed by a pipe, sh - and 0<, options with an argument,
+# an awk error, and a long chain of cds.
+test_guard_merge_review3() {
+  mg_proj r3 'merge.sh <pr>'; mkdir -p "$MQ/docs"; : > "$MQ/merge.sh"
+  for c in 'if [[ -d docs ]]; then ./merge.sh 1; fi' '[ -x ./merge.sh ] && ./merge.sh 1' '! cd nope && ./merge.sh 1' \
+           'cd docs && eval cd .. && ./merge.sh 1' 'cd docs && builtin cd .. && ./merge.sh 1' \
+           "./merge.s\$${_q}h${_q} 1" './merge.s$\"h\" 1' "bash \$${_q}merge.sh${_q}" \
+           'echo ./merge.sh | sh' 'cat merge.sh | bash' 'sh - < merge.sh' 'sh 0<merge.sh' \
+           'bash -O extglob merge.sh' 'bash --rcfile x merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "review 3: $c" merge.sh
+  done
+  for c in '[ -f merge.sh ]' 'test -x ./merge.sh' '[[ -x merge.sh ]] && echo ok' 'cd docs &&\n./merge.sh 1' 'echo hi | sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "review 3, not a run: $c"
+  done
+  godot_guard '{"command":"[ -f x ] && godot --headless -s a.gd"}'; assert_denied "a [ test before a Godot run (the detector does not crash)"
+}
+# Review 3 (#119): an awk error never means allow.
+test_guard_merge_review3_awk_error() {
+  mkdir -p "$TMP/brk/hooks" "$TMP/brk/bin"; cp "$GODOT_GUARD" "$TMP/brk/hooks/godot-guard.sh"
+  printf 'BEGIN { exit 2 }\n' > "$TMP/brk/bin/godot-cmd.awk"
+  mg_proj r3e 'merge.sh <pr>'
+  for c in './merge.sh 1' 'Godot --headless --import .'; do
+    printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$MQ" "$c" > "$TMP/gg.in"
+    ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+    assert_denied "the detector failed: $c is refused"
+    assert_contains "$TMP/ap.out" 'could not parse' "and says the guard could not parse it ($c)"
+    TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "valid JSON ($c)"; else _fail "valid JSON ($c)"; fi
+  done
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls -la"}}\n' "$MQ" > "$TMP/gg.in"
+  ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_allowed "the detector failed on a text naming neither script nor Godot: allowed"
+}
+# Review 3 (#119): the cwd set stays bounded; 40 cds finish under 1 s and fail closed by basename.
+test_guard_merge_review3_many_cds() {
+  mg_proj r3t 'merge.sh <pr>'
+  _cds=""; _n=0; while [ "$_n" -lt 40 ]; do _cds="${_cds}cd a$_n; "; _n=$((_n + 1)); done
+  _ands=""; _n=0; while [ "$_n" -lt 40 ]; do _ands="${_ands}cd d$_n \&\& make; "; _n=$((_n + 1)); done
+  for c in "${_cds}./merge.sh 1" "${_ands}./merge.sh 1"; do
+    printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$MQ" "$c" > "$TMP/gg.in"
+    _el="$(cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -MTime::HiRes=time -e '$t = time; system(@ARGV); printf "%.3f", time - $t' sh "$GODOT_GUARD" < "$TMP/gg.in" 2>/dev/null)"
+    ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+    assert_m_denied "40 cds, then the script" merge.sh
+    assert_eq 1 "$(awk -v e="${_el:-9}" 'BEGIN { print (e + 0 < 1.0) ? 1 : 0 }')" "40 cds finish under 1 s (took ${_el:-?} s)"
+  done
 }
 # Matching is on the path tail; an interpreter word is never the script.
 test_guard_merge_paths_and_interpreters() {
@@ -1554,12 +1604,13 @@ test_lanes_guard_message_is_valid_json() {
 # exclusive-scan: test_worktree_guard_denies_bare_calls_in_story out (static) verdicts only; no clock
 # exclusive-scan: test_worktree_guard_names_the_story_worktree out (static) verdicts only; no clock
 # exclusive-scan: test_worktree_guard_off_outside_stories out (static) verdicts only; no clock
-TESTS_EXCLUSIVE="test_inbox_hook_silent_outside_units"
+# exclusive-scan: test_guard_merge_review3_many_cds in (a) asserts the hook returns under a 1 s ceiling for 40 cds (the cwd set once grew exponentially)
+TESTS_EXCLUSIVE="test_inbox_hook_silent_outside_units test_guard_merge_review3_many_cds"
 run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_line test_lanes_guard_git_C_and_cd_forms test_lanes_guard_working_tree_am test_lanes_guard_allows_clean_and_head_keys test_lanes_guard_ignores_other_commands test_lanes_guard_malformed_input test_lanes_guard_message_is_valid_json \
   test_worktree_guard_registered test_worktree_guard_denies_bare_calls_in_story test_worktree_guard_names_the_story_worktree test_worktree_guard_off_outside_stories test_godot_guard_registered test_godot_guard_denies_headless_boot test_godot_guard_denies_hand_built_gut \
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
-  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd test_guard_merge_review2_cd test_guard_merge_review2_spelling test_guard_merge_review2_locale \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd test_guard_merge_review2_cd test_guard_merge_review2_spelling test_guard_merge_review2_locale test_guard_merge_review3 test_guard_merge_review3_awk_error test_guard_merge_review3_many_cds \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \
