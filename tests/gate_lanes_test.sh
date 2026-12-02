@@ -1378,13 +1378,15 @@ test_machine_killed_waiter_never_holds_a_window() {
 test_machine_starved_window_drops_its_reservation() {
   lanes_repo swa; PA="$LR"; lanes_heavy "$PA" 2
   lanes_repo swb; PB="$LR"; lanes_heavy "$PB" 2
-  STUDIO_GATE_WANTW_MAX_SECONDS=7; export STUDIO_GATE_WANTW_MAX_SECONDS
+  # 30 s (review 8): at load 20-30, s must still arrive while the reservation stands.
+  STUDIO_GATE_WANTW_MAX_SECONDS=30; export STUDIO_GATE_WANTW_MAX_SECONDS
   lanes_hold k "$PB"; lanes_wait_mark '^s k'
   lanes_go W; lanes_win W "$PA"; lanes_wait_err W 'windowed: waiting'
   lanes_go s; lanes_suite s "$PA"
   lanes_wait_err s 'reserved'
   assert_eq 0 "$(starts s)" "a fresh reservation holds the shareable caller back"
-  lanes_wait_err W 'no longer holding back'
+  _i=0; while ! grep -q 'no longer holding back' "$TMP/err.W" 2>/dev/null && [ "$_i" -lt 900 ]; do sleep 0.1; _i=$((_i + 1)); done
+  assert_contains "$TMP/err.W" 'no longer holding back' "the window passes its bound (up to 90 s)"
   lanes_wait_mark '^s s '
   assert_eq 0 "$(starts W)" "the shareable caller ran while the window is still starved"
   assert_missing "$PA/.studio/gate.wantx/$(cat "$TMP/pid.W")" "its reservation is gone"
@@ -1436,6 +1438,36 @@ test_machine_mach_held_needs_an_ancestor() {
   lanes_unhold h
   assert_eq "0 0" "$(lanes_done h) $(lanes_done g)" "both exit 0"
   assert_eq no "$(lanes_overlap h g)" "never together"
+}
+
+# Review 8 (1): an empty ppid read (fork pressure) never un-nests a real child:
+# a `ps` that answers nothing for ppid queries, and the child of a windowed holder
+# that holds every slot still runs under it (else child and holder wait on each
+# other for ever).
+test_machine_ancestor_check_survives_empty_ps() {
+  lanes_repo epa; PA="$LR"; lanes_repo epb; PB="$LR"
+  mkdir -p "$TMP/psshim"
+  printf '#!/bin/sh\ncase "$*" in *ppid=*) exit 0 ;; esac\nexec /bin/ps "$@"\n' > "$TMP/psshim/ps"
+  chmod +x "$TMP/psshim/ps"
+  lanes_go P
+  lanes_bg P "$PA" -- sh "$LANES_GATE" --windowed outer -- sh -c 'cd "$1" && exec env PATH="$2:$PATH" sh "$3" inner -- sh "$4"' \
+    sh "$PB" "$TMP/psshim" "$LANES_GATE" "$LANES_STUB"
+  assert_eq 0 "$(lanes_done P)" "the child nests under its windowed parent despite an empty ppid read"
+  assert_eq 1 "$(starts P)" "the inner command ran"
+  assert_not_contains "$TMP/err.P" 'waiting' "nobody waited on the other"
+}
+# Review 8 (4): a stale heavy.windowed marker that cannot be removed fails a
+# windowed caller open with one line, never a busy-mutex spin for ever.
+test_machine_unremovable_window_marker_fails_open() {
+  lanes_repo uwm; P="$LR"
+  mkdir -p "$STUDIO_MACHINE_DIR/heavy.windowed/x"; : > "$STUDIO_MACHINE_DIR/heavy.windowed/x/f"
+  printf '999999\n' > "$STUDIO_MACHINE_DIR/heavy.windowed/pid"; chmod 555 "$STUDIO_MACHINE_DIR/heavy.windowed/x"
+  lanes_go W; lanes_win W "$P"
+  assert_eq 0 "$(lanes_done W)" "the window fails open"
+  assert_contains "$TMP/err.W" '^gate: machine slot .*/heavy.windowed cannot be taken .* — running without a machine slot$' "with one line naming the marker"
+  assert_not_contains "$TMP/err.W" 'mutex' "never a busy-mutex wait"
+  assert_not_contains "$TMP/err.W" 'Permission denied' "the reclaim's errors stay quiet"
+  chmod 755 "$STUDIO_MACHINE_DIR/heavy.windowed/x"
 }
 
 TESTS_EXCLUSIVE="test_lanes_waiting_messages test_lanes_signal_after_command_keeps_rc \
@@ -1591,4 +1623,5 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_cross_project_cycle_breaks test_machine_exclusive_same_project_waiter_not_overtaken test_machine_long_waiter_not_overtaken \
   test_machine_one_since_per_wait test_machine_own_leftovers_and_untakeable_slot \
   test_machine_nested_gate_ignores_reservation \
-  test_machine_starved_window_drops_its_reservation test_machine_untakeable_slot_fails_open_and_nests test_machine_mach_held_needs_an_ancestor
+  test_machine_starved_window_drops_its_reservation test_machine_untakeable_slot_fails_open_and_nests test_machine_mach_held_needs_an_ancestor \
+  test_machine_ancestor_check_survives_empty_ps test_machine_unremovable_window_marker_fails_open
