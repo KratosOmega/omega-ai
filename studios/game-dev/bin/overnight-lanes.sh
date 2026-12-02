@@ -904,7 +904,7 @@ stop_repairable() {
   ! stop_human "$_xr_r" || return 1                                                  # 6
   # 6, round 2: any human-owned Stop the same unit wrote decides, whichever
   # line new_stop picked (the snapshot sorts them, so not the newest).
-  if [ -f "$UNIT_DIR/stops.before" ] && [ -f "$UNIT_DIR/stops.after" ]; then
+  if [ -n "${UNIT_DIR:-}" ] && [ -f "$UNIT_DIR/stops.before" ] && [ -f "$UNIT_DIR/stops.after" ]; then
     _xr_n="$(comm -13 "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after" | sed 's/^- [0-9-]* Stop: //; s/	[0-9]*$//')"
     while IFS= read -r _xr_x; do
       [ -z "$_xr_x" ] || ! stop_human "$_xr_x" || return 1
