@@ -29,6 +29,8 @@
 # missing detector or an unreadable config never blocks a call. It reads all
 # of stdin before anything else. No jq, no
 # python, no lib/.
+# Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
+unset LC_ALL; LC_COLLATE=C
 trap 'exit 0' EXIT
 # All of stdin first (#67): an exit before the read would leave Claude Code's
 # writer a closed pipe.
