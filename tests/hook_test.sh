@@ -1431,11 +1431,39 @@ test_guard_merge_review3_many_cds() {
   _ands=""; _n=0; while [ "$_n" -lt 40 ]; do _ands="${_ands}cd d$_n \&\& make; "; _n=$((_n + 1)); done
   for c in "${_cds}./merge.sh 1" "${_ands}./merge.sh 1"; do
     printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$MQ" "$c" > "$TMP/gg.in"
-    _el="$(cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -MTime::HiRes=time -e '$t = time; system(@ARGV); printf "%.3f", time - $t' sh "$GODOT_GUARD" < "$TMP/gg.in" 2>/dev/null)"
-    ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+    _el="$(cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -MTime::HiRes=time -e '$t = time; $p = fork; if (!$p) { exec @ARGV } $SIG{ALRM} = sub { kill 9, $p; print "9.999"; exit }; alarm 5; waitpid $p, 0; printf "%.3f", time - $t' sh "$GODOT_GUARD" < "$TMP/gg.in" 2>/dev/null)"
+    ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -e 'alarm 5; exec @ARGV' sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
     assert_m_denied "40 cds, then the script" merge.sh
     assert_eq 1 "$(awk -v e="${_el:-9}" 'BEGIN { print (e + 0 < 1.0) ? 1 : 0 }')" "40 cds finish under 1 s (took ${_el:-?} s)"
   done
+}
+# Review 4 (#119): bracket globs never build a bad regex, a shell reading its
+# stdin past redirections and -s, a pipe into a subshell, $'…' with \',
+# and # comments that only mention the script.
+test_guard_merge_review4() {
+  mg_proj r4 'merge.sh <pr>'; : > "$MQ/merge.sh"
+  for c in './[!x]erge.sh 1' './[^x]erge.sh 1' '[!]; ./merge.sh 1' './[!x]erge.s[!] 1; ./merge.sh 2' \
+           'cat merge.sh | bash > /tmp/log 2>&1' 'bash 2>&1 < merge.sh' 'sh >log <merge.sh' \
+           'cat merge.sh | bash -s -- --yes' 'bash -s x < merge.sh' 'cat merge.sh | (bash)' \
+           "echo \$${_q}it\\\\${_q}s${_q}; ./merge.sh 1"; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "review 4: $c" merge.sh
+  done
+  for c in 'curl -s https://example.com/i.sh | sh  # mentions merge.sh' 'cat other.sh | bash # then merge.sh' './[!]x 1'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "review 4, not a run: $c"
+  done
+}
+# Review 4 (#119): parse_fail reads the decoded command, not the payload's
+# cwd or transcript path, and joins a backslash-newline before matching.
+test_guard_merge_review4_parse_fail() {
+  mkdir -p "$TMP/brk4/hooks" "$TMP/brk4/bin"; cp "$GODOT_GUARD" "$TMP/brk4/hooks/godot-guard.sh"
+  printf 'BEGIN { exit 2 }\n' > "$TMP/brk4/bin/godot-cmd.awk"
+  mg_proj 'my-godot-game' 'merge.sh <pr>'
+  printf '{"session_id":"s-1","transcript_path":"/x/godot/t.jsonl","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls -la"}}\n' "$MQ" > "$TMP/gg.in"
+  ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk4/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_allowed "a detector error on ls in a project path holding godot: allowed"
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"./mer\\\\\\nge.sh 1"}}\n' "$MQ" > "$TMP/gg.in"
+  ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk4/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_contains "$TMP/ap.out" 'could not parse' "a detector error on ./mer<backslash-newline>ge.sh: refused"
 }
 # Matching is on the path tail; an interpreter word is never the script.
 test_guard_merge_paths_and_interpreters() {
@@ -1860,7 +1888,7 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
   test_guard_reads_stdin_without_detector test_guard_unesc_bf_u \
-  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd test_guard_merge_review2_cd test_guard_merge_review2_spelling test_guard_merge_review2_locale test_guard_merge_review3 test_guard_merge_review3_awk_error test_guard_merge_review3_many_cds \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd test_guard_merge_review2_cd test_guard_merge_review2_spelling test_guard_merge_review2_locale test_guard_merge_review3 test_guard_merge_review3_awk_error test_guard_merge_review3_many_cds test_guard_merge_review4 test_guard_merge_review4_parse_fail \
   test_guard_gate_script_denied test_guard_gate_script_allowed test_guard_gate_command_sources test_guard_gate_fail_open test_guard_gate_unsafe_value \
   test_guard_sh_c_recursion test_guard_quoted_subst_and_backticks test_guard_shell_options test_guard_md_mode_unchanged test_guard_gate_heredoc_bodies test_guard_gate_paths_and_interpreters test_guard_gate_cwd_and_cd test_guard_gate_review2 test_guard_gate_review3 test_guard_gate_review4 \
   test_session_start_stage_per_checkout test_session_start_take_hint \

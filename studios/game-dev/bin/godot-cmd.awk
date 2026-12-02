@@ -40,10 +40,12 @@
 # a cluster holds c, e or m. Options are the words starting - or + up to the
 # first other word (-- ends them; a shell's -o or +o cluster takes the next
 # word; - ends a shell's options, and -O, +O, --rcfile and --init-file take
-# an argument). A shell with no script word reads its stdin: sh < FILE (or
-# 0<FILE) names FILE by basename, a pipe into it names what the text holds
-# (fail closed by basename), and a here-string's text or a heredoc's body is
-# queued as its commands (below). command -v / -V X only looks X up. Before the Godot
+# an argument; redirection words may stand anywhere and are skipped). A
+# shell with -s or no script word reads its stdin: sh < FILE (or <FILE,
+# 0<FILE, past other redirections) names FILE by basename, a pipe into it
+# (also into a ( … ) right after |) names what the text holds, # comments
+# aside (fail closed by basename), and a here-string's text or a heredoc's
+# body is queued as its commands (below). command -v / -V X only looks X up. Before the Godot
 # checks, when that word names the script (names): a relative path resolves
 # against the call's cwd (the payload's "cwd", else pwd) and must be
 # top/<path>. The command's own cd/pushd segments move the cwd: a cd that
@@ -60,7 +62,9 @@
 # closed on the script's basename: a cd whose target cannot be known ($…,
 # `…`, ~, a leading - or +, a glob, popd), a $VAR/… path, and a glob run word
 # whose last component matches it (an unbalanced [, as in [ and [[, is a
-# plain character). $'…' and $"…" are quotes (the $ goes; escapes are not
+# plain character; any closed bracket expression is one character, so the
+# check fails closed and never builds an invalid regex). $'…' and $"…" are
+# quotes (the $ goes; in $'…' a \ escapes the next byte; escapes are not
 # decoded). The prefilter reads a lowercased copy of the text without
 # quotes, backslashes and backslash-newlines. The scripts:
 #   g  gs (the project's gate script, relative to the repo root, #60; set by
@@ -218,8 +222,28 @@ function tick_end(s, from,   n, k, c) {
 # $"…", quotes and backslashes removed: the words as the shell runs them.
 # prefilter CMD — 1 when CMD may hold a Godot run or a run of gs or ms.
 function normalize(cmd,   t) {
-  t = cmd; gsub(/\\\n/, "", t); gsub(/\$\047/, "\047", t); gsub(/\$"/, "\"", t); gsub(/[\047"\\]/, "", t)
+  t = nocomment(cmd); gsub(/\\\n/, "", t); gsub(/\$\047/, "\047", t); gsub(/\$"/, "\"", t); gsub(/[\047"\\]/, "", t)
   return tolower(t)
+}
+# nocomment CMD — CMD without its # comments: a # at a word start, outside
+# quotes, to the end of its line (the newline is kept).
+function nocomment(cmd,   o, k, n, c, q, p) {
+  o = ""; q = ""; n = length(cmd); p = " "
+  for (k = 1; k <= n; k++) {
+    c = substr(cmd, k, 1)
+    if (q == "\047") { if (c == "\047") q = ""; o = o c; p = c; continue }
+    if (q == "\"" || q == "A") {
+      if (c == "\\" && k < n) { o = o c substr(cmd, k + 1, 1); k++; p = "x"; continue }
+      if ((q == "\"" && c == "\"") || (q == "A" && c == "\047")) q = ""
+      o = o c; p = c; continue
+    }
+    if (c == "\\" && k < n) { o = o c substr(cmd, k + 1, 1); k++; p = "x"; continue }
+    if (c == "$" && substr(cmd, k + 1, 1) == "\047") { q = "A"; o = o c substr(cmd, k + 1, 1); k++; p = "x"; continue }
+    if (c == "\047" || c == "\"") { q = c; o = o c; p = c; continue }
+    if (c == "#" && index(" \t\n;&|()", p)) { while (k < n && substr(cmd, k + 1, 1) != "\n") k++; continue }
+    o = o c; p = c
+  }
+  return o
 }
 function prefilter(cmd,   t) {
   t = normalize(cmd)
@@ -360,6 +384,8 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh, body) {
     # json: \ + newline is a line continuation, outside single quotes.
     if (mode == "json" && q != "\047" && c == "\\" && substr(cmd, k + 1, 1) == "\n") { k++; continue }
     if (q == "\047") { if (c == "\047") q = ""; else cur = cur c; we_ = k; continue }
+    # $'…': \ escapes the next byte (the escape itself is not decoded).
+    if (q == "A") { if (c == "\\" && k < n) { k++; cur = cur substr(cmd, k, 1) } else if (c == "\047") q = ""; else cur = cur c; we_ = k; continue }
     if (q == "\"") {
       if (c == "\\" && k < n) { k++; cur = cur substr(cmd, k, 1); we_ = k; continue }
       # json: a "$(…)" or backtick body inside double quotes is queued whole.
@@ -381,7 +407,8 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh, body) {
       if (!inw) ws_ = k; enqueue(substr(cmd, k + 1, e - k - 1)); cur = cur substr(cmd, k, e - k + 1); k = e; inw = 1; we_ = k; continue
     }
     # json: $'…' and $"…" (ANSI-C and locale quoting) are quotes; the $ goes.
-    if (mode == "json" && c == "$" && (substr(cmd, k + 1, 1) == "\047" || substr(cmd, k + 1, 1) == "\"")) { if (!inw) ws_ = k; inw = 1; we_ = k; continue }
+    if (mode == "json" && c == "$" && substr(cmd, k + 1, 1) == "\047") { if (!inw) ws_ = k; k++; q = "A"; inw = 1; we_ = k; continue }
+    if (mode == "json" && c == "$" && substr(cmd, k + 1, 1) == "\"") { if (!inw) ws_ = k; inw = 1; we_ = k; continue }
     if (c == "\047" || c == "\"") { if (!inw) ws_ = k; q = c; inw = 1; we_ = k; continue }
     if (c == "#" && !inw) { e = index(substr(cmd, k), "\n"); if (e == 0) break; k += e - 2; continue }
     # <<< is a here-string, one word (not a heredoc at its second <).
@@ -441,7 +468,8 @@ function endcmd(sep) {
   if (nw) check()
   else if (mode == "json" && sep == "end" && (PREVSEP == "&&" || PREVSEP == "||" || PREVSEP == "|")) return
   nw = 0
-  if (mode == "json") { link(sep); PREVSEP = sep }
+  # A ( right after | is still fed by the pipe: | carries into the subshell.
+  if (mode == "json") { link(sep); if (!(sep == "(" && PREVSEP == "|")) PREVSEP = sep }
 }
 # link SEP — the cwd sets after separator SEP. && keeps CUR; || and | fall
 # back to OUTER (an earlier command, a cd among them, may have failed or ran
@@ -568,14 +596,21 @@ function sunion(a, b,   n, k, B) { n = split(b, B, SUBSEP); for (k = 1; k <= n; 
 # globhit X P — X holds a glob character: 1 when its last component, as a
 # glob, matches P's basename (in any case). It fails closed: the shell may
 # expand it to the script.
-function globhit(x, p,   g, r, k, c) {
+function globhit(x, p,   g, r, k, c, e) {
   g = tolower(bn(x)); r = "^"
   for (k = 1; k <= length(g); k++) {
     c = substr(g, k, 1)
     if (c == "*") r = r ".*"; else if (c == "?") r = r "."
-    else if (c == "[" && index(substr(g, k + 2), "]")) { r = r "["; if (substr(g, k + 1, 1) == "!") { r = r "^"; k++ } }
-    else if (c == "[") r = r "\\["
-    else if (c == "]") r = r (index(r, "[") ? "]" : "\\]")
+    else if (c == "[") {
+      # A bracket expression matches one character: "." (wider than the set,
+      # so it fails closed). A ] right after [, [! or [^ is a member; with no
+      # closing ] the [ is a plain character.
+      e = k + 1; if (substr(g, e, 1) == "!" || substr(g, e, 1) == "^") e++
+      if (substr(g, e, 1) == "]") e++
+      while (e <= length(g) && substr(g, e, 1) != "]") e++
+      if (e <= length(g)) { r = r "."; k = e } else r = r "\\["
+    }
+    else if (c == "]") r = r "\\]"
     else if (index(".+()^$|{}\\/", c)) r = r "\\" c
     else r = r c
   }
@@ -605,31 +640,63 @@ function names(x, p, arg,   f, n, k, A, c, tp) {
   }
   return 0
 }
-function run_word(i,   b, j, t, sc, sh, f) {
+# rdr J — word J is a redirection: how many words it takes (an operator
+# alone takes its target too), 0 when it is none. A < target goes to RWIN.
+function rdr(j,   t) {
+  t = w[j]
+  if (t ~ /^([0-9]*|&)(<|>|>>|<>|>\||<&|>&)$/) { if (t ~ /^[0-9]*<$/) RWIN = w[j + 1]; return 2 }
+  if (t ~ /^[0-9]*<[^<>&]/) { RWIN = t; sub(/^[0-9]*</, "", RWIN); return 1 }
+  if (t ~ /^([0-9]*|&)(>|>>|<>|>&|<&)/) return 1
+  return 0
+}
+function run_word(i,   b, j, t, sh, d, sw, sstd, opts, sc) {
   b = bn(w[i])
   if (b == "." || b == "source") return (i < nw) ? i + 1 : 0
   sh = (b ~ /^(sh|bash|zsh|dash|ksh|mksh|pdksh|csh|tcsh)$/)
-  if (!sh && b !~ /^(python[0-9.]*|node|ruby|perl|deno|bun)$/) return i
-  sc = 0
-  for (j = i + 1; j <= nw; j++) {
-    t = w[j]
-    if (t == "--" || (sh && t == "-")) { j++; break }
-    if (t !~ /^[-+]./) break
-    if (!sh) { if (t ~ /^-[^-]*[cem]/) return 0; continue }
-    if (t ~ /^[-+]O$/ || t == "--rcfile" || t == "--init-file") { j++; continue }
-    if (t ~ /^-[^-]*n/) return 0
-    if (t ~ /^-[^-]*c/) sc = 1
-    if (t ~ /^[-+][^-]*o$/) j++
+  if (!sh) {
+    if (b !~ /^(python[0-9.]*|node|ruby|perl|deno|bun)$/) return i
+    for (j = i + 1; j <= nw; j++) {
+      t = w[j]
+      if (t == "--") { j++; break }
+      if (t !~ /^[-+]./) break
+      if (t ~ /^-[^-]*[cem]/) return 0
+    }
+    return (j <= nw) ? j : 0
   }
-  if (sc) { if (j <= nw) enqueue(w[j]); return 0 }
-  # No script word: the shell reads its stdin. A heredoc body is then its
-  # commands (HDSH: parse queues it), a here-string's text is queued, and
-  # sh < FILE names FILE (RWIN, matched by basename in check).
-  if (j > nw) { if (sh && NH > 0) HDSH = 1; if (sh && PREVSEP == "|") RWPIPE = 1; return 0 }
-  if (sh && (w[j] == "<<<" || w[j] ~ /^<<</)) { enqueue((w[j] == "<<<") ? w[j + 1] : substr(w[j], 4)); return 0 }
-  if (sh && w[j] ~ /^[0-9]*<$/) { RWIN = w[j + 1]; return 0 }
-  if (sh && w[j] ~ /^[0-9]*<[^<]/) { RWIN = w[j]; sub(/^[0-9]*</, "", RWIN); return 0 }
-  return j
+  # A shell: redirections may stand anywhere (rdr; a < target goes to RWIN).
+  # The first word after the options (- and -- end them; -O, +O, --rcfile,
+  # --init-file and an -o cluster take an argument) is the script; -n means
+  # none; -c queues the first word after the options as a command text; a
+  # here-string's text is queued. -s, or no script word, reads stdin: a
+  # heredoc body is then its commands (HDSH: parse queues it), sh < FILE
+  # names FILE (RWIN, by basename in check), and a pipe into the shell names
+  # what the text holds (RWPIPE).
+  sstd = 0; opts = 1; sw = 0; sc = 0
+  for (j = i + 1; j <= nw; j++) {
+    if ((d = rdr(j)) > 0) { j += d - 1; continue }
+    t = w[j]
+    if (t == "<<<" || t ~ /^<<</) { enqueue((t == "<<<") ? w[j + 1] : substr(t, 4)); return 0 }
+    if (sw || sstd) continue
+    if (opts) {
+      if (t == "--" || t == "-") { opts = 0; continue }
+      if (t ~ /^[-+]./) {
+        if (t ~ /^[-+]O$/ || t == "--rcfile" || t == "--init-file") { j++; continue }
+        if (t ~ /^-[^-]*n/) return 0
+        if (t ~ /^-[^-]*c/) sc = 1
+        else if (t ~ /^-[^-]*s/) sstd = 1
+        if (t ~ /^[-+][^-]*o$/) j++
+        continue
+      }
+      opts = 0
+    }
+    if (sc) { enqueue(t); return 0 }
+    sw = j
+  }
+  if (sw) { RWIN = ""; return sw }
+  if (sc) return 0
+  if (NH > 0) HDSH = 1
+  if (PREVSEP == "|" && RWIN == "") RWPIPE = 1
+  return 0
 }
 # add_seg V I — record verdict V for the simple command from word I: its
 # segment, line and column.
