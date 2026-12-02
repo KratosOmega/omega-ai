@@ -46,7 +46,7 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   $CALLS/<n>.argv (one element per line), .story, .prompt, .pid, .pwd,
 #   .peers (the peer-runs hook's output; only with STUDIO_UNIT_TAG set),
 #   .env (OMEGA_AUTOPILOT, STUDIO_RUN, STUDIO_DOCS_REV, STUDIO_REPAIR,
-#   STUDIO_GATE_HELD, STUDIO_SUITE_EVERY as KEY=value lines), .deadline
+#   STUDIO_GATE_HELD, STUDIO_SUITE_EVERY, STUDIO_GATE_MACH_HELD as KEY=value lines), .deadline
 #   (STUDIO_UNIT_DEADLINE and STUDIO_UNIT_WRAP_AT, `unset` when absent), .t0
 #   and .t1 (epoch seconds).
 # - Live count (#39): $CALLS/live/<pid> while a call runs; $CALLS/max holds
@@ -217,8 +217,8 @@ for a in "$@"; do printf '%s\n' "$a"; done > "$CALLS/$n.argv"
 printf '%s\n' "$id" > "$CALLS/$n.story"
 printf '%s\n' "$prompt" > "$CALLS/$n.prompt"
 pwd -P > "$CALLS/$n.pwd"
-printf 'OMEGA_AUTOPILOT=%s\nSTUDIO_RUN=%s\nSTUDIO_DOCS_REV=%s\nSTUDIO_REPAIR=%s\nSTUDIO_GATE_HELD=%s\nSTUDIO_SUITE_EVERY=%s\n' \
-  "${OMEGA_AUTOPILOT:-}" "${STUDIO_RUN:-}" "${STUDIO_DOCS_REV:-}" "${STUDIO_REPAIR:-}" "${STUDIO_GATE_HELD:-}" "${STUDIO_SUITE_EVERY:-}" > "$CALLS/$n.env"
+printf 'OMEGA_AUTOPILOT=%s\nSTUDIO_RUN=%s\nSTUDIO_DOCS_REV=%s\nSTUDIO_REPAIR=%s\nSTUDIO_GATE_HELD=%s\nSTUDIO_SUITE_EVERY=%s\nSTUDIO_GATE_MACH_HELD=%s\n' \
+  "${OMEGA_AUTOPILOT:-}" "${STUDIO_RUN:-}" "${STUDIO_DOCS_REV:-}" "${STUDIO_REPAIR:-}" "${STUDIO_GATE_HELD:-}" "${STUDIO_SUITE_EVERY:-}" "${STUDIO_GATE_MACH_HELD:-}" > "$CALLS/$n.env"
 env > "$CALLS/$n.fullenv"
 printf '%s %s\n' "${STUDIO_UNIT_DEADLINE:-unset}" "${STUDIO_UNIT_WRAP_AT:-unset}" > "$CALLS/$n.deadline"
 # #39: a unit session starts under the peers hook, as SessionStart runs it.
@@ -1228,9 +1228,9 @@ test_lanes_models_and_env() {
   LANES_CONFIG='{"overnight": {"model_task": "t-m", "model_final": "f-m", "model_finish": "x-m"}}'; export LANES_CONFIG
   lanes_fixture models integration A:-
   # A runner started under a gate holder must still not pass it on (D17).
-  STUDIO_GATE_HELD=12345; export STUDIO_GATE_HELD
+  STUDIO_GATE_HELD=12345; STUDIO_GATE_MACH_HELD=12345; export STUDIO_GATE_HELD STUDIO_GATE_MACH_HELD
   run_lanes start "$MFP"
-  unset STUDIO_GATE_HELD
+  unset STUDIO_GATE_HELD STUDIO_GATE_MACH_HELD
   for pair in "1 t-m" "2 f-m" "3 x-m"; do set -- $pair
     assert_eq "$2" "$(sed -n 4p "$CALLS/$1.argv" 2>/dev/null)" "call $1 runs with --model $2"
   done
@@ -1238,6 +1238,7 @@ test_lanes_models_and_env() {
   assert_contains "$CALLS/1.env" "^STUDIO_DOCS_REV=[0-9a-f]\{40\}$" "the docs revision"
   assert_contains "$CALLS/1.env" "^OMEGA_AUTOPILOT=1$" "autopilot is on"
   assert_contains "$CALLS/1.env" "^STUDIO_GATE_HELD=$" "STUDIO_GATE_HELD never reaches a session"
+  assert_contains "$CALLS/1.env" "^STUDIO_GATE_MACH_HELD=$" "nor STUDIO_GATE_MACH_HELD (#115 review 7)"
   assert_eq "$P" "$(cat "$CALLS/1.pwd" 2>/dev/null)" "a unit starts in START_DIR"
   assert_eq "/game-dev:execute --one" "$(cat "$CALLS/1.prompt" 2>/dev/null)" "the unit prompt"
 }
