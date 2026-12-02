@@ -21,7 +21,7 @@
 # >& <& &> &>> (as in 2>&1) are redirections, not separators. A simple
 # command is a Godot invocation when its first word (quotes removed; after
 # NAME=value assignments, the keywords ! { if then else elif do while until,
-# and the wrappers env, exec (-a NAME), command, builtin, eval (its first
+# and the wrappers env, exec (-a NAME), sudo (with -u/-g and the like), command, builtin, eval (its first
 # word only: this detector does not follow eval's quoted text, a shell's -c
 # string or $( … ); #125's nested-text queue completes it), time, nohup, nice,
 # timeout/gtimeout <n>, each matched by basename, so /usr/bin/env too) has a basename starting "godot" in any case, or is $GODOT, $GODOT_PATH
@@ -142,9 +142,11 @@ function json_main(   s, i, re, raw, cmd, c) {
 }
 # normalize CMD — CMD lowercased, with backslash-newlines, the $ of $'…' and
 # $"…", quotes and backslashes removed: the words as the shell runs them.
+# pipetext — the current pipeline's text (PSTART to CURK), its # comments
+# dropped, normalized: what a pipe into a shell may feed it.
 # prefilter CMD — 1 when CMD may hold a Godot run or a run of ms.
 function normalize(cmd,   t) {
-  t = nocomment(cmd); gsub(/\\\n/, "", t); gsub(/\$\047/, "\047", t); gsub(/\$"/, "\"", t); gsub(/[\047"\\]/, "", t)
+  t = cmd; gsub(/\\\n/, "", t); gsub(/\$\047/, "\047", t); gsub(/\$"/, "\"", t); gsub(/[\047"\\]/, "", t)
   return tolower(t)
 }
 # nocomment CMD — CMD without its # comments: a # at a word start, outside
@@ -167,6 +169,7 @@ function nocomment(cmd,   o, k, n, c, q, p) {
   }
   return o
 }
+function pipetext() { return normalize(nocomment(substr(CMD, PSTART, CURK - PSTART))) }
 function prefilter(cmd,   t) {
   t = normalize(cmd)
   return t ~ /godot/ || (MB != "" && (index(t, tolower(bn(MB))) || t ~ /[*?[]/))
@@ -255,9 +258,9 @@ function close_run(s, from, r,   n, k, m) {
 function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
   CMD = cmd; CLN = ln; CCOL = col; CSRC = (src == "" ? cmd : src)
   n = length(cmd); q = ""; cur = ""; inw = 0; nw = 0; nh = 0; PREVSEP = ""
-  if (mode == "json") CMDN = normalize(cmd)
+  PSTART = 1
   for (k = 1; k <= n; k++) {
-    c = substr(cmd, k, 1)
+    c = substr(cmd, k, 1); CURK = k
     # md: \ + newline is a line continuation (a joined fenced command).
     if (mode == "md" && q == "" && c == "\\" && substr(cmd, k + 1, 1) == "\n") { k++; continue }
     # json: \ + newline is a line continuation, outside single quotes.
@@ -309,8 +312,11 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
           if (line == hd[h]) break
         }
       }
-      nh = 0; continue
+      nh = 0; PSTART = k + 1; continue
     }
+    # json: a < or > (or &>) ends the word before it, unless that word is a
+    # file-descriptor number (2>&1): ./merge.sh>log runs ./merge.sh.
+    if (mode == "json" && inw && cur !~ /^[0-9]*$/ && (c == "<" || c == ">" || (c == "&" && substr(cmd, k + 1, 1) == ">"))) flush()
     # #66: >& <& &> &>> are redirections (2>&1), part of the word.
     if (c == "&" && (substr(cmd, k - 1, 1) == ">" || substr(cmd, k - 1, 1) == "<" || substr(cmd, k + 1, 1) == ">")) {
       if (!inw) ws_ = k; cur = cur c; inw = 1; we_ = k; continue
@@ -325,7 +331,7 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
     if (!inw) ws_ = k
     cur = cur c; inw = 1; we_ = k
   }
-  endcmd("end")
+  CURK = n + 1; endcmd("end")
 }
 function flush() { if (inw) { nw++; w[nw] = cur; wsp[nw] = ws_; wep[nw] = we_ }; cur = ""; inw = 0 }
 # endcmd SEP — end the simple command at separator SEP (&& || | ( ) or end
@@ -337,7 +343,11 @@ function endcmd(sep) {
   else if (mode == "json" && sep == "end" && (PREVSEP == "&&" || PREVSEP == "||" || PREVSEP == "|")) return
   nw = 0
   # A ( right after | is still fed by the pipe: | carries into the subshell.
-  if (mode == "json") { link(sep); if (!(sep == "(" && PREVSEP == "|")) PREVSEP = sep }
+  if (mode == "json") {
+    link(sep)
+    if (sep != "|" && !(sep == "(" && PREVSEP == "|")) PSTART = CURK + 1
+    if (!(sep == "(" && PREVSEP == "|")) PREVSEP = sep
+  }
 }
 # link SEP — the cwd sets after separator SEP. && keeps CUR; || and | fall
 # back to OUTER (an earlier command, a cd among them, may have failed or ran
@@ -360,6 +370,7 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, pre) {
     if (b == "env") { i++; while (i <= nw && (w[i] ~ /^-/ || w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (w[i] == "-u") i++; i++ }; continue }
     if (b == "command" && i < nw && w[i + 1] ~ /^-[A-Za-z]*[vV]/) return   # command -v X looks X up, never runs it
     if (b == "exec") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "-a") i++; i++ }; continue }
+    if (b == "sudo") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "--") { i++; break }; if (w[i] ~ /^-[ugCphrtUD]$/) i++; i++ }; continue }
     if (b == "command" || b == "builtin" || b == "time" || b == "nohup" || b == "eval") { i++; while (i <= nw && w[i] ~ /^-/) i++; continue }
     if (b == "nice") { i++; if (w[i] == "-n") i += 2; else while (i <= nw && w[i] ~ /^-/) i++; continue }
     if (b == "timeout" || b == "gtimeout") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "-s" || w[i] == "-k") i++; i++ }; i++; continue }
@@ -477,7 +488,7 @@ function names(x, p, arg,   f, n, k, A, c, tp) {
   if (p == "") return 0
   if (x ~ /[*?[]/) return globhit(x, p)
   if (substr(x, 1, 1) == "/") return hit(x, p)
-  if (substr(x, 1, 1) == "$") return hit(x, p) || tolower(bn(x)) == tolower(bn(p))
+  if (substr(x, 1, 1) == "$" || substr(x, 1, 1) == "~") return hit(x, p) || tolower(bn(x)) == tolower(bn(p))   # $VAR/… or ~/…: the base is unknown
   if (!arg && index(x, "/") == 0) return hit(x, p)
   tp = tolower(TOP)
   n = split(CUR, A, SUBSEP)
@@ -544,7 +555,7 @@ function is_m(i,   b, j, t, sh, f, d, sw, sstd, opts) {
   }
   if (sw) return names(w[sw], MB, 1)
   if (RWIN != "") return tolower(bn(RWIN)) == tolower(bn(MB))
-  return PREVSEP == "|" && index(CMDN, tolower(bn(MB))) > 0
+  return PREVSEP == "|" && index(pipetext(), tolower(bn(MB))) > 0
 }
 # subst_end S FROM — where the ) closing a $( whose body starts at FROM is,
 # quotes and nested parentheses tracked and heredoc bodies (<<X, <<-X,
