@@ -64,6 +64,18 @@ approval page in `artifacts/`.
     - the since check in `test_machine_windowed_takes_every_slot`
     - the registration check in `test_machine_stuck_mutex_frees_the_lane`
     - the bounded-want, stuck-mutex, setup-budget and contention tests now outlast a loaded machine: a 120 s holder, a 20 s bound, a 10 s budget, and tags that differ in more than case.
+- Review round 5: the ordering rule is now written down, as an invariant with a no-cycle argument in studio-gate's header, in place of round 4's own-project skip and `WANTW_MAX` bound.
+  - The invariant: a windowed run waits only on an older waiter that can make progress now. A shareable or short waiter that another caller's `gate.wantx` in its own project shuts out is skipped; an exclusive waiter is never skipped. There is no time bound.
+  - Waiter entries carry the class: `<since> <who> <class> <project>`.
+  - Fixed: a two-project four-party cycle that only the 900 s timer broke; an exclusive same-project waiter that a windowed run could overtake; and the overtaking of waiters older than 900 s.
+  - A slot a window cannot take is a named wait, never a busy-mutex wait. `slot_mk` reports a failed entry write.
+  - The run nonce is never passed on to the command, and a gate drops its own pid's slotwait entry at start.
+  - Tests:
+    - `test_machine_cross_project_cycle_breaks`
+    - `test_machine_exclusive_same_project_waiter_not_overtaken`
+    - `test_machine_long_waiter_not_overtaken`
+    - `test_machine_one_since_per_wait` (a `date` shim that moves a second on every call)
+    - `test_machine_own_leftovers_and_untakeable_slot`
 - Unchanged: the project lanes (main lane, short slot, `gate.wantx`); queueing a new run behind a live one (#115 item 3's second half, a non-goal); the installed copy (nothing is installed; the live runs keep the old gate until the operator reinstalls).
 
 ### 2026-11-30 — A whole suite that outgrew the gate cap runs as the project's sharded gate, or stops before it starts (#112)
