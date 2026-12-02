@@ -195,7 +195,8 @@ test_progress_scale_with_past_rows() {
   # many past rows and many stories must not make status do more work. Work, not
   # seconds (#76): the commands status spawns, with no history and with 3000 rows.
   # A per-row spawn adds thousands; reading all 30 runs instead of 20 adds 10 x k.
-  # Measured at 7aaa68a: N1 - N0 = 23 (the same in every run); the bound is 33.
+  # Measured: N1 - N0 = 23 in every run (312 -> 335 at 7aaa68a; 315 -> 338 with bash, dash,
+  # seq and bc shimmed too); the bound is that plus 5.
   _cmds="awk sed grep cat date git sort head tail wc cut tr basename dirname find ls stat readlink mkdir rm mv cp touch"
   _cmds="$_cmds sleep kill cksum uname sysctl getconf env sh expr hostname id paste comm uniq xargs tee od jq python3 perl"
   _cmds="$_cmds bash dash seq bc"
@@ -213,7 +214,7 @@ test_progress_scale_with_past_rows() {
   done
   _n1="$(st_spawns)"
   assert_eq 1 "$([ "$_n0" -gt 0 ] && echo 1 || echo 0)" "the shim counts status's commands ($_n0)"
-  assert_eq ok "$([ $(( _n1 - _n0 )) -lt 33 ] && echo ok || echo "$_n0 -> $_n1")" "3000 past rows add fewer than 33 spawns to status over the same 10 stories with none ($_n0 -> $_n1)"
+  assert_eq ok "$([ $(( _n1 - _n0 )) -le 28 ] && echo ok || echo "$_n0 -> $_n1")" "3000 past rows add at most 28 spawns to status over the same 10 stories with none ($_n0 -> $_n1)"
   assert_contains "$TMP/st.out" "rough: 2000 past units" "only the newest 20 runs' rows are read"
 }
 test_progress_held_single_plan_no_eta() {
