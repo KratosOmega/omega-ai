@@ -1946,7 +1946,7 @@ reg_lanes() {
 
 # start_session ARGS — the session in the background, its pid in CPID. Its
 # env words are LAUNCH_ENV (manifest mode: the story's, story_launch_env),
-# else the caps then OMEGA_AUTOPILOT=1; STUDIO_GATE_HELD never reaches a session (D17), nor an operator-shell
+# else the caps then OMEGA_AUTOPILOT=1; STUDIO_GATE_HELD and STUDIO_GATE_MACH_HELD never reach a session (D17), nor an operator-shell
 # STUDIO_SUITE_EVERY (only a manifest story's LAUNCH_ENV sets it).
 # Under a lane (LDIR set) the pid is also written to LDIR/cpid. The session
 # starts in UNIT_CWD when set (manifest mode's final-step units), else where
@@ -1958,7 +1958,7 @@ reg_lanes() {
 # watchdog's kill time and the time to wrap up by, in epoch seconds.
 start_session() {
   set -m 2>/dev/null || true   # own process group: a terminal Ctrl-C reaches only the runner (D6; a lane subshell too, D1c)
-  ( cd "${UNIT_CWD:-$(story_dir)}" && unset STUDIO_GATE_HELD STUDIO_SUITE_EVERY && eval "export ${LAUNCH_ENV:-$(caps_env) OMEGA_AUTOPILOT=1}" \
+  ( cd "${UNIT_CWD:-$(story_dir)}" && unset STUDIO_GATE_HELD STUDIO_GATE_MACH_HELD STUDIO_SUITE_EVERY && eval "export ${LAUNCH_ENV:-$(caps_env) OMEGA_AUTOPILOT=1}" \
       && STUDIO_UNIT_TAG="$UNIT_TAG" && export STUDIO_UNIT_TAG \
       && STUDIO_UNIT_DEADLINE="$UNIT_DEADLINE" && STUDIO_UNIT_WRAP_AT="$UNIT_WRAP_AT" && export STUDIO_UNIT_DEADLINE STUDIO_UNIT_WRAP_AT \
       && STUDIO_RUN_DIR="$RUN_DIR" && export STUDIO_RUN_DIR \

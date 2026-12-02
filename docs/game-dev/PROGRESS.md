@@ -85,6 +85,19 @@ approval page in `artifacts/`.
   - studio-setup's timer also starts when its gate re-enters by exec under a short-lane parent.
   - The header's first-come claim is narrowed to registered waiters.
   - Tests: `test_machine_nested_gate_ignores_reservation`; the first-come tests are deterministic (a slower older poller, both registered before release); the leftover check runs before any wait; a plain-file slot is reclaimed.
+- Review round 7:
+  - A starved window (past `WANTW_MAX`) drops its `gate.wantx` too, so its project's shareable and short callers get in.
+  - A gate that fails open on a slot it cannot take (heavy mode now does too, never "? in ?" for ever) leaves `heavy.open/<pid>`, so the gates its command starts are nested.
+  - A gate is nested only under a holder that is its ancestor (a ppid walk). The runner and the gate fixture unset `STUDIO_GATE_MACH_HELD`.
+  - The start cleanup drops its own pid's `gate.wantx`.
+  - The marker sweep removes only dead pids' markers.
+  - The header names the omitted edges, and the lane-nesting deadlock that predates #115 (not fixed here).
+  - Tests:
+    - `test_machine_starved_window_drops_its_reservation`
+    - `test_machine_untakeable_slot_fails_open_and_nests`
+    - `test_machine_mach_held_needs_an_ancestor`
+    - additions to the leftover, dead-holder and nested-reservation tests
+    - `STUDIO_GATE_MACH_HELD` in `test_lanes_models_and_env`
 - Unchanged: the project lanes (main lane, short slot, `gate.wantx`); queueing a new run behind a live one (#115 item 3's second half, a non-goal); the installed copy (nothing is installed; the live runs keep the old gate until the operator reinstalls).
 
 ### 2026-11-30 — A whole suite that outgrew the gate cap runs as the project's sharded gate, or stops before it starts (#112)

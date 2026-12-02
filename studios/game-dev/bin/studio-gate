@@ -73,16 +73,26 @@
 #       holds its machine entry);
 #   E6  heavy/light waiter -> a want no later than its own wait (WANTW_MAX caps it);
 #   E7  W -> an older waiter (the scan), E8  W -> an older want.
-# Edges to running holders: the lane (no hold-and-wait: an admitted caller that
-# cannot enter the machine gives the lane back), slots, the window marker, light
-# entries and the mutex (milliseconds; stale ones reclaimed) end when the
-# holder's command ends; a holder's command may wait on its own nested gate
-# (holder -> nested gate), and a nested gate takes no machine entry and ignores
-# gate.wantx (its parent holds what the reservation's owner waits for), so it
-# waits only on lane holders, which give the lane back. E6-E8 never point to a
-# later `since` (E7, E8 strictly earlier), so a cycle needs an E2 edge; E2
-# leaves only a shut-out waiter, and no E7 edge enters one (the invariant), E6
-# and E8 enter windowed callers, E2 exclusive ones: no cycle passes through E2.
+# Edges to holders: the lane (no hold-and-wait: an admitted caller that cannot
+# enter the machine gives the lane back; otherwise its holder is running), the
+# short slot (an exclusive caller waits for it; a short caller waits for a holder
+# in its own worktree), slots, the window marker, light entries, a failed-open
+# holder (heavy.open) and the mutex (milliseconds; stale ones reclaimed). A
+# running holder's command may wait on its own nested gate (holder -> nested
+# gate). A nested gate (its holder an ancestor, the variable alone is not
+# enough) takes no machine entry and ignores gate.wantx (its parent holds what
+# the reservation's owner waits for); a nested exclusive gate still posts a
+# gate.wantx while refused (an E2 target that holds no machine entry and waits
+# only on lane holders). So a nested gate waits only on lane holders, and these
+# are running commands: they end unless one of them in turn waits, through its
+# own nested gate, on the lane this gate's parent holds. That lane-nesting cycle
+# (H holds P1's lane and nests into P2, whose running holder R2 nests back into
+# P1) predates #115 and the machine slots; it is not handled here. E6-E8 never
+# point to a later `since` (E7, E8 strictly earlier), so a machine cycle needs
+# an E2 edge; E2 leaves only a shut-out waiter, and no E7 edge enters one (the
+# invariant), E6 and E8 enter windowed callers, E2 exclusive ones: no cycle
+# passes through E2. A starved window (past WANTW_MAX) drops its gate.wantx too:
+# its E2 edges go, and the scan may then wait on the waiters it had shut out.
 # Checked: the same-project case (W skips the waiter its own reservation shuts
 # out), the two-project four-party case (each W skips the waiter the other's
 # reservation shuts out), a nested gate under a slot or window holder versus a
@@ -204,6 +214,9 @@ DEMOTE="$ROOT/.studio/gate.short.demote.$$"
 MACH="${STUDIO_MACHINE_DIR:-${HOME:-}/.claude-gamedev/state/machine}"
 HEAVY="$MACH/heavy"; WANTW="$MACH/heavy.wantw"; MMUTEX="$MACH/heavy.mutex"
 LIGHT="$MACH/heavy.light"; WINMARK="$MACH/heavy.windowed"; WAITERS="$MACH/heavy.waiters"
+# OPEN: heavy.open/<pid>, a gate that failed open on a slot it cannot take and
+# runs without one (review 7): it still owns the gates its command starts.
+OPEN="$MACH/heavy.open"
 SLOTWAIT="$ROOT/.studio/gate.slotwait"
 # RUNMARK: written when the command starts (both locks held), removed on exit:
 # studio-setup's timed_gate starts its budget at it, never during a wait.
@@ -250,11 +263,14 @@ fi
 # Run markers a SIGKILLed gate left (unit_reap can KILL one) are dropped: a
 # reused pid would otherwise start studio-setup's budget at once. Our own pid's
 # leftover goes too: this gate has started nothing yet; so do the machine entries
-# a SIGKILLed gate with our reused pid left (review 4): they are not ours.
-rm -f "$RUNMARK" "$WAITERS/$$" "$LIGHT/$$" "$WANTW/$$" "$SLOTWAIT/$$"
+# a SIGKILLed gate with our reused pid left (review 4): they are not ours, nor
+# its gate.wantx reservation (review 7). Others' markers go only when their pid
+# is dead: a live non-gate pid is a re-entry that exec'd into its command, whose
+# launcher still waits for that marker (the nonce covers pid reuse).
+rm -f "$RUNMARK" "$WAITERS/$$" "$LIGHT/$$" "$WANTW/$$" "$SLOTWAIT/$$" "$WANTX/$$" "$OPEN/$$"
 for _rm in "$ROOT"/.studio/gate.run.*; do
   [ -f "$_rm" ] || continue
-  live_gate "${_rm##*.}" || rm -f "$_rm"
+  alive "${_rm##*.}" || rm -f "$_rm"
 done
 # The launcher's nonce is this gate's alone: kept for its run marker, never
 # passed on to the command (a nested gate would echo it into its own marker).
@@ -276,22 +292,38 @@ case "$HEAVY_N" in [1-8]) ;; *) HEAVY_N=2 ;; esac
 WANTW_MAX="${STUDIO_GATE_WANTW_MAX_SECONDS:-900}"
 case "$WANTW_MAX" in ''|*[!0-9]*) WANTW_MAX=900 ;; esac
 WANTW_MAX="${WANTW_MAX#"${WANTW_MAX%%[!0]*}"}"; WANTW_MAX="${WANTW_MAX:-0}"
-OWN_SLOTS=""; OWN_LIGHT=0; OWN_WIN=0; HAVE_MMUTEX=0; SB_WHO=""; SB_PID=""; SB_PROJ=""; SB_NOTE=""; MMODE=""
-# mach_holds PID — PID holds a slot, a light entry or the windowed marker.
+OWN_SLOTS=""; OWN_LIGHT=0; OWN_WIN=0; OWN_OPEN=0; HAVE_MMUTEX=0; SB_WHO=""; SB_PID=""; SB_PROJ=""; SB_NOTE=""; MMODE=""
+# mach_holds PID — PID holds a slot, a light entry, the windowed marker, or runs
+# failed open on a slot it could not take (heavy.open).
 mach_holds() {
   [ -f "$LIGHT/$1" ] && return 0
+  [ -f "$OPEN/$1" ] && return 0
   [ "$(rd "$WINMARK" pid)" = "$1" ] && return 0
   for _mh in "$HEAVY"/*; do [ "$(rd "$_mh" pid)" = "$1" ] && return 0; done
+  return 1
+}
+# is_ancestor PID — PID is an ancestor of this gate (a ppid walk from $$, at
+# most 64 steps): a holder named by a leaked variable or a reused pid is not.
+is_ancestor() {
+  _ia="$$"; _ii=0
+  while [ "$_ii" -lt 64 ]; do
+    _ia="$(ps -o ppid= -p "$_ia" 2>/dev/null | tr -d ' ')"
+    case "$_ia" in ''|0|1) return 1 ;; esac
+    [ "$_ia" != "$1" ] || return 0
+    _ii=$((_ii + 1))
+  done
   return 1
 }
 # NESTED_BY: the machine holder this gate runs under. STUDIO_GATE_MACH_HELD names
 # it down the whole chain (a nested gate passes it on to its own command, so a
 # grandchild in a third project is nested too); STUDIO_GATE_HELD, the direct
-# parent, is the fallback.
+# parent, is the fallback. Either counts only for a live gate holding a machine
+# entry that is an ancestor of this gate (review 7: a daemon or a run started
+# from inside a gate command inherits the variable, not the holder).
 NESTED_BY=""
 for _nb in "${STUDIO_GATE_MACH_HELD:-}" "${STUDIO_GATE_HELD:-}"; do
   [ -n "$_nb" ] && [ "$_nb" != "$$" ] || continue
-  if live_gate "$_nb" && mach_holds "$_nb"; then NESTED_BY="$_nb"; MACH_ON=0; break; fi
+  if live_gate "$_nb" && mach_holds "$_nb" && is_ancestor "$_nb"; then NESTED_BY="$_nb"; MACH_ON=0; break; fi
 done
 if [ "$WINDOWED" = 1 ] && [ -n "$NESTED_BY" ]; then
   printf "gate: windowed: nested under pid %s's machine entry — no window of its own\n" "$NESTED_BY" >&2
@@ -518,6 +550,7 @@ slot_try() {
       [ -f "$WANTW/$$" ] || { mkdir -p "$WANTW" 2>/dev/null && ( printf '%s %s %s\n' "$_st_me" "$WHO_T" "$ROOT" > "$WANTW/$$" ) 2>/dev/null; } ;;
     heavy)
       if [ -z "$_st_win" ] && [ -z "$_st_ww" ]; then
+        _st_live=0; _st_un=""
         _i=0; while [ "$_i" -lt "$HEAVY_N" ]; do
           if slot_mk "$_i"; then mmutex_drop; return 0; fi
           # No dir there after a failed mkdir: its holder just renamed it aside
@@ -527,8 +560,13 @@ slot_try() {
             mach_writable "$HEAVY" || { mmutex_drop; return 3; }
             if slot_mk "$_i"; then mmutex_drop; return 0; fi
           fi
+          # A stale holder the scan above could not remove is no wait that ends.
+          if [ -d "$HEAVY/$_i" ] && mach_stale "$HEAVY/$_i"; then _st_un="$_i"; else _st_live=1; fi
           _i=$((_i + 1))
         done
+        # Every slot of 0..N-1 is untakeable and none has a live holder: fail
+        # open, as a window does (review 7), never "? in ?" for ever.
+        if [ "$_st_live" = 0 ] && [ -n "$_st_un" ]; then SB_WHO="heavy/$_st_un"; mmutex_drop; return 4; fi
       fi ;;
     light)
       if [ -z "$_st_win" ] && [ -z "$_st_ww" ]; then
@@ -568,6 +606,8 @@ slot_release() {
   fi
   OWN_WIN=0
   if [ "$OWN_LIGHT" = 1 ]; then rm -f "$LIGHT/$$"; fi
+  if [ "$OWN_OPEN" = 1 ]; then rm -f "$OPEN/$$"; fi
+  OWN_OPEN=0
   OWN_LIGHT=0
 }
 # mach_open — the machine dir cannot be written: one line, and the run goes on
@@ -607,7 +647,11 @@ mach_enter() {
       0) MX_STUCK=0; rm -f "$SLOTWAIT/$$" "$WAITERS/$$"; return 0 ;;
       3) mach_open written; return 0 ;;
       4) printf 'gate: machine slot %s/%s cannot be taken (not a removable stale slot) — running without a machine slot\n' "$MACH" "$SB_WHO" >&2
-         MACH_ON=0; rm -f "$SLOTWAIT/$$" "$WANTW/$$" "$WAITERS/$$"; return 0 ;;
+         # It still owns the gates its command starts (review 7): heavy.open/<pid>
+         # makes them nested (mach_holds), as under any machine holder.
+         MACH_ON=0; rm -f "$SLOTWAIT/$$" "$WANTW/$$" "$WAITERS/$$"
+         mkdir -p "$OPEN" 2>/dev/null && ( printf '%s %s %s\n' "$(date +%s)" "$WHO_T" "$ROOT" > "$OPEN/$$" ) 2>/dev/null && OWN_OPEN=1
+         return 0 ;;
       1) MX_STUCK=0; break ;;
     esac
     _me_busy=$((_me_busy + 1))
@@ -654,6 +698,10 @@ mach_enter() {
     printf 'gate: windowed: waited %s s for every machine slot — no longer holding back other runs; still waiting\n' \
       "$(( $(date +%s) - SW_SINCE ))" >&2
     SW_SAID=1
+    # Its project too (review 7): the reservation goes, so the shareable and
+    # short callers it shut out can be admitted (and the scan may then wait on
+    # them, which is safe: they are not shut out any more).
+    rm -f "$WANTX/$$"
   fi
   SW_N=$((SW_N + 1))
   return 1
@@ -723,7 +771,7 @@ try_admit() {
       mutex_drop; return 0
     fi
   fi
-  if [ "$CLS" = exclusive ] && [ ! -f "$WANTX/$$" ]; then
+  if [ "$CLS" = exclusive ] && [ "$SW_SAID" = 0 ] && [ ! -f "$WANTX/$$" ]; then
     mkdir -p "$WANTX" 2>/dev/null && printf '%s %s\n' "$(date +%s)" "$WHO" > "$WANTX/$$"
   fi
   if [ -n "$_mp" ]; then BLK_WHO="$(rd "$LOCK" who)"; BLK_PID="$_mp"
@@ -906,7 +954,7 @@ run_once() {
   # holds a machine entry, else the one it is nested under (passed on, so a
   # grandchild gate in a third project is nested too).
   _mh="${NESTED_BY:-${STUDIO_GATE_MACH_HELD:-}}"
-  [ -z "$OWN_SLOTS" ] && [ "$OWN_WIN" = 0 ] && [ "$OWN_LIGHT" = 0 ] || _mh="$$"
+  [ -z "$OWN_SLOTS" ] && [ "$OWN_WIN" = 0 ] && [ "$OWN_LIGHT" = 0 ] && [ "$OWN_OPEN" = 0 ] || _mh="$$"
   # The marker holds the launcher's nonce (STUDIO_GATE_RUN_NONCE, studio-setup's),
   # so a launcher never mistakes a reused pid's leftover for this start.
   ( printf '%s\n' "$RUN_NONCE" > "$RUNMARK" ) 2>/dev/null
@@ -1103,7 +1151,7 @@ while :; do
     # mach_enter and while it waits for the machine with the lane given back, so
     # the scan always sees whom it shuts out (review 6). Shareable machine
     # waiters are not FIFO.
-    if [ "$CLS" = exclusive ] && [ "$MACH_ON" = 1 ] && [ ! -f "$WANTX/$$" ]; then
+    if [ "$CLS" = exclusive ] && [ "$MACH_ON" = 1 ] && [ "$SW_SAID" = 0 ] && [ ! -f "$WANTX/$$" ]; then
       mkdir -p "$WANTX" 2>/dev/null && ( printf '%s %s\n' "$(date +%s)" "$WHO" > "$WANTX/$$" ) 2>/dev/null
     fi
     if mach_enter; then rm -f "$WANTX/$$"; break; fi
