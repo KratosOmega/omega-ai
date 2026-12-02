@@ -967,12 +967,25 @@ test_machine_studio_run_takes_no_slot() {
   lanes_go h; assert_eq 0 "$(lanes_done h)" "the heavy run exits 0"
 }
 
+# lanes_hold TAG DIR [--windowed] — a gate run (who hold) that marks `s TAG`, holds
+# until $LANES_HOLD_DIR/hold-TAG exists (up to 120 s, past the stub's 30 s: a
+# loaded machine can take longer than that to set the rest of a test up), then
+# marks `e TAG`. Release it with lanes_unhold TAG.
+lanes_hold() {
+  lanes_bg "$1" "$2" -- sh "$LANES_GATE" ${3:-} hold -- sh -c '
+    printf "s %s\n" "$2" >> "$LANES_MARKS"
+    i=0; while [ ! -f "$1" ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
+    printf "e %s\n" "$2" >> "$LANES_MARKS"' sh "$LANES_HOLD_DIR/hold-$1" "$1"
+}
+lanes_unhold() { : > "$LANES_HOLD_DIR/hold-$1"; }
+
 test_machine_want_blocks_for_a_bounded_time() {
   lanes_repo ta; PA="$LR"; lanes_heavy "$PA" 1
   lanes_repo tb; PB="$LR"
   lanes_repo tc; PC="$LR"; lanes_heavy "$PC" 2
-  STUDIO_GATE_WANTW_MAX_SECONDS=8; export STUDIO_GATE_WANTW_MAX_SECONDS
-  lanes_suite h1 "$PA"; lanes_wait_mark '^s h1 '
+  # 20 s: h2's own start can take more than 8 s on a loaded machine (review 4).
+  STUDIO_GATE_WANTW_MAX_SECONDS=20; export STUDIO_GATE_WANTW_MAX_SECONDS
+  lanes_hold h1 "$PA"; lanes_wait_mark '^s h1'
   lanes_win W "$PB"; lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.wantw/*"
   lanes_go h2; lanes_suite h2 "$PC"
   lanes_wait_err h2 'windowed, waiting'
@@ -983,7 +996,7 @@ test_machine_want_blocks_for_a_bounded_time() {
   assert_contains "$TMP/err.W" '^gate: windowed: waited [0-9][0-9]* s for every machine slot — no longer holding back other runs; still waiting$' "the windowed waiter says so once"
   assert_eq 0 "$(starts W)" "and keeps waiting"
   unset STUDIO_GATE_WANTW_MAX_SECONDS
-  lanes_go h1; lanes_go W
+  lanes_unhold h1; lanes_go W
   assert_eq "0 0 0" "$(lanes_done h1) $(lanes_done h2) $(lanes_done W)" "all exit 0"
   assert_eq "no no" "$(lanes_overlap W h1) $(lanes_overlap W h2)" "the window still overlapped nothing"
 }
@@ -1019,18 +1032,19 @@ test_machine_nested_grandchild() {
   assert_not_contains "$TMP/err.g" 'waiting' "nobody waited on the grandparent"
 }
 # 3: setup's budget starts when its command starts, not while it waits for a window.
-# exclusive-scan: test_machine_setup_budget_skips_the_wait out (d) the 3 s setup budget must survive a longer wait for the window: the test fails only if the wait is counted, never because the stub was slow
+# The budget is 10 s (whole-second stamps and the post-command work count too;
+# review 4) and the wait for the window is longer: 11 s.
 test_machine_setup_budget_skips_the_wait() {
   lanes_repo sa; PA="$LR"
   lanes_repo sb; PB="$LR"
   printf '{"engine": "godot4", "gate_short_lane": "on", "worktree_setup": "true"}\n' > "$PB/.studio/config.json"
-  lanes_win W "$PA"; lanes_wait_mark '^s W '
-  lanes_bg S "$PB" -- env STUDIO_SETUP_TIMEOUT_SECONDS=3 STUDIO_SETUP_POLL_SECONDS=0.1 sh "$BIN/studio-setup"
+  lanes_hold W "$PA" --windowed; lanes_wait_mark '^s W'
+  lanes_bg S "$PB" -- env STUDIO_SETUP_TIMEOUT_SECONDS=10 STUDIO_SETUP_POLL_SECONDS=0.1 sh "$BIN/studio-setup"
   lanes_wait_file "$PB/.studio/gate.slotwait/*"
-  sleep 4
-  lanes_go W
+  sleep 11
+  lanes_unhold W
   assert_eq 0 "$(lanes_done W)" "the windowed run exits 0"
-  assert_eq 0 "$(lanes_done S)" "setup waited for the window, then ran inside its own 3 s budget"
+  assert_eq 0 "$(lanes_done S)" "setup waited for the window, then ran inside its own 10 s budget"
   assert_not_contains "$TMP/err.S" 'worktree setup failed' "no timeout"
 }
 # 4 (extends test_machine_dir_unwritable_fails_open): a machine dir that exists but is read-only.
@@ -1143,17 +1157,39 @@ test_machine_exclusive_keeps_reservation() {
 # few seconds the waiter gives the lane back, so a nested gate in its project runs.
 test_machine_stuck_mutex_frees_the_lane() {
   lanes_repo sm; P="$LR"
-  sh -c 'sleep 30; :' studio-gate >/dev/null 2>&1 & _fp=$!
+  # The fake owner lives until the test kills it (X needs 50 busy polls first).
+  sh -c 'sleep 300; :' studio-gate >/dev/null 2>&1 & _fp=$!
   mkdir -p "$STUDIO_MACHINE_DIR/heavy/0"; printf '%s\n' "$_fp" > "$STUDIO_MACHINE_DIR/heavy/0/pid"
   ln -s "$_fp" "$STUDIO_MACHINE_DIR/heavy.mutex"
   lanes_go X; lanes_x X "$P"
   lanes_wait_err X "waiting for the machine's mutex"
   assert_contains "$TMP/err.X" "^gate: waiting for the machine's mutex (pid $_fp) — the project lane is free meanwhile\$" "one line names the stuck owner"
+  # Review 4 (3): a waiter whose first try hit the busy mutex is registered too.
+  _xp="$(cat "$TMP/pid.X")"
+  assert_file "$STUDIO_MACHINE_DIR/heavy.waiters/$_xp" "its machine-wide waiter entry"
+  assert_file "$P/.studio/gate.slotwait/$_xp" "and its slotwait entry (status, gate_wait_of)"
   lanes_go Z
   lanes_bg Z "$P" -- env STUDIO_GATE_MACH_HELD="$_fp" sh "$LANES_GATE" z -- sh -c 'exec sh "$0"' "$LANES_STUB"
   assert_eq 0 "$(lanes_done Z)" "a gate nested under the stuck owner's slot gets the project lane"
   kill "$_fp" 2>/dev/null; wait "$_fp" 2>/dev/null
   assert_eq 0 "$(lanes_done X)" "once the owner is gone the waiter runs"
+}
+# Review 4 (1): a windowed run and an earlier waiter of its own project. The
+# waiter (h2) is shut out of its project lane by the windowed run's reservation
+# (gate.wantx), so the windowed run must not wait for h2's machine-wide entry:
+# within one project the lane and D5 order them.
+test_machine_windowed_and_older_waiter_same_project() {
+  lanes_repo oa; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo ob; PB="$LR"; lanes_heavy "$PB" 1
+  lanes_hold h1 "$PA"; lanes_wait_mark '^s h1'
+  lanes_go h2; lanes_suite h2 "$PB"
+  lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.waiters/*"
+  next_second
+  lanes_go W; lanes_win W "$PB"
+  lanes_wait_err W 'windowed: waiting'
+  lanes_unhold h1
+  assert_eq "0 0 0" "$(lanes_done h1) $(lanes_done h2) $(lanes_done W)" "no deadlock: all exit 0"
+  assert_eq "no" "$(lanes_overlap W h2)" "never together"
 }
 # Round 3 (first come, first served): a waiter killed by a signal leaves its
 # heavy.waiters entry behind; a windowed caller prunes it (and a reused pid's)
@@ -1162,22 +1198,25 @@ test_machine_killed_waiter_never_holds_a_window() {
   lanes_repo kwa; PA="$LR"; lanes_heavy "$PA" 1
   lanes_repo kwb; PB="$LR"; lanes_heavy "$PB" 1
   lanes_repo kwc; PC="$LR"
-  lanes_suite h "$PA"; lanes_wait_mark '^s h '
+  lanes_hold h "$PA"; lanes_wait_mark '^s h'
   lanes_suite k "$PB"; lanes_wait_err k 'waiting for a machine slot'
   _kp="$(cat "$TMP/pid.k")"
   lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.waiters/$_kp"
   kill -KILL "$_kp" 2>/dev/null
   lanes_done k >/dev/null
   assert_file "$STUDIO_MACHINE_DIR/heavy.waiters/$_kp" "a SIGKILLed waiter leaves its entry"
-  sleep 30 & _np=$!   # a live pid that is no studio-gate (a reused pid)
+  sleep 300 & _np=$!   # a live pid that is no studio-gate (a reused pid), alive for the whole test
   printf '1 studio-test /x\n' > "$STUDIO_MACHINE_DIR/heavy.waiters/$_np"
   next_second
   lanes_go W; lanes_win W "$PC"
   lanes_wait_err W 'windowed: waiting'
-  lanes_go h
+  lanes_unhold h
+  # Bounded (lanes_wait_mark's 30 s): it starts once the holder ends, never
+  # waiting on the dead or reused-pid entry, both older than it.
+  lanes_wait_mark '^s W '
+  assert_eq 1 "$(awk '$1 == "e" && $2 == "h" { e = NR } $1 == "s" && $2 == "W" { s = NR } END { print (e && s > e) ? 1 : 0 }' "$LANES_MARKS")" "the windowed run started after the holder ended"
   assert_eq 0 "$(lanes_done h)" "the holder exits 0"
-  assert_eq 0 "$(lanes_done W)" "the windowed run runs once the holder is done"
-  assert_not_contains "$TMP/err.W" 'waiting since before this run' "it never waited on the dead or reused-pid waiter"
+  assert_eq 0 "$(lanes_done W)" "the windowed run exits 0"
   assert_missing "$STUDIO_MACHINE_DIR/heavy.waiters/$_kp" "the killed waiter's entry is pruned"
   assert_missing "$STUDIO_MACHINE_DIR/heavy.waiters/$_np" "the reused pid's entry is pruned"
   kill "$_np" 2>/dev/null; wait "$_np" 2>/dev/null
@@ -1236,6 +1275,9 @@ test_machine_windowed_takes_every_slot() {
   lanes_wait_err W '^gate: windowed: waiting for every machine slot'
   _wp="$(cat "$TMP/pid.W")"
   assert_contains "$STUDIO_MACHINE_DIR/heavy.wantw/$_wp" '^[0-9][0-9]* probe .*/w3$' "the windowed waiter registers heavy.wantw/<pid>"
+  # Review 4 (2): one waiter, one `since`: its want and its slotwait entry agree.
+  lanes_wait_file "$P3/.studio/gate.slotwait/$_wp"
+  assert_eq "$(cut -d' ' -f1 "$STUDIO_MACHINE_DIR/heavy.wantw/$_wp")" "$(cut -d' ' -f1 "$P3/.studio/gate.slotwait/$_wp")" "the want's since is the wait's since"
   lanes_go h1; lanes_wait_mark '^e h1'
   assert_eq 0 "$(starts W)" "one free slot is not enough for a windowed run"
   lanes_suite h3 "$P1"
@@ -1326,4 +1368,5 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_dir_read_only_fails_open test_machine_want_first_come_first_served test_machine_windowed_waits_for_a_light_run \
   test_machine_nested_windowed_says_so \
   test_machine_contention_never_fails_open test_machine_exclusive_keeps_reservation test_machine_stuck_mutex_frees_the_lane \
-  test_machine_killed_waiter_never_holds_a_window
+  test_machine_killed_waiter_never_holds_a_window \
+  test_machine_windowed_and_older_waiter_same_project
