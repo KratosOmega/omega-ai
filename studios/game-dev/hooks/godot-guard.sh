@@ -30,8 +30,10 @@
 # xargs, find -exec, perl/python/node one-liners, caffeinate, arch or script,
 # env -S or -P, timeout --kill-after's own argument, variable indirection
 # (x=./merge.sh; $x), a symlink or copy of the script, or a cd through
-# CDPATH, or $'…' escapes that spell the name (only the $ is dropped). The
-# config is read with a flat sed: a gate_command or
+# CDPATH, $'…' escapes that spell the name (only the $ is dropped), brace
+# expansion ({./merge.sh,} or ./mer{g,}e.sh), text nested deeper than 3
+# levels, or a cost quadratic in a pathological input (a 100 KB word, 2000
+# pipe segments). The config is read with a flat sed: a gate_command or
 # merge_command value holding \" is not decoded, and fails open.
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
 unset LC_ALL; LC_COLLATE=C
@@ -96,10 +98,17 @@ EOF
 M=""
 if [ -n "${STUDIO_UNIT_TAG:-}" ]; then cfg_files; M="$(cfg_script merge_command)"; fi
 # parse_fail — the detector failed (an awk error). That never means allow:
-# when the text, lowercased without quotes or backslashes, names Godot or a
-# guarded script's basename, refuse it; otherwise allow.
+# when the command (decoded from the payload: never its cwd or transcript
+# path), with backslash-newlines joined, then quotes and backslashes removed
+# and lowercased, names Godot or a guarded script's basename, refuse it;
+# otherwise allow. A payload this small awk cannot read is refused whole.
 parse_fail() {
-  _pf_n="$(printf '%s' "$input" | LC_ALL=C tr -d "'\"\\\\" | LC_ALL=C tr 'A-Z' 'a-z')"
+  _pf_n="$(printf '%s' "$input" | LC_ALL=C awk 'BEGIN { RS = "\001" }
+    { if (!match($0, /"command"[ \t]*:[ \t]*"([^"\\]|\\.)*"/)) exit 3
+      s = substr($0, RSTART, RLENGTH); sub(/^"command"[ \t]*:[ \t]*"/, "", s); s = substr(s, 1, length(s) - 1)
+      o = ""; n = length(s)
+      for (i = 1; i <= n; i++) { c = substr(s, i, 1); if (c == "\\" && i < n) { i++; c = substr(s, i, 1); if (c == "n") c = "\n"; else if (c == "t") c = "\t" }; o = o c }
+      gsub(/\\\n/, "", o); gsub(/[\047"\\]/, "", o); printf "%s", tolower(o) }' 2>/dev/null)" || _pf_n="$(printf '%s' "$input" | LC_ALL=C tr 'A-Z' 'a-z')"
   _pf_hit=""
   case "$_pf_n" in *godot*) _pf_hit=1 ;; esac
   for _pf_s in ${M:+"$M"} ${G:+"$G"}; do

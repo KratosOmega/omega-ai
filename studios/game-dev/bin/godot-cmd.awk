@@ -21,7 +21,9 @@
 # >& <& &> &>> (as in 2>&1) are redirections, not separators. A simple
 # command is a Godot invocation when its first word (quotes removed; after
 # NAME=value assignments, the keywords ! { if then else elif do while until,
-# and the wrappers env, exec (-a NAME), command, builtin, eval, time, nohup, nice,
+# and the wrappers env, exec (-a NAME), command, builtin, eval (its first
+# word only: this detector does not follow eval's quoted text, a shell's -c
+# string or $( … ); #125's nested-text queue completes it), time, nohup, nice,
 # timeout/gtimeout <n>, each matched by basename, so /usr/bin/env too) has a basename starting "godot" in any case, or is $GODOT, $GODOT_PATH
 # or $GODOT_BIN (braces allowed). Its verdict:
 #   b  a word names gut_cmdln (a hand-built GUT run);
@@ -63,7 +65,9 @@
 #      is never m: git add, git commit -m, cat, grep, bash -n, command -v,
 #      studio-state ledger may name the script.
 # json mode reads \ + newline as a line continuation and $'…' and $"…" as
-# quotes (the $ goes; their escapes are not decoded), and skips a text
+# quotes (the $ goes; in $'…' a \ escapes the next byte, not decoded), drops
+# # comments (at a word start, outside quotes) from its normalized copy, and
+# skips a text
 # whose lowercased copy, without quotes and backslashes, holds neither
 # "godot" nor ms's basename nor a glob character (the prefilter).
 # In json mode a "$(…)" inside double quotes is one opaque piece of its word:
@@ -140,8 +144,28 @@ function json_main(   s, i, re, raw, cmd, c) {
 # $"…", quotes and backslashes removed: the words as the shell runs them.
 # prefilter CMD — 1 when CMD may hold a Godot run or a run of ms.
 function normalize(cmd,   t) {
-  t = cmd; gsub(/\\\n/, "", t); gsub(/\$\047/, "\047", t); gsub(/\$"/, "\"", t); gsub(/[\047"\\]/, "", t)
+  t = nocomment(cmd); gsub(/\\\n/, "", t); gsub(/\$\047/, "\047", t); gsub(/\$"/, "\"", t); gsub(/[\047"\\]/, "", t)
   return tolower(t)
+}
+# nocomment CMD — CMD without its # comments: a # at a word start, outside
+# quotes, to the end of its line (the newline is kept).
+function nocomment(cmd,   o, k, n, c, q, p) {
+  o = ""; q = ""; n = length(cmd); p = " "
+  for (k = 1; k <= n; k++) {
+    c = substr(cmd, k, 1)
+    if (q == "\047") { if (c == "\047") q = ""; o = o c; p = c; continue }
+    if (q == "\"" || q == "A") {
+      if (c == "\\" && k < n) { o = o c substr(cmd, k + 1, 1); k++; p = "x"; continue }
+      if ((q == "\"" && c == "\"") || (q == "A" && c == "\047")) q = ""
+      o = o c; p = c; continue
+    }
+    if (c == "\\" && k < n) { o = o c substr(cmd, k + 1, 1); k++; p = "x"; continue }
+    if (c == "$" && substr(cmd, k + 1, 1) == "\047") { q = "A"; o = o c substr(cmd, k + 1, 1); k++; p = "x"; continue }
+    if (c == "\047" || c == "\"") { q = c; o = o c; p = c; continue }
+    if (c == "#" && index(" \t\n;&|()", p)) { while (k < n && substr(cmd, k + 1, 1) != "\n") k++; continue }
+    o = o c; p = c
+  }
+  return o
 }
 function prefilter(cmd,   t) {
   t = normalize(cmd)
@@ -239,6 +263,8 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
     # json: \ + newline is a line continuation, outside single quotes.
     if (mode == "json" && q != "\047" && c == "\\" && substr(cmd, k + 1, 1) == "\n") { k++; continue }
     if (q == "\047") { if (c == "\047") q = ""; else cur = cur c; we_ = k; continue }
+    # $'…': \ escapes the next byte (the escape itself is not decoded).
+    if (q == "A") { if (c == "\\" && k < n) { k++; cur = cur substr(cmd, k, 1) } else if (c == "\047") q = ""; else cur = cur c; we_ = k; continue }
     if (q == "\"") {
       if (c == "\\" && k < n) { k++; cur = cur substr(cmd, k, 1); we_ = k; continue }
       # json: a "$(…)" is one opaque piece of the word, heredoc bodies and
@@ -253,7 +279,8 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
     }
     if (c == "\\" && k < n) { if (!inw) ws_ = k; k++; cur = cur substr(cmd, k, 1); inw = 1; we_ = k; continue }
     # json: $'…' and $"…" (ANSI-C and locale quoting) are quotes; the $ goes.
-    if (mode == "json" && c == "$" && (substr(cmd, k + 1, 1) == "\047" || substr(cmd, k + 1, 1) == "\"")) { if (!inw) ws_ = k; inw = 1; we_ = k; continue }
+    if (mode == "json" && c == "$" && substr(cmd, k + 1, 1) == "\047") { if (!inw) ws_ = k; k++; q = "A"; inw = 1; we_ = k; continue }
+    if (mode == "json" && c == "$" && substr(cmd, k + 1, 1) == "\"") { if (!inw) ws_ = k; inw = 1; we_ = k; continue }
     if (c == "\047" || c == "\"") { if (!inw) ws_ = k; q = c; inw = 1; we_ = k; continue }
     if (c == "#" && !inw) { e = index(substr(cmd, k), "\n"); if (e == 0) break; k += e - 2; continue }
     # <<< is a here-string, one word (not a heredoc at its second <).
@@ -309,7 +336,8 @@ function endcmd(sep) {
   if (nw) check()
   else if (mode == "json" && sep == "end" && (PREVSEP == "&&" || PREVSEP == "||" || PREVSEP == "|")) return
   nw = 0
-  if (mode == "json") { link(sep); PREVSEP = sep }
+  # A ( right after | is still fed by the pipe: | carries into the subshell.
+  if (mode == "json") { link(sep); if (!(sep == "(" && PREVSEP == "|")) PREVSEP = sep }
 }
 # link SEP — the cwd sets after separator SEP. && keeps CUR; || and | fall
 # back to OUTER (an earlier command, a cd among them, may have failed or ran
@@ -418,14 +446,21 @@ function sunion(a, b,   n, k, B) { n = split(b, B, SUBSEP); for (k = 1; k <= n; 
 # globhit X P — X holds a glob character: 1 when its last component, as a
 # glob, matches P's basename (in any case). It fails closed: the shell may
 # expand it to the script.
-function globhit(x, p,   g, r, k, c) {
+function globhit(x, p,   g, r, k, c, e) {
   g = tolower(bn(x)); r = "^"
   for (k = 1; k <= length(g); k++) {
     c = substr(g, k, 1)
     if (c == "*") r = r ".*"; else if (c == "?") r = r "."
-    else if (c == "[" && index(substr(g, k + 2), "]")) { r = r "["; if (substr(g, k + 1, 1) == "!") { r = r "^"; k++ } }
-    else if (c == "[") r = r "\\["
-    else if (c == "]") r = r (index(r, "[") ? "]" : "\\]")
+    else if (c == "[") {
+      # A bracket expression matches one character: "." (wider than the set,
+      # so it fails closed). A ] right after [, [! or [^ is a member; with no
+      # closing ] the [ is a plain character.
+      e = k + 1; if (substr(g, e, 1) == "!" || substr(g, e, 1) == "^") e++
+      if (substr(g, e, 1) == "]") e++
+      while (e <= length(g) && substr(g, e, 1) != "]") e++
+      if (e <= length(g)) { r = r "."; k = e } else r = r "\\["
+    }
+    else if (c == "]") r = r "\\]"
     else if (index(".+()^$|{}\\/", c)) r = r "\\" c
     else r = r c
   }
@@ -457,30 +492,59 @@ function names(x, p, arg,   f, n, k, A, c, tp) {
 }
 # is_m I — 1 when the simple command from word I runs the merge script
 # (verdict m; see the header).
-function is_m(i,   b, j, t, sh, f) {
+# rdr J — word J is a redirection: how many words it takes (an operator
+# alone takes its target too), 0 when it is none. A < target goes to RWIN.
+function rdr(j,   t) {
+  t = w[j]
+  if (t ~ /^([0-9]*|&)(<|>|>>|<>|>\||<&|>&)$/) { if (t ~ /^[0-9]*<$/) RWIN = w[j + 1]; return 2 }
+  if (t ~ /^[0-9]*<[^<>&]/) { RWIN = t; sub(/^[0-9]*</, "", RWIN); return 1 }
+  if (t ~ /^([0-9]*|&)(>|>>|<>|>&|<&)/) return 1
+  return 0
+}
+function is_m(i,   b, j, t, sh, f, d, sw, sstd, opts) {
   if (names(w[i], MB, 0)) return 1
   b = bn(w[i])
   if (b == "." || b == "source") return i < nw && names(w[i + 1], MB, 1)
   sh = (b ~ /^(sh|bash|zsh|dash|ksh|mksh|pdksh|csh|tcsh)$/)
-  if (!sh && b !~ /^(python[0-9.]*|node|ruby|perl|deno|bun)$/) return 0
-  for (j = i + 1; j <= nw; j++) {
-    t = w[j]
-    if (t == "--" || (sh && t == "-")) { j++; break }
-    if (t !~ /^[-+]./) break
-    if (sh && (t ~ /^[-+]O$/ || t == "--rcfile" || t == "--init-file")) { j++; continue }
-    if (sh && t ~ /^-[^-]*[cn]/) return 0
-    if (!sh && t ~ /^-[^-]*[cem]/) return 0
-    if (sh && t ~ /^[-+][^-]*o$/) j++
+  if (!sh) {
+    if (b !~ /^(python[0-9.]*|node|ruby|perl|deno|bun)$/) return 0
+    for (j = i + 1; j <= nw; j++) {
+      t = w[j]
+      if (t == "--") { j++; break }
+      if (t !~ /^[-+]./) break
+      if (t ~ /^-[^-]*[cem]/) return 0
+    }
+    return j <= nw && names(w[j], MB, 1)
   }
-  # No script argument: the shell reads stdin. Fed by a pipe, it runs what
-  # the text names (fail closed: the text holds the script's basename);
-  # sh < FILE (or <FILE, 0<FILE) with the script's basename runs it; a
-  # here-string's first word is the command.
-  if (j > nw) return sh && PREVSEP == "|" && index(CMDN, tolower(bn(MB))) > 0
-  if (sh && w[j] ~ /^[0-9]*<$/) { f = w[j + 1]; return f != "" && tolower(bn(f)) == tolower(bn(MB)) }
-  if (sh && w[j] ~ /^[0-9]*<[^<]/) { f = w[j]; sub(/^[0-9]*</, "", f); return tolower(bn(f)) == tolower(bn(MB)) }
-  if (sh && (w[j] == "<<<" || w[j] ~ /^<<</)) { f = (w[j] == "<<<") ? w[j + 1] : substr(w[j], 4); sub(/[ \t\n;&|].*/, "", f); return f != "" && names(f, MB, 0) }
-  return names(w[j], MB, 1)
+  # A shell: redirections may stand anywhere. The first word after the
+  # options (- and -- end them; -O, +O, --rcfile, --init-file and an -o
+  # cluster take an argument) is the script; -c or -n means none (#125 follows
+  # -c); -s, or no script word, reads stdin: sh < FILE (or <FILE, 0<FILE)
+  # with the script's basename runs it, and so does a pipe into the shell
+  # when the text holds the basename; a here-string's first word is the
+  # command.
+  RWIN = ""; sstd = 0; opts = 1; sw = 0
+  for (j = i + 1; j <= nw; j++) {
+    if ((d = rdr(j)) > 0) { j += d - 1; continue }
+    t = w[j]
+    if (t == "<<<" || t ~ /^<<</) { f = (t == "<<<") ? w[j + 1] : substr(t, 4); sub(/[ \t\n;&|].*/, "", f); return f != "" && names(f, MB, 0) }
+    if (sw || sstd) continue
+    if (opts) {
+      if (t == "--" || t == "-") { opts = 0; continue }
+      if (t ~ /^[-+]./) {
+        if (t ~ /^[-+]O$/ || t == "--rcfile" || t == "--init-file") { j++; continue }
+        if (t ~ /^-[^-]*[cn]/) return 0
+        if (t ~ /^-[^-]*s/) { sstd = 1; continue }
+        if (t ~ /^[-+][^-]*o$/) j++
+        continue
+      }
+      opts = 0
+    }
+    sw = j
+  }
+  if (sw) return names(w[sw], MB, 1)
+  if (RWIN != "") return tolower(bn(RWIN)) == tolower(bn(MB))
+  return PREVSEP == "|" && index(CMDN, tolower(bn(MB))) > 0
 }
 # subst_end S FROM — where the ) closing a $( whose body starts at FROM is,
 # quotes and nested parentheses tracked and heredoc bodies (<<X, <<-X,
