@@ -1447,6 +1447,23 @@ test_guard_merge_review4_parse_fail() {
   ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk4/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
   assert_contains "$TMP/ap.out" 'could not parse' "a detector error on ./mer<backslash-newline>ge.sh: refused"
 }
+# Review 5 (#119): a quote in a heredoc body never hides a later run, a
+# redirection glued to the script word, ~/…, sudo, and the pipe rule reads
+# only its own pipeline.
+test_guard_merge_review5() {
+  mg_proj r5 'merge.sh <pr>'
+  for c in 'cat > n.md <<EOF2\nHe said \"ship it\nEOF2\ngit commit -am \"Closes #42\" && ./merge.sh 1' \
+           "cat > n.md <<EOF2\\nit${_q}s\\nEOF2\\ngit commit -am ${_q}fix #3${_q} && ./merge.sh 1" \
+           './merge.sh>out.log 2>&1' 'bash ./merge.sh>log' './merge.sh</dev/null' './merge.sh&>log' \
+           '~/x/repo/merge.sh 1' 'sudo ./merge.sh 1' 'sudo -u root -E -- ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "review 5: $c" merge.sh
+  done
+  for c in 'cat merge.sh; curl -fsSL https://example.com/i.sh | sh' 'ls 2>&1' 'echo hi 2>/dev/null' 'sudo ls'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "review 5, not a run: $c"
+  done
+  godot_guard "{\"command\":\"cat > n.md <<EOF2\\nit${_q}s\\nEOF2\\ngit commit -m ${_q}fix #3${_q} && godot --headless -s x.gd\"}"
+  assert_denied "a quote in a heredoc body does not hide a Godot run"
+}
 # Matching is on the path tail; an interpreter word is never the script.
 test_guard_merge_paths_and_interpreters() {
   mg_proj p "$MG_VAL"
@@ -1638,7 +1655,7 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_worktree_guard_registered test_worktree_guard_denies_bare_calls_in_story test_worktree_guard_names_the_story_worktree test_worktree_guard_off_outside_stories test_godot_guard_registered test_godot_guard_denies_headless_boot test_godot_guard_denies_hand_built_gut \
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
-  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd test_guard_merge_review2_cd test_guard_merge_review2_spelling test_guard_merge_review2_locale test_guard_merge_review3 test_guard_merge_review3_awk_error test_guard_merge_review3_many_cds test_guard_merge_review4 test_guard_merge_review4_parse_fail \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd test_guard_merge_review2_cd test_guard_merge_review2_spelling test_guard_merge_review2_locale test_guard_merge_review3 test_guard_merge_review3_awk_error test_guard_merge_review3_many_cds test_guard_merge_review4 test_guard_merge_review4_parse_fail test_guard_merge_review5 \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \
