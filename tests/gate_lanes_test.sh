@@ -1175,7 +1175,7 @@ test_machine_stuck_mutex_frees_the_lane() {
   assert_file "$STUDIO_MACHINE_DIR/heavy.waiters/$_xp" "its machine-wide waiter entry"
   assert_file "$P/.studio/gate.slotwait/$_xp" "and its slotwait entry (status, gate_wait_of)"
   lanes_go Z; : > "$TMP/sm-go"
-  lanes_wait_mark '^e Z '
+  lanes_wait_mark '^e Z$'   # an end mark is `e TAG`, nothing after it
   assert_eq 1 "$(starts Z)" "a gate nested under the stuck owner's slot gets the project lane"
   pkill -P "$_fp" 2>/dev/null; kill "$_fp" 2>/dev/null; wait "$_fp" 2>/dev/null
   assert_eq 0 "$(lanes_done X)" "once the owner is gone the waiter runs"
@@ -1239,6 +1239,7 @@ test_machine_exclusive_same_project_waiter_not_overtaken() {
   lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.waiters/$(cat "$TMP/pid.X")"
   next_second
   lanes_go W; lanes_win W "$PA"
+  lanes_wait_file "$TMP/pid.W"   # written by lanes_bg's subshell, maybe not yet
   lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.wantw/$(cat "$TMP/pid.W")"
   lanes_unhold c
   assert_eq "0 0 0" "$(lanes_done c) $(lanes_done X) $(lanes_done W)" "all exit 0"
@@ -1260,6 +1261,7 @@ test_machine_long_waiter_not_overtaken() {
   lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.waiters/$(cat "$TMP/pid.h")"
   sleep 8   # h has now waited past WANTW_MAX
   lanes_go W; lanes_win W "$PB"
+  lanes_wait_file "$TMP/pid.W"   # written by lanes_bg's subshell, maybe not yet
   lanes_wait_file "$STUDIO_MACHINE_DIR/heavy.wantw/$(cat "$TMP/pid.W")"
   lanes_unhold c
   assert_eq "0 0 0" "$(lanes_done c) $(lanes_done h) $(lanes_done W)" "all exit 0"
@@ -1382,9 +1384,15 @@ test_machine_starved_window_drops_its_reservation() {
   STUDIO_GATE_WANTW_MAX_SECONDS=30; export STUDIO_GATE_WANTW_MAX_SECONDS
   lanes_hold k "$PB"; lanes_wait_mark '^s k'
   lanes_go W; lanes_win W "$PA"; lanes_wait_err W 'windowed: waiting'
+  lanes_wait_file "$TMP/pid.W"; _wp="$(cat "$TMP/pid.W")"
+  lanes_wait_file "$PA/.studio/gate.wantx/$_wp"
   lanes_go s; lanes_suite s "$PA"
-  lanes_wait_err s 'reserved'
+  # Its first waiting line names whoever holds PA's lane at that poll (W itself,
+  # inside mach_enter, or W's reservation), and a shareable caller prints only its
+  # first refusal and then once a minute: so the check is on the reservation.
+  lanes_wait_err s '^gate: waiting for'
   assert_eq 0 "$(starts s)" "a fresh reservation holds the shareable caller back"
+  assert_file "$PA/.studio/gate.wantx/$_wp" "the window's reservation stands"
   _i=0; while ! grep -q 'no longer holding back' "$TMP/err.W" 2>/dev/null && [ "$_i" -lt 900 ]; do sleep 0.1; _i=$((_i + 1)); done
   assert_contains "$TMP/err.W" 'no longer holding back' "the window passes its bound (up to 90 s)"
   lanes_wait_mark '^s s '
@@ -1417,7 +1425,7 @@ test_machine_untakeable_slot_fails_open_and_nests() {
   lanes_wait_err W 'cannot be taken'
   lanes_hold k "$PK"; lanes_wait_mark '^s k'
   : > "$TMP/ut-go"
-  lanes_wait_mark '^e W '
+  lanes_wait_mark '^e W$'   # an end mark is `e TAG`, nothing after it
   assert_eq 0 "$(awk '$1 == "e" && $2 == "k" { n++ } END { print n + 0 }' "$LANES_MARKS")" "the window's gate in another project ran while k held the slot: it is nested"
   assert_eq 0 "$(lanes_done W)" "the window exits 0"
   lanes_unhold k; assert_eq 0 "$(lanes_done k)" "k exits 0"
