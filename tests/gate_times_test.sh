@@ -202,6 +202,23 @@ test_learned_cap_skips_bad_rows() {
   assert_eq "" "$(cap "$F" nobody 4 60)" "another who has no rows"
 }
 
+# #112: the whole-suite median studio-test's early stop reads (and gate_learned_cap is built on).
+median() { sh -c '. "$1/gate-times.sh"; gate_median "$2" "$3"' sh "$BIN" "$1" "$2"; }
+test_gate_median() {
+  F="$TMP/med.times"; : > "$F"
+  lcap_rows "$F" w main 0 100 300 200 500
+  assert_eq "" "$(median "$F" w)" "4 rows print nothing"
+  lcap_rows "$F" w main 0 400
+  assert_eq "300 5" "$(median "$F" w)" "the nearest-rank median and the row count"
+  lcap_rows "$F" w main 1 9000
+  lcap_rows "$F" w short 0 9000
+  assert_eq "300 5" "$(median "$F" w)" "an rc-1 row and a short-lane row are skipped"
+  F="$TMP/med50.times"; : > "$F"
+  _i=1; while [ "$_i" -le 60 ]; do lcap_rows "$F" w main 0 $((_i * 10)); _i=$((_i + 1)); done
+  assert_eq "350 50" "$(median "$F" w)" "only the newest 50 rows count (110..600: the 25th is 350)"
+  assert_eq "" "$(median "$TMP/absent.times" w)" "no file: nothing"
+}
+
 test_learned_cap_factor_zero() {
   F="$TMP/lc0.times"; : > "$F"
   lcap_rows "$F" w main 0 600 600 600 600 600
@@ -217,4 +234,4 @@ run_tests test_gt_rows_rejects_wrong_rc test_gate_times_row_shape test_gate_time
   test_gate_times_keeps_4_field_rows test_gate_times_14_day_retention test_gate_times_line_cap \
   test_gate_times_concurrent_no_loss test_gate_times_mutex_fallback \
   test_gate_times_holds_filters_and_orders test_learned_cap_needs_five_rows test_learned_cap_median_and_clamp \
-  test_learned_cap_skips_bad_rows test_learned_cap_factor_zero
+  test_learned_cap_skips_bad_rows test_learned_cap_factor_zero test_gate_median
