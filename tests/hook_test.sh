@@ -1405,8 +1405,10 @@ test_guard_gate_script_denied() {
   for c in 'bash .github/scripts/run-tests.sh' '. .github/scripts/run-tests.sh'; do
     gs_guard "$GQ" "$c"; assert_g_denied "from the root: $c"
   done
-  gs_guard "$GQ" 'cd x && env A=1 timeout 60 .github/scripts/run-tests.sh | tail -5'
+  gs_guard "$GQ" 'cd . && env A=1 timeout 60 .github/scripts/run-tests.sh | tail -5'
   assert_g_denied "wrappers dropped, the pipe outside" '\.github/scripts/run-tests\.sh'
+  # Review fix 2: a cd moves the cwd, so after cd x the same words name x/.github/…, not the gate script.
+  gs_guard "$GQ" 'cd x && env A=1 timeout 60 .github/scripts/run-tests.sh | tail -5'; assert_allowed "after cd x the path is x/.github/scripts/run-tests.sh"
   gs_guard "$GQ" 'Godot --import . ; .github/scripts/run-tests.sh'
   assert_contains "$TMP/ap.out" '(keep any cd/env before it)\\ngame-dev: refused a direct run' "c, then g"
   gs_guard "$GQ" '.github/scripts/run-tests.sh; Godot --path .'
