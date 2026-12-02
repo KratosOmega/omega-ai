@@ -1354,10 +1354,11 @@ test_guard_merge_review2_spelling() {
   for c in "./mer${_q}${_q}ge.sh 1" './merge\\.sh 1' './mer\"ge\".sh 1' './mer\\\nge.sh 1' './MERGE.sh 1' './Merge.SH 1' \
            '/usr/bin/env ./merge.sh 1' '/usr/bin/nice ./merge.sh 1' '/usr/bin/time ./merge.sh 1' '/usr/bin/nohup ./merge.sh 1' \
            'eval ./merge.sh 1' 'ksh ./merge.sh 1' 'mksh ./merge.sh' 'csh ./merge.sh' 'tcsh ./merge.sh' \
-           'sh < merge.sh' 'bash <merge.sh' 'exec -a x ./merge.sh 1' './merg*.sh 1' './m?rge.sh 1'; do
+           'sh < merge.sh' 'bash <merge.sh' 'exec -a x ./merge.sh 1' './merg*.sh 1' './m?rge.sh 1' \
+           'bash <<< ./merge.sh' 'bash <<<./merge.sh'; do
     mg_guard "$MQ" "$c" u1; assert_m_denied "spelled, cased, wrapped or indirect: $c" merge.sh
   done
-  for c in 'cat merge.sh' 'git add MERGE.sh' 'echo ./merg*.sh' 'ls ./m?rge.sh' 'sh -n merge.sh'; do
+  for c in 'cat merge.sh' 'git add MERGE.sh' 'echo ./merg*.sh' 'ls ./m?rge.sh' 'sh -n merge.sh' 'cat <<< ./merge.sh'; do
     mg_guard "$MQ" "$c" u1; assert_allowed "a mention, not a run: $c"
   done
 }
