@@ -1191,6 +1191,106 @@ test_machine_windowed_and_older_waiter_same_project() {
   assert_eq "0 0 0" "$(lanes_done h1) $(lanes_done h2) $(lanes_done W)" "no deadlock: all exit 0"
   assert_eq "no" "$(lanes_overlap W h2)" "never together"
 }
+# Review 5 (1): the cross-project four-party cycle. Slots are full (a holder in a
+# third project); shareable H in A waits from t0, H' in B from t1; windowed W in B
+# (t2, its wantx shuts H' out of B) and W2 in A (t3, shuts H out of A). Each
+# windowed run must skip the waiter another's reservation shuts out, or the
+# machine idles until t0 + 900 s.
+test_machine_cross_project_cycle_breaks() {
+  lanes_repo xpa; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo xpb; PB="$LR"; lanes_heavy "$PB" 1
+  lanes_repo xpc; PC="$LR"; lanes_heavy "$PC" 1
+  lanes_hold c "$PC"; lanes_wait_mark '^s c'
+  lanes_go h; lanes_suite h "$PA"; lanes_wait_err h 'waiting for a machine slot'
+  next_second
+  lanes_go hb; lanes_suite hb "$PB"; lanes_wait_err hb 'waiting for a machine slot'
+  next_second
+  lanes_go W; lanes_win W "$PB"; lanes_wait_err W 'windowed: waiting'
+  next_second
+  lanes_go V; lanes_win V "$PA"; lanes_wait_err V 'windowed: waiting'
+  lanes_unhold c
+  # Each lanes_done waits at most 30 s: far under the 900 s the cycle would take.
+  assert_eq "0 0 0 0 0" "$(lanes_done c) $(lanes_done W) $(lanes_done V) $(lanes_done h) $(lanes_done hb)" "all five finish: no cycle"
+  _over=0
+  for _t in W V; do for _u in c h hb W V; do
+    [ "$_t" = "$_u" ] || [ "$(lanes_overlap "$_t" "$_u")" = no ] || _over=$((_over + 1))
+  done; done
+  assert_eq 0 "$_over" "no window overlapped anything"
+}
+# Review 5 (2): an exclusive waiter of the windowed run's own project is never
+# shut out by its reservation (exclusive callers ignore gate.wantx), so the
+# windowed run must let the older one go first.
+test_machine_exclusive_same_project_waiter_not_overtaken() {
+  lanes_repo esa; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo esc; PC="$LR"; lanes_heavy "$PC" 1
+  lanes_hold c "$PC"; lanes_wait_mark '^s c'
+  lanes_go X; lanes_x X "$PA"; lanes_wait_err X 'waiting for a machine slot'
+  next_second
+  lanes_go W; lanes_win W "$PA"; lanes_wait_err W 'windowed: waiting'
+  lanes_unhold c
+  assert_eq "0 0 0" "$(lanes_done c) $(lanes_done X) $(lanes_done W)" "all exit 0"
+  assert_eq "c X W" "$(awk '$1 == "s" { printf "%s%s", s, $2; s = " " }' "$LANES_MARKS")" "the older exclusive waiter runs before the later window"
+}
+# Review 5 (3): a waiter that has waited longer than WANTW_MAX is still older:
+# a later windowed run lets it go first (the scan has no time bound).
+test_machine_long_waiter_not_overtaken() {
+  lanes_repo lwa; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo lwb; PB="$LR"
+  lanes_repo lwc; PC="$LR"; lanes_heavy "$PC" 1
+  STUDIO_GATE_WANTW_MAX_SECONDS=7; export STUDIO_GATE_WANTW_MAX_SECONDS
+  lanes_hold c "$PC"; lanes_wait_mark '^s c'
+  lanes_go h; lanes_suite h "$PA"; lanes_wait_err h 'waiting for a machine slot'
+  sleep 8   # h has now waited past WANTW_MAX
+  lanes_go W; lanes_win W "$PB"; lanes_wait_err W 'windowed: waiting'
+  lanes_unhold c
+  assert_eq "0 0 0" "$(lanes_done c) $(lanes_done h) $(lanes_done W)" "all exit 0"
+  unset STUDIO_GATE_WANTW_MAX_SECONDS
+  assert_eq "c h W" "$(awk '$1 == "s" { printf "%s%s", s, $2; s = " " }' "$LANES_MARKS")" "the long waiter still goes first"
+}
+# Review 4/5 (2, 4): one waiter, one `since`. A `date` that moves a second on
+# every call makes the old code's two clock reads disagree.
+test_machine_one_since_per_wait() {
+  lanes_repo osa; PA="$LR"; lanes_heavy "$PA" 1
+  lanes_repo osb; PB="$LR"
+  mkdir -p "$TMP/dateshim"
+  printf '#!/bin/sh\nif [ "$*" = "+%%s" ]; then\n  n=$(cat "%s/dateshim/n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "%s/dateshim/n"\n  echo $(( $(/bin/date +%%s) + n ))\nelse exec /bin/date "$@"; fi\n' "$TMP" "$TMP" > "$TMP/dateshim/date"
+  chmod +x "$TMP/dateshim/date"
+  lanes_hold c "$PA"; lanes_wait_mark '^s c'
+  lanes_bg W "$PB" -- env PATH="$TMP/dateshim:$PATH" sh "$LANES_GATE" --windowed probe -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  lanes_wait_err W 'windowed: waiting'
+  _wp="$(cat "$TMP/pid.W")"
+  lanes_wait_file "$PB/.studio/gate.slotwait/$_wp"
+  assert_eq "$(cut -d' ' -f1 "$STUDIO_MACHINE_DIR/heavy.wantw/$_wp")" "$(cut -d' ' -f1 "$PB/.studio/gate.slotwait/$_wp")" "the want's since is the wait's since"
+  lanes_go W; lanes_unhold c
+  assert_eq "0 0" "$(lanes_done c) $(lanes_done W)" "both exit 0"
+}
+# Review 4/5 (5b, 5c, 6): a gate drops its own pid's leftover machine entries at
+# start; a slot a window cannot take (a plain file at heavy/<i>) is a named wait,
+# never a "busy mutex" wait.
+test_machine_own_leftovers_and_untakeable_slot() {
+  lanes_repo ola; P="$LR"
+  rm -f "$TMP/ol-go"
+  lanes_bg o "$P" -- sh -c 'i=0; while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; shift; exec "$@"' sh "$TMP/ol-go" \
+    sh "$LANES_GATE" ol -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  # A heavy gate (who ol) never writes heavy.light/<pid>: only the start cleanup removes it.
+  lanes_wait_file "$TMP/pid.o"; _op="$(cat "$TMP/pid.o")"
+  mkdir -p "$STUDIO_MACHINE_DIR/heavy.light" "$P/.studio/gate.slotwait"
+  printf '1 studio-run /old\n' > "$STUDIO_MACHINE_DIR/heavy.light/$_op"
+  printf '1 studio-run -\n' > "$P/.studio/gate.slotwait/$_op"
+  lanes_go o; : > "$TMP/ol-go"
+  assert_eq 0 "$(lanes_done o)" "the gate runs"
+  assert_missing "$STUDIO_MACHINE_DIR/heavy.light/$_op" "a light entry its pid's dead gate left is dropped"
+  assert_missing "$P/.studio/gate.slotwait/$_op" "and the slotwait entry"
+  lanes_repo olw; PW="$LR"; lanes_heavy "$PW" 2
+  mkdir -p "$STUDIO_MACHINE_DIR/heavy"; : > "$STUDIO_MACHINE_DIR/heavy/1"
+  lanes_go W; lanes_win W "$PW"
+  lanes_wait_err W 'cannot be taken'
+  assert_contains "$TMP/err.W" '^gate: windowed: waiting for every machine slot — heavy/1 in .* (pid -, cannot be taken)$' "the window names the slot it cannot take"
+  assert_not_contains "$TMP/err.W" 'mutex' "never a busy-mutex wait"
+  assert_eq 0 "$(starts W)" "and does not run without it"
+  rm -f "$STUDIO_MACHINE_DIR/heavy/1"
+  assert_eq 0 "$(lanes_done W)" "once the slot can be taken it runs"
+}
 # Round 3 (first come, first served): a waiter killed by a signal leaves its
 # heavy.waiters entry behind; a windowed caller prunes it (and a reused pid's)
 # instead of waiting on it forever.
@@ -1275,9 +1375,6 @@ test_machine_windowed_takes_every_slot() {
   lanes_wait_err W '^gate: windowed: waiting for every machine slot'
   _wp="$(cat "$TMP/pid.W")"
   assert_contains "$STUDIO_MACHINE_DIR/heavy.wantw/$_wp" '^[0-9][0-9]* probe .*/w3$' "the windowed waiter registers heavy.wantw/<pid>"
-  # Review 4 (2): one waiter, one `since`: its want and its slotwait entry agree.
-  lanes_wait_file "$P3/.studio/gate.slotwait/$_wp"
-  assert_eq "$(cut -d' ' -f1 "$STUDIO_MACHINE_DIR/heavy.wantw/$_wp")" "$(cut -d' ' -f1 "$P3/.studio/gate.slotwait/$_wp")" "the want's since is the wait's since"
   lanes_go h1; lanes_wait_mark '^e h1'
   assert_eq 0 "$(starts W)" "one free slot is not enough for a windowed run"
   lanes_suite h3 "$P1"
@@ -1369,4 +1466,6 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_nested_windowed_says_so \
   test_machine_contention_never_fails_open test_machine_exclusive_keeps_reservation test_machine_stuck_mutex_frees_the_lane \
   test_machine_killed_waiter_never_holds_a_window \
-  test_machine_windowed_and_older_waiter_same_project
+  test_machine_windowed_and_older_waiter_same_project \
+  test_machine_cross_project_cycle_breaks test_machine_exclusive_same_project_waiter_not_overtaken test_machine_long_waiter_not_overtaken \
+  test_machine_one_since_per_wait test_machine_own_leftovers_and_untakeable_slot
