@@ -1352,6 +1352,41 @@ test_guard_merge_cwd_and_cd() {
   mg_guard "$MQ/other" './merge.sh 1' u1; assert_allowed "cwd other: an unrelated merge.sh"
   mg_guard "$MQ/.github/scripts" 'git commit -m \"$(cat <<'"'"'EOF'"'"'\n./merge.sh is fixed\nEOF\n)\"' u1; assert_allowed "commit text naming it from its dir"
 }
+# Review 2 (#119): a cd that may not have run widens the cwd set; spelling,
+# case, absolute wrappers and indirect shells never hide the merge script.
+_q="'"
+test_guard_merge_review2_cd() {
+  mg_proj r2 'merge.sh <pr>'; mkdir -p "$MQ/docs"; : > "$MQ/merge.sh"
+  for c in 'true || cd docs; ./merge.sh 1' 'cd nope; ./merge.sh 1' 'cd docs; ./merge.sh 1' 'cd docs | ./merge.sh 1' \
+           'f(){ cd docs; }; ./merge.sh 1' 'cd docs & ./merge.sh 1' 'if false; then cd docs; fi; ./merge.sh 1' \
+           'false && cd docs; ./merge.sh 1' 'cd docs && cd .. && ./merge.sh 1' 'cd docs && x || ./merge.sh 1' \
+           'cd - && ./merge.sh 1' 'pushd +1 && ./merge.sh 1' 'cd -L docs; ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "a cd that may not have run: $c" merge.sh
+  done
+  for c in 'cd docs && ./merge.sh 1' 'cd nope && ./merge.sh 1' '(cd docs; x); cd docs && ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "a cd that starts its list, && after it: $c"
+  done
+}
+test_guard_merge_review2_spelling() {
+  mg_proj r2s 'merge.sh <pr>'
+  for c in "./mer${_q}${_q}ge.sh 1" './merge\\.sh 1' './mer\"ge\".sh 1' './mer\\\nge.sh 1' './MERGE.sh 1' './Merge.SH 1' \
+           '/usr/bin/env ./merge.sh 1' '/usr/bin/nice ./merge.sh 1' '/usr/bin/time ./merge.sh 1' '/usr/bin/nohup ./merge.sh 1' \
+           'eval ./merge.sh 1' 'ksh ./merge.sh 1' 'mksh ./merge.sh' 'csh ./merge.sh' 'tcsh ./merge.sh' \
+           'sh < merge.sh' 'bash <merge.sh' 'exec -a x ./merge.sh 1' './merg*.sh 1' './m?rge.sh 1' \
+           'bash <<< ./merge.sh' 'bash <<<./merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "spelled, cased, wrapped or indirect: $c" merge.sh
+  done
+  for c in 'cat merge.sh' 'git add MERGE.sh' 'echo ./merg*.sh' 'ls ./m?rge.sh' 'sh -n merge.sh' 'cat <<< ./merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "a mention, not a run: $c"
+  done
+}
+# Review 2 (#119): invalid bytes in config.json under a UTF-8 locale do not empty the script (sed runs under LC_ALL=C).
+test_guard_merge_review2_locale() {
+  mg_proj r2l 'merge.sh <pr>'; printf '{\n  "engine": "g\377odot",\n  "merge_command": "merge.sh <pr>"\n}\n' > "$MQ/.studio/config.json"
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"./merge.sh 1"}}\n' "$MQ" > "$TMP/gg.in"
+  ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_m_denied "an invalid byte in config.json under a UTF-8 locale" merge.sh
+}
 # Matching is on the path tail; an interpreter word is never the script.
 test_guard_merge_paths_and_interpreters() {
   mg_proj p "$MG_VAL"
@@ -1739,7 +1774,7 @@ run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
   test_guard_reads_stdin_without_detector test_guard_unesc_bf_u \
-  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd test_guard_merge_review2_cd test_guard_merge_review2_spelling test_guard_merge_review2_locale \
   test_guard_gate_script_denied test_guard_gate_script_allowed test_guard_gate_command_sources test_guard_gate_fail_open test_guard_gate_unsafe_value \
   test_guard_sh_c_recursion test_guard_quoted_subst_and_backticks test_guard_shell_options test_guard_md_mode_unchanged test_guard_gate_heredoc_bodies test_guard_gate_paths_and_interpreters test_guard_gate_cwd_and_cd test_guard_gate_review2 \
   test_session_start_stage_per_checkout test_session_start_take_hint \

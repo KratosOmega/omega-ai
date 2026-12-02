@@ -29,6 +29,15 @@
 # missing detector or an unreadable config never blocks a call. It reads all
 # of stdin before anything else. No jq, no
 # python, no lib/.
+#
+# A guardrail, not a sandbox. The detector reads one command line statically.
+# It follows the forms in godot-cmd.awk's header (cd segments, wrappers by
+# path, eval, shells and their stdin), but it cannot see a run through
+# xargs, find -exec, perl/python/node one-liners, caffeinate, arch or script,
+# env -S or -P, timeout --kill-after's own argument, variable indirection
+# (x=./merge.sh; $x), a symlink or copy of the script, or a cd through
+# CDPATH. The config is read with a flat sed: a gate_command or
+# merge_command value holding \" is not decoded, and fails open.
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
 unset LC_ALL; LC_COLLATE=C
 trap 'exit 0' EXIT
@@ -76,7 +85,7 @@ cfg_script() {
   CS=""; _cs_k="$1"; set --
   for _cs_f in "$CF1" "$CF2" "$CF3"; do [ -z "$_cs_f" ] || set -- "$@" "$_cs_f"; done
   [ "$#" -gt 0 ] || return 0
-  _cs_v="$(sed -n -e '/"'"$_cs_k"'"[[:space:]]*:[[:space:]]*"[^"]/{' -e 's/.*"'"$_cs_k"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' -e q -e '}' "$@" 2>/dev/null)"
+  _cs_v="$(LC_ALL=C sed -n -e '/"'"$_cs_k"'"[[:space:]]*:[[:space:]]*"[^"]/{' -e 's/.*"'"$_cs_k"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' -e q -e '}' "$@" 2>/dev/null)"
   set -f; set -- $_cs_v; set +f
   while [ "$#" -gt 0 ]; do
     case "${1##*/}" in

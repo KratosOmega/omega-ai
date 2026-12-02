@@ -31,28 +31,40 @@
 #      --import, -e, --editor, --export*, --version, --doctool, --quit,
 #      --quit-after, --help, -h anywhere (a headless boot never exits).
 # json mode also checks the word a simple command runs (run_word): the first
-# word (after the same skip); after . or source, the next word; after sh,
-# bash, zsh or dash (any path), the first word after its options, none when
+# word (after the same skip; wrappers match by basename, so /usr/bin/env
+# too, and exec -a takes its NAME); after . or source, the next word; after
+# sh, bash, zsh, dash, ksh, mksh, pdksh, csh or tcsh (any path), the first
+# word after its options, none when
 # a single-dash option cluster holds n (a syntax check) or c (a command
 # string); after python*, node, ruby, perl, deno or bun, the same, none when
 # a cluster holds c, e or m. Options are the words starting - or + up to the
 # first other word (-- ends them; a shell's -o or +o cluster takes the next
-# word). command -v / -V X only looks X up. Before the Godot checks, when
-# that word names the script (names): a relative path resolves against the
-# call's cwd (the payload's "cwd", else pwd), moved by the command's own
-# cd/pushd segments (a ( … ) subshell's cd ends with it; a queued nested text
-# starts where it was queued), and must be top/<path>; an absolute one
-# matches by tail (it is the path or ends in /<path>); a bare first word is a
-# PATH lookup and matches only a root-level script. A cd whose target cannot
-# be known ($…, `…`, ~, -, popd), or a $VAR/… path, fails closed: any path
-# with the script's basename names it. The scripts:
+# word). A shell with no script word reads its stdin: sh < FILE names FILE
+# by basename, and a here-string's text or a heredoc's body is queued as its
+# commands (below). command -v / -V X only looks X up. Before the Godot
+# checks, when that word names the script (names): a relative path resolves
+# against the call's cwd (the payload's "cwd", else pwd) and must be
+# top/<path>. The command's own cd/pushd segments move the cwd: a cd that
+# starts its and-or list with && after it sets the cwd for the commands its
+# && chain runs; any other cd (after || or &&, before ; & | or a newline, in
+# a function or an if) may not have run, so its target only joins the set of
+# possible cwds, and the path names the script if any of them gives
+# top/<path>; a ( … ) subshell's cds end with it, and a queued nested text
+# starts in the cwds where it was queued. An absolute path matches by tail
+# (it is the path or ends in /<path>); a bare first word is a PATH lookup and
+# matches only a root-level script. Paths compare in any case (APFS). Fail
+# closed on the script's basename: a cd whose target cannot be known ($…,
+# `…`, ~, a leading - or +, a glob, popd), a $VAR/… path, and a glob run word
+# whose last component matches it. The prefilter reads a lowercased copy of
+# the text without quotes, backslashes and backslash-newlines. The scripts:
 #   g  gs (the project's gate script, relative to the repo root, #60; set by
 #      the hook in every session);
 #   m  ms (the project's merge script, #113; set by the hook only inside an
 #      overnight unit).
 # json mode also follows nested command texts, each parsed after the outer
-# text, to depth 3 (deeper is ignored): the string of sh|bash|zsh|dash -c
-# (any cluster holding c, as -lc), a "$(…)" body inside double quotes (an
+# text, to depth 3 (deeper is ignored): the string of a shell's -c (any
+# cluster holding c, as -lc), eval's words joined, a here-string or heredoc
+# fed to a shell with no script word, a "$(…)" body inside double quotes (an
 # unquoted one is already split at its parentheses) and a backtick body,
 # quoted or not. A "$(…)" body's heredocs are skipped whole (a quote or a
 # backtick in a commit or PR body is text), and an unclosed "$(" makes the
@@ -122,31 +134,36 @@ function hex4(h,   k, d, v) {
   for (k = 1; k <= 4; k++) { d = index("0123456789abcdef", tolower(substr(h, k, 1))) - 1; if (d < 0) return -1; v = v * 16 + d }
   return v
 }
-function json_main(   s, i, re, raw, cmd, qi) {
+function json_main(   s, i, re, raw, cmd, qi, c) {
   s = ""
   for (i = 1; i <= NL; i++) s = s (i > 1 ? " " : "") L[i]
   re = "\"command\"[ \t]*:[ \t]*\"([^\"\\\\]|\\\\.)*\""
   if (!match(s, re)) return
   raw = substr(s, RSTART, RLENGTH); sub(/^"command"[ \t]*:[ \t]*"/, "", raw); raw = substr(raw, 1, length(raw) - 1)
   cmd = unesc(raw)
-  # Prefilter by basename: a relative ./x run from its own dir holds only that.
-  if (tolower(cmd) !~ /godot/ && (MB == "" || !index(cmd, bn(MB))) && (GB == "" || !index(cmd, bn(GB)))) return
+  # Prefilter by basename, on a lowercased copy with quotes, backslashes and
+  # backslash-newlines removed (./mer''ge.sh, ./MERGE.sh and go\dot are the
+  # same words to the shell); a glob character always goes on to the parse.
+  if (!prefilter(cmd)) return
   # #63 item 3: the texts parse() and check() queued (sh -c strings, "$(…)"
   # and backtick bodies) are parsed after the outer text, to depth 3.
   # The call's cwd (the payload's "cwd", else the hook's -v pwd): relative
   # script paths resolve against it, and cd segments move it (CWD "" = unknown).
-  CWD = pwd
-  if (match(s, /"cwd"[ \t]*:[ \t]*"([^"\\]|\\.)*"/)) { CWD = substr(s, RSTART, RLENGTH); sub(/^"cwd"[ \t]*:[ \t]*"/, "", CWD); CWD = unesc(substr(CWD, 1, length(CWD) - 1)) }
-  if (substr(CWD, 1, 1) != "/") CWD = ""
-  CWD = norm(CWD); CSD = 0
+  # CUR is the set of cwds the next simple command may run in, OUTER the set
+  # after the current and-or list ("?" is an unknown cwd); see cd_to and link.
+  c = pwd
+  if (match(s, /"cwd"[ \t]*:[ \t]*"([^"\\]|\\.)*"/)) { c = substr(s, RSTART, RLENGTH); sub(/^"cwd"[ \t]*:[ \t]*"/, "", c); c = unesc(substr(c, 1, length(c) - 1)) }
+  c = (substr(c, 1, 1) == "/") ? norm(c) : "?"
+  CUR = c; OUTER = c; LSTART = 1; CSD = 0
   DEPTH = 0; NQ = 0; parse(cmd, 1, 1)
+  # A queued text starts in the cwds of the command that queued it.
   for (qi = 1; qi <= NQ; qi++)
-    if (tolower(QT[qi]) ~ /godot/ || (GB != "" && (index(QT[qi], GB) || index(QT[qi], bn(GB)))) || (MB != "" && (index(QT[qi], MB) || index(QT[qi], bn(MB))))) { DEPTH = QD[qi]; CWD = QC[qi]; CSD = 0; parse(QT[qi], 1, 1) }
+    if (prefilter(QT[qi])) { DEPTH = QD[qi]; CUR = QC[qi]; OUTER = QC[qi]; LSTART = 1; CSD = 0; parse(QT[qi], 1, 1) }
   if (out == "hook") emit_hook(); else emit_rows()
 }
 # enqueue T — queue T, a nested command text, one level deeper (json only;
 # deeper than 3 is ignored: fail open).
-function enqueue(t) { if (DEPTH < 3 && t ~ /[^ \t\n]/) { NQ++; QT[NQ] = t; QD[NQ] = DEPTH + 1; QC[NQ] = CWD } }
+function enqueue(t) { if (DEPTH < 3 && t ~ /[^ \t\n]/) { NQ++; QT[NQ] = t; QD[NQ] = DEPTH + 1; QC[NQ] = CUR } }
 # subst_end S FROM — where the ) closing a $( whose body starts at FROM is,
 # quotes and nested parentheses tracked and heredoc bodies (<<X, <<-X,
 # <<'X', <<"X") skipped whole; 0 when unclosed, or past a budget of 200000
@@ -190,6 +207,11 @@ function tick_end(s, from,   n, k, c) {
   n = length(s)
   for (k = from; k <= n; k++) { c = substr(s, k, 1); if (c == "\\") { k++; continue }; if (c == "`") return k }
   return 0
+}
+# prefilter CMD — 1 when CMD may hold a Godot run or a run of gs or ms.
+function prefilter(cmd,   t) {
+  t = cmd; gsub(/\\\n/, "", t); gsub(/[\047"\\]/, "", t); t = tolower(t)
+  return t ~ /godot/ || ((MB != "" || GB != "") && t ~ /[*?[]/) || (MB != "" && index(t, tolower(bn(MB)))) || (GB != "" && index(t, tolower(bn(GB))))
 }
 function md_main(   i, s, t, st, hds, nd, h, ln, D) {
   for (i = 1; i <= NL; i++) {
@@ -314,14 +336,16 @@ function close_run(s, from, r,   n, k, m) {
 # of input line LN) into simple commands and check each. SRC, when given, is
 # CMD's source text, byte for byte the same length (a wrapped span: CMD has
 # spaces where SRC has newlines); lines, columns and segments come from it.
-function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
+function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh, body) {
   CMD = cmd; CLN = ln; CCOL = col; CSRC = (src == "" ? cmd : src)
-  n = length(cmd); q = ""; cur = ""; inw = 0; nw = 0; nh = 0
+  n = length(cmd); q = ""; cur = ""; inw = 0; nw = 0; nh = 0; NH = 0
   for (k = 1; k <= n; k++) {
     c = substr(cmd, k, 1)
     # md: \ + newline is a line continuation (a joined fenced command).
     if (mode == "md" && q == "" && c == "\\" && substr(cmd, k + 1, 1) == "\n") { k++; continue }
     if (mode == "md" && q == "" && c == "\\" && substr(cmd, k + 1, 2) == "\r\n") { k += 2; continue }
+    # json: \ + newline is a line continuation, outside single quotes.
+    if (mode == "json" && q != "\047" && c == "\\" && substr(cmd, k + 1, 1) == "\n") { k++; continue }
     if (q == "\047") { if (c == "\047") q = ""; else cur = cur c; we_ = k; continue }
     if (q == "\"") {
       if (c == "\\" && k < n) { k++; cur = cur substr(cmd, k, 1); we_ = k; continue }
@@ -345,6 +369,8 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
     }
     if (c == "\047" || c == "\"") { if (!inw) ws_ = k; q = c; inw = 1; we_ = k; continue }
     if (c == "#" && !inw) { e = index(substr(cmd, k), "\n"); if (e == 0) break; k += e - 2; continue }
+    # <<< is a here-string, one word (not a heredoc at its second <).
+    if (c == "<" && substr(cmd, k + 1, 2) == "<<") { if (!inw) ws_ = k; cur = cur "<<<"; k += 2; inw = 1; we_ = k; continue }
     if (c == "<" && substr(cmd, k + 1, 1) == "<" && substr(cmd, k + 2, 1) != "<") {
       k += 2; hs = 0
       if (substr(cmd, k, 1) == "-") { hs = 1; k++ }
@@ -356,10 +382,12 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
         if (c != "\047" && c != "\"" && c != "\\") d = d c
         k++
       }
-      k--; nh++; hd[nh] = d; hstrip[nh] = hs; flush(); continue
+      k--; nh++; NH = nh; hd[nh] = d; hstrip[nh] = hs; flush(); continue
     }
     if (c == "\n" && nh > 0) {
-      endcmd()
+      # The bodies are skipped, unless the command was a shell reading its
+      # stdin (HDSH, set by run_word): then they are its commands, queued.
+      HDSH = 0; endcmd("end"); body = ""
       for (h = 1; h <= nh; h++) {
         for (;;) {
           if (k >= n) break
@@ -367,44 +395,68 @@ function parse(cmd, ln, col, src,   n, k, c, q, e, d, hs, h, line, nh) {
           if (e == 0) { line = substr(cmd, k + 1); k = n } else { line = substr(cmd, k + 1, e - 1); k += e }
           if (hstrip[h]) sub(/^\t+/, "", line)
           if (line == hd[h]) break
+          body = body line "\n"
         }
       }
-      nh = 0; continue
+      if (HDSH) enqueue(body)
+      HDSH = 0; nh = 0; NH = 0; continue
     }
     # #66: >& <& &> &>> are redirections (2>&1), part of the word.
     if (c == "&" && (substr(cmd, k - 1, 1) == ">" || substr(cmd, k - 1, 1) == "<" || substr(cmd, k + 1, 1) == ">")) {
       if (!inw) ws_ = k; cur = cur c; inw = 1; we_ = k; continue
     }
-    # json: a ( ... ) subshell's cd does not outlive it.
-    if (mode == "json" && c == "(") { endcmd(); CST[++CSD] = CWD; continue }
-    if (mode == "json" && c == ")") { endcmd(); if (CSD > 0) CWD = CST[CSD--]; continue }
-    if (c == ";" || c == "&" || c == "|" || c == "\n" || c == "(" || c == ")") { endcmd(); continue }
+    # The separator that ends a simple command is its link (see link).
+    if (c == "&" && substr(cmd, k + 1, 1) == "&") { k++; endcmd("&&"); continue }
+    if (c == "|" && substr(cmd, k + 1, 1) == "|") { k++; endcmd("||"); continue }
+    if (c == "|") { endcmd("|"); continue }
+    if (c == "(" || c == ")") { endcmd(c); continue }
+    if (c == ";" || c == "&" || c == "\n") { endcmd("end"); continue }
     if (c == " " || c == "\t") { flush(); continue }
     if (!inw) ws_ = k
     cur = cur c; inw = 1; we_ = k
   }
-  endcmd()
+  endcmd("end")
 }
 function flush() { if (inw) { nw++; w[nw] = cur; wsp[nw] = ws_; wep[nw] = we_ }; cur = ""; inw = 0 }
-function endcmd() { flush(); if (nw) check(); nw = 0 }
+# endcmd SEP — end the simple command at separator SEP (&& || | ( ) or end
+# for ; & newline and the text's end): check it, then apply the link.
+function endcmd(sep) { flush(); NEXTSEP = sep; if (nw) check(); nw = 0; if (mode == "json") link(sep) }
+# link SEP — the cwd sets after separator SEP. && keeps CUR; || and | fall
+# back to OUTER (an earlier command, a cd among them, may have failed or ran
+# in a pipeline's subshell); a list end starts a new list on OUTER; ( saves
+# both sets for its subshell, ) restores them.
+function link(sep) {
+  if (sep == "&&") { LSTART = 0; return }
+  if (sep == "||" || sep == "|") { CUR = OUTER; LSTART = 0; return }
+  if (sep == "(") { CSD++; CSC[CSD] = CUR; CSO[CSD] = OUTER; OUTER = CUR; LSTART = 1; return }
+  if (sep == ")") { if (CSD > 0) { CUR = CSC[CSD]; OUTER = CSO[CSD]; CSD-- }; LSTART = 0; return }
+  CUR = OUTER; LSTART = 1
+}
 function check(   i, j, t, b, hp, ok, cc, dd, v, r) {
   i = 1
   while (i <= nw) {
     t = w[i]
     if (t ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || t == "!" || t == "{" || t == "if" || t == "then" || t == "else" || t == "elif" || t == "do" || t == "while" || t == "until") { i++; continue }
-    if (t == "env") { i++; while (i <= nw && (w[i] ~ /^-/ || w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (w[i] == "-u") i++; i++ }; continue }
-    if (t == "command" && i < nw && w[i + 1] ~ /^-[A-Za-z]*[vV]/) return   # command -v X looks X up, never runs it
-    if (t == "exec" || t == "command" || t == "time" || t == "nohup") { i++; while (i <= nw && w[i] ~ /^-/) i++; continue }
-    if (t == "nice") { i++; if (w[i] == "-n") i += 2; else while (i <= nw && w[i] ~ /^-/) i++; continue }
-    if (t == "timeout" || t == "gtimeout") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "-s" || w[i] == "-k") i++; i++ }; i++; continue }
+    b = bn(t)   # a wrapper may be spelled by path (/usr/bin/env)
+    if (b == "env") { i++; while (i <= nw && (w[i] ~ /^-/ || w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (w[i] == "-u") i++; i++ }; continue }
+    if (b == "command" && i < nw && w[i + 1] ~ /^-[A-Za-z]*[vV]/) return   # command -v X looks X up, never runs it
+    if (b == "exec") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "-a") i++; i++ }; continue }
+    # eval: its words, joined, are a command text of their own (queued).
+    if (mode == "json" && b == "eval") { t = ""; for (j = i + 1; j <= nw; j++) t = t (j > i + 1 ? " " : "") w[j]; enqueue(t); return }
+    if (b == "command" || b == "time" || b == "nohup" || b == "eval") { i++; while (i <= nw && w[i] ~ /^-/) i++; continue }
+    if (b == "nice") { i++; if (w[i] == "-n") i += 2; else while (i <= nw && w[i] ~ /^-/) i++; continue }
+    if (b == "timeout" || b == "gtimeout") { i++; while (i <= nw && w[i] ~ /^-/) { if (w[i] == "-s" || w[i] == "-k") i++; i++ }; i++; continue }
     break
   }
   if (i > nw) return
   if (mode == "json" && (w[i] == "cd" || w[i] == "pushd" || w[i] == "popd")) { cd_to(i); return }
   if (mode == "json") {
-    r = run_word(i)
+    RWIN = ""; r = run_word(i)
     if (r && names(w[r], GB, r > i)) { add_seg("g", i); return }
     if (r && names(w[r], MB, r > i)) { add_seg("m", i); return }
+    # A shell reading FILE on its stdin (sh < FILE) runs it: by basename.
+    if (RWIN != "" && GB != "" && tolower(bn(RWIN)) == tolower(bn(GB))) { add_seg("g", i); return }
+    if (RWIN != "" && MB != "" && tolower(bn(RWIN)) == tolower(bn(MB))) { add_seg("m", i); return }
   }
   b = w[i]; sub(/.*\//, "", b); b = tolower(b)
   if (b !~ /^godot/ && w[i] !~ /^\$\{?(GODOT|GODOT_PATH|GODOT_BIN)\}?$/) return
@@ -425,11 +477,12 @@ function check(   i, j, t, b, hp, ok, cc, dd, v, r) {
 # bn X — X's basename. run_word I — the index of the word the simple command
 # from word I runs (see the header); 0 for none.
 function bn(x) { sub(/.*\//, "", x); return x }
-# hit X P — 1 when word X names the configured path P (a leading ./ dropped):
-# X is P, or ends in /P. A bare P (a script at the repo root) so matches its
-# bare name; a script elsewhere never does.
+# hit X P — 1 when word X names the configured path P (a leading ./ dropped),
+# in any case: X is P, or ends in /P. A bare P (a script at the repo root)
+# so matches its bare name; a script elsewhere never does.
 function hit(x, p,   lx, lp) {
   while (substr(x, 1, 2) == "./") x = substr(x, 3)
+  x = tolower(x); p = tolower(p)   # APFS and HFS+ are case-insensitive
   lx = length(x); lp = length(p)
   return p != "" && (x == p || (lx > lp && substr(x, lx - lp) == "/" p))
 }
@@ -445,35 +498,79 @@ function norm(p,   n, a, o, k, m) {
   p = ""; for (k = 1; k <= m; k++) p = p "/" o[k]
   return p == "" ? "/" : p
 }
-# cd_to I — word I is cd, pushd or popd: move CWD to its target. A target
-# that cannot be known (none, ~, -, $…, `…`, popd) makes CWD unknown ("").
-function cd_to(i,   j, t) {
-  if (w[i] == "popd") { CWD = ""; return }
-  for (j = i + 1; j <= nw && w[j] ~ /^-./; j++) ;
-  t = (j <= nw) ? w[j] : ""
-  if (t == "" || t == "-" || t ~ /^~/ || index(t, "$") || index(t, "`") || CWD == "" && substr(t, 1, 1) != "/") { CWD = ""; return }
-  CWD = (substr(t, 1, 1) == "/") ? norm(t) : norm(CWD "/" t)
+# cd_to I — word I is cd, pushd or popd. Each cwd in CUR moves to its
+# target; a target that cannot be known (none, ~, a leading - or + after the
+# -L/-P/-e/-@ options, $…, `…`, a glob, popd) gives "?". The new cwds replace
+# CUR only when the cd starts its and-or list and its link is && (then the
+# next command runs only if the cd succeeded); otherwise they join CUR, since
+# the cd may not have run or may have failed. They always join OUTER.
+function cd_to(i,   j, t, n, k, A, c, N) {
+  t = "?"
+  if (w[i] != "popd") {
+    for (j = i + 1; j <= nw && (w[j] ~ /^-[LPe@]+$/ || w[j] == "--"); j++) if (w[j] == "--") { j++; break }
+    t = (j <= nw) ? w[j] : ""
+    if (t == "" || t ~ /^[-+~]/ || index(t, "$") || index(t, "`") || t ~ /[*?[]/) t = "?"
+  }
+  N = ""; n = split(CUR, A, SUBSEP)
+  for (k = 1; k <= n; k++) {
+    c = A[k]
+    if (t == "?") c = "?"
+    else if (substr(t, 1, 1) == "/") c = norm(t)
+    else if (c != "?") c = norm(c "/" t)
+    N = sadd(N, c)
+  }
+  CUR = (LSTART && NEXTSEP == "&&") ? N : sunion(CUR, N)
+  OUTER = sunion(OUTER, N)
+}
+# sadd SET X — SET (SUBSEP-joined) with X added once. sunion A B — A and B.
+function sadd(set, x,   n, k, A) {
+  n = split(set, A, SUBSEP); for (k = 1; k <= n; k++) if (A[k] == x) return set
+  return set == "" ? x : set SUBSEP x
+}
+function sunion(a, b,   n, k, B) { n = split(b, B, SUBSEP); for (k = 1; k <= n; k++) a = sadd(a, B[k]); return a }
+# globhit X P — X holds a glob character: 1 when its last component, as a
+# glob, matches P's basename (in any case). It fails closed: the shell may
+# expand it to the script.
+function globhit(x, p,   g, r, k, c) {
+  g = tolower(bn(x)); r = "^"
+  for (k = 1; k <= length(g); k++) {
+    c = substr(g, k, 1)
+    if (c == "*") r = r ".*"; else if (c == "?") r = r "."
+    else if (c == "[") { r = r "["; if (substr(g, k + 1, 1) == "!") { r = r "^"; k++ } }
+    else if (c == "]") r = r "]"
+    else if (index(".+()^$|{}\\/", c)) r = r "\\" c
+    else r = r c
+  }
+  return tolower(bn(p)) ~ (r "$")
 }
 # names X P ARG — word X runs the configured script P (repo-root relative).
 # ARG: X is a shell's or source's script argument (searched in the cwd);
 # otherwise a bare first word is a PATH lookup and names only a root-level P.
-# An absolute X matches by tail (hit); a relative one resolves against CWD
-# and must be TOP/P (by tail when TOP is unknown or not its prefix). With
-# CWD unknown it fails closed on P's basename.
-function names(x, p, arg,   f) {
+# A glob fails closed (globhit); an absolute X matches by tail (hit); a
+# relative one resolves against every cwd in CUR and names P when one gives
+# TOP/P (by tail when TOP is unknown or not its prefix); an unknown cwd, or a
+# $VAR/… base, fails closed on P's basename. Comparisons ignore case.
+function names(x, p, arg,   f, n, k, A, c, tp) {
   if (p == "") return 0
+  if (x ~ /[*?[]/) return globhit(x, p)
   if (substr(x, 1, 1) == "/") return hit(x, p)
-  if (substr(x, 1, 1) == "$") return hit(x, p) || bn(x) == bn(p)   # $VAR/…: the base is unknown, fail closed
+  if (substr(x, 1, 1) == "$") return hit(x, p) || tolower(bn(x)) == tolower(bn(p))
   if (!arg && index(x, "/") == 0) return hit(x, p)
-  if (CWD == "") return bn(x) == bn(p)
-  f = norm(CWD "/" x)
-  if (TOP != "" && substr(f, 1, length(TOP) + 1) == TOP "/") return f == TOP "/" p
-  return hit(f, p)   # top unknown, or the cwd spelled through a symlink: by tail
+  tp = tolower(TOP)
+  n = split(CUR, A, SUBSEP)
+  for (k = 1; k <= n; k++) {
+    c = A[k]
+    if (c == "?") { if (tolower(bn(x)) == tolower(bn(p))) return 1; continue }
+    f = tolower(norm(c "/" x))
+    if (tp != "" && substr(f, 1, length(tp) + 1) == tp "/") { if (f == tp "/" tolower(p)) return 1; continue }
+    if (hit(f, p)) return 1   # top unknown, or the cwd spelled through a symlink: by tail
+  }
+  return 0
 }
-function run_word(i,   b, j, t, sc, sh) {
+function run_word(i,   b, j, t, sc, sh, f) {
   b = bn(w[i])
   if (b == "." || b == "source") return (i < nw) ? i + 1 : 0
-  sh = (b == "sh" || b == "bash" || b == "zsh" || b == "dash")
+  sh = (b ~ /^(sh|bash|zsh|dash|ksh|mksh|pdksh|csh|tcsh)$/)
   if (!sh && b !~ /^(python[0-9.]*|node|ruby|perl|deno|bun)$/) return i
   sc = 0
   for (j = i + 1; j <= nw; j++) {
@@ -486,7 +583,13 @@ function run_word(i,   b, j, t, sc, sh) {
     if (t ~ /^[-+][^-]*o$/) j++
   }
   if (sc) { if (j <= nw) enqueue(w[j]); return 0 }
-  return (j <= nw) ? j : 0
+  # No script word: the shell reads its stdin. A heredoc body is then its
+  # commands (HDSH: parse queues it), a here-string's text is queued, and
+  # sh < FILE names FILE (RWIN, matched by basename in check).
+  if (j > nw) { if (sh && NH > 0) HDSH = 1; return 0 }
+  if (sh && (w[j] == "<<<" || w[j] ~ /^<<</)) { enqueue((w[j] == "<<<") ? w[j + 1] : substr(w[j], 4)); return 0 }
+  if (sh && (w[j] == "<" || w[j] ~ /^<[^<]/)) { RWIN = (w[j] == "<") ? w[j + 1] : substr(w[j], 2); return 0 }
+  return j
 }
 # add_seg V I — record verdict V for the simple command from word I: its
 # segment, line and column.
