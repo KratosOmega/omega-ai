@@ -14,6 +14,15 @@ approval page in `artifacts/`.
 
 ## Log
 
+### 2026-12-02 — The learned gate cap is per command, not per tool (#130)
+
+- Incident (phoenix `overnight-vfx-parity-20261130-095140`, 2026-12-01): KAN-1958 held twice at T9. A 36-min `studio-gate godot -- Godot … r9_sort_lift.gd -- repel_r2` was stopped at `its learned cap of 15 min (4 × median of the last 50 runs)`: every `godot` run shared one history (median 8 s of quick `--script` probes), so no long Godot command could pass on any load.
+- Change (`gate-times.sh`): `gate_cmd_key WT CMD…` names a command: `k<cksum>` of its argv, each word normalised (the worktree root → `.`; a temp path under `/tmp`, `/private/tmp`, `/var/folders`, `/private/var/folders` or `$TMPDIR` → `<tmp>`; an absolute path word and the first word → their basename; 4+ digit runs → `#`). A row gains it as field 9. `gate_times_holds`, `gate_median` and `gate_learned_cap` take an optional KEY: with it, only that command's 9-field rows count. Retention is the newest 50 per who and key (old keyless rows are one group per who), or 14 days, at most 20000 lines.
+- Change (`studio-gate`): the learned cap is the command's own (WHO and its key); a command with fewer than 5 passes of its own runs under the flat cap. The stop line reads `… (4 × median of the last N runs of this command)`. `studio-gate --key -- <cmd…>` prints a command's key.
+- Old rows: an 8-field row has no key, so it teaches no command (pooling them is the bug); it still feeds the who-wide readers (studio-test's early stop, `studio-deadline`, `suite_every auto`, the start warning) and ages out. The cost is a flat cap until a command has 5 passes of its own.
+- Change (runner): the `gate caps:` start line is per command: `godot 15–20 min (×4 median, 2 commands)`; a who with only old rows is at the default.
+- Tests: `test_gate_cmd_key_normalises`, `test_gate_key_verb`, `test_gate_times_keyed_holds`, `test_learned_cap_per_command`, `test_gate_times_retention_per_key` (gate_times); `test_gate_learned_cap_per_command` (gate_lanes, the acceptance); `test_overnight_caps_readout_per_command` (overnight); the learned-cap and retry tests seed their command's key; the row-shape tests expect 9 fields.
+
 ### 2026-11-30 — The guard sees the gate script and nested commands; #67's small items (#60, #63 item 3, #67)
 
 - Incident (phoenix kan-1540, 2026-10-08): a unit ran `.github/scripts/run-tests.sh > /tmp/gate.log 2>&1` directly. It ran with no gate lock, no run cap and no `gate.times` row, and `status` said `gate: free`. The Godot guard looked only at Godot first words, and never inside `sh -c`, `"$(…)"` or backticks. Spec `specs/2026-10-21-backlog-sweep.md` §6 (on `integration/backlog-2026-10-21`), plan `plans/2026-11-30-sweep-s3-guard.md` (refreshed against P1).

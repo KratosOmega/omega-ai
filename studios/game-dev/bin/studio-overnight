@@ -717,7 +717,7 @@ RUN_SLUG=""   # a manifest run's slug (run_paths); empty for a single-plan run
 TOOLS_MODE=start
 # A run whose work is confirmed merged cleans up after itself: cleanup_record, cleanup_sweep.
 . "$SELF_DIR/overnight-cleanup.sh"
-# gate_times_holds, gate_learned_cap: the readout of the gate caps studio-gate will learn.
+# gate_times_holds, gate_keys, gate_learned_cap: the readout of the gate caps studio-gate will learn.
 . "$SELF_DIR/gate-times.sh"
 # The project-wide session cap (#39 AC27): sess_*; slots are taken by manifest units only (D19).
 . "$SELF_DIR/overnight-sessions.sh"
@@ -976,16 +976,20 @@ caps_env() {
   printf 'BASH_DEFAULT_TIMEOUT_MS=%s BASH_MAX_TIMEOUT_MS=%s STUDIO_GATE_MINUTES=%s STUDIO_GATE_CAP_FACTOR=%s' \
     "$(sq "$CMD_MS")" "$(sq "$MAX_MS")" "$(sq "$GATE_MIN")" "$(sq "${GATE_CAP_FACTOR:-4}")"
 }
-# caps_readout — one `gate caps:` stdout line: each who with 5 or more
-# main-lane passes in gate.times and the run cap studio-gate learns for it
-# (gate_learned_cap), then the rest at the default cap. A who is listed only
-# with a well-formed rc-0 main-lane row (gate_times_holds); a learned value the
-# run cap clamps (>= GATE_MIN) is no learned cap, as in studio-gate. Nothing
-# without history.
+# caps_readout — one `gate caps:` stdout line: the run caps studio-gate learns,
+# per command (#130). A who is listed only with a well-formed rc-0 main-lane row
+# (gate_times_holds). Each of its commands (gate_keys) with 5 or more main-lane
+# passes has a learned cap (gate_learned_cap with its key): one command reads
+# `<who> N min (×F median)`, several `<who> L–H min (×F median, K commands)`
+# (their range); a learned value the run cap clamps (>= GATE_MIN) is no learned
+# cap, as in studio-gate. A who with none is at the default cap: `the learned
+# cap reaches it` when a command was clamped, else `fewer than 5 runs` (old
+# keyless rows teach no command). Its other commands run at the default cap
+# too. Nothing without history.
 caps_readout() {
   session_caps
   _cr_f="$STATE_ROOT/.studio/gate.times"
-  _cr_whos="$(awk 'NF == 8 && $2 != "setup" && !seen[$2]++ { print $2 }' "$_cr_f" 2>/dev/null)"
+  _cr_whos="$(awk '(NF == 8 || NF == 9) && $2 != "setup" && !seen[$2]++ { print $2 }' "$_cr_f" 2>/dev/null)"
   _cr_ok=""
   for _cr_w in $_cr_whos; do
     [ -z "$(gate_times_holds "$_cr_f" "$_cr_w")" ] || _cr_ok="$_cr_ok $_cr_w"
@@ -995,9 +999,20 @@ caps_readout() {
   if [ "${GATE_CAP_FACTOR:-4}" = 0 ]; then echo "gate caps: learned caps off (gate_cap_factor 0)"; return 0; fi
   _cr_l=""; _cr_d=""; _cr_k=""
   for _cr_w in $_cr_whos; do
-    _cr_c="$(gate_learned_cap "$_cr_f" "$_cr_w" "${GATE_CAP_FACTOR:-4}" "$GATE_MIN")"
-    [ -z "$_cr_c" ] || [ "$_cr_c" -lt "$GATE_MIN" ] || { _cr_k="${_cr_k:+$_cr_k, }$_cr_w"; continue; }
-    if [ -n "$_cr_c" ]; then _cr_l="${_cr_l:+$_cr_l, }$_cr_w $_cr_c min (×${GATE_CAP_FACTOR:-4} median)"
+    _cr_lo=""; _cr_hi=""; _cr_n=0; _cr_cl=0
+    for _cr_key in $(gate_keys "$_cr_f" "$_cr_w"); do
+      _cr_c="$(gate_learned_cap "$_cr_f" "$_cr_w" "${GATE_CAP_FACTOR:-4}" "$GATE_MIN" "$_cr_key")"
+      [ -n "$_cr_c" ] || continue
+      if [ "$_cr_c" -ge "$GATE_MIN" ]; then _cr_cl=1; continue; fi
+      _cr_n=$((_cr_n + 1))
+      { [ -n "$_cr_lo" ] && [ "$_cr_lo" -le "$_cr_c" ]; } || _cr_lo="$_cr_c"
+      { [ -n "$_cr_hi" ] && [ "$_cr_hi" -ge "$_cr_c" ]; } || _cr_hi="$_cr_c"
+    done
+    if [ "$_cr_n" -eq 1 ]; then _cr_l="${_cr_l:+$_cr_l, }$_cr_w $_cr_lo min (×${GATE_CAP_FACTOR:-4} median)"
+    elif [ "$_cr_n" -gt 1 ]; then
+      _cr_r="$_cr_lo"; [ "$_cr_lo" = "$_cr_hi" ] || _cr_r="$_cr_lo–$_cr_hi"
+      _cr_l="${_cr_l:+$_cr_l, }$_cr_w $_cr_r min (×${GATE_CAP_FACTOR:-4} median, $_cr_n commands)"
+    elif [ "$_cr_cl" = 1 ]; then _cr_k="${_cr_k:+$_cr_k, }$_cr_w"
     else _cr_d="${_cr_d:+$_cr_d, }$_cr_w"; fi
   done
   [ -z "$_cr_d" ] || _cr_d="default $GATE_MIN min for $_cr_d (fewer than 5 runs)"
