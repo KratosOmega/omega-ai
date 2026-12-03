@@ -638,8 +638,14 @@ Test hooks (tests only; never set them for a real run; --detach strips them):
                      seconds; a whole number, else start refuses
   STUDIO_OVERNIGHT_IDLE_SECONDS — test hook: whole seconds that replace
                      idle_minutes × 60 (idle_minutes 0 still turns the check off)
-  STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook: whole seconds between idle
-                     checks (default 30)
+  STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook: whole seconds between the unit
+                     watchdog's checks (default 30), idle check on or off
+  STUDIO_OVERNIGHT_WD_POLL_SECONDS — test hook: whole seconds between the merge
+                     watchdog's checks (default 30)
+  STUDIO_OVERNIGHT_WD_HOOK — test hook: shell text the watchdogs evaluate at
+                     start and at their deadline
+  STUDIO_OVERNIGHT_WPID_HOOK — test hook: shell text evaluated before the
+                     runner writes a lane's wpid
   STUDIO_OVERNIGHT_LABEL — test hook: forces every unit's label (the
                      unknown-label test); never set it for a real run
   STUDIO_OVERNIGHT_HEARTBEAT_SECONDS — test hook: seconds between the
@@ -861,7 +867,7 @@ preflight() {
   # #59 R2: the idle watchdog (run_unit). Its seconds seams are whole numbers >= 1.
   cfg idle_minutes 20 0 120 int
   [ -z "${IDLE_MINUTES:-}" ] || IDLE_MINUTES="$(printf '%s\n' "$IDLE_MINUTES" | awk '{ print $1 + 0 }')"   # D3
-  for _pf_v in STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_NOTIFY_SECONDS STUDIO_OVERNIGHT_TOOLS_SECONDS; do
+  for _pf_v in STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_WD_POLL_SECONDS STUDIO_OVERNIGHT_NOTIFY_SECONDS STUDIO_OVERNIGHT_TOOLS_SECONDS; do
     eval "_pf_x=\${$_pf_v:-1}"
     case "$_pf_x" in ''|*[!0-9]*) refuse "$_pf_v must be a whole number of seconds (1 or more), got $_pf_x" ;;
       *) [ "$_pf_x" -ge 1 ] || refuse "$_pf_v must be a whole number of seconds (1 or more), got $_pf_x" ;; esac
@@ -1631,7 +1637,8 @@ unit_activity() {
 # (Agent/Task: `<type> · "<description>"`; Bash: `Bash: <command>`; a file
 # tool: its file name; Grep/Glob: the pattern; else the tool name), newlines
 # and tabs flattened, cut to 120 chars. `gate`: prints `gate` when an open
-# Bash call's FULL command runs a gate-routed verb (never the cut text).
+# Bash call's FULL command runs a gate-routed verb (never the cut text): an
+# anchored command word, not a mention (#63; gate_cmd).
 # A call inside a subagent (its line's parent_tool_use_id) whose Agent/Task
 # call, or any call above that, is answered is over, answered or not.
 # `denied`: `<n>\t<command>` for the classifier's permission_denied events (#66 R5) — see deny_note.
@@ -1648,10 +1655,95 @@ open_calls() {
       re = "\"" k "\":\"([^\"\\\\]|\\\\.)*\""
       if (!match(s, re)) return ""
       v = substr(s, RSTART + length(k) + 4, RLENGTH - length(k) - 5)
-      gsub(/\\n/, " ", v); gsub(/\\t/, " ", v); gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v)
+      gsub(/\\n/, "\n", v); gsub(/\\t/, "\t", v); gsub(/\\"/, "\"", v); gsub(/\\\\/, "\\", v)
       return v
     }
     function cut(s, n) { return length(s) > n ? substr(s, 1, n - 1) "…" : s }
+    # unq(X): X with its quotes and backslashes removed (the word as the shell would run it).
+    function unq(x) { gsub(/["\047\\]/, "", x); return x }
+    # words(S, W): S split into W[1..n] at blanks outside quotes (quotes kept); returns n.
+    function words(s, w,   n, i, c, q, cur, inw) {
+      n = 0; q = ""; cur = ""; inw = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q == "" && (c == " " || c == "\t")) { if (inw) { w[++n] = cur; cur = ""; inw = 0 }; continue }
+        inw = 1; cur = cur c
+        if (q == "") { if (c == "\047" || c == "\"") q = c; else if (c == "\\") cur = cur substr(s, ++i, 1) }
+        else if (c == q) q = ""
+        else if (q == "\"" && c == "\\") cur = cur substr(s, ++i, 1)
+      }
+      if (inw) w[++n] = cur
+      return n
+    }
+    # sub_end(S, I): the index of the ) or backtick that closes the substitution opening at I.
+    function sub_end(s, i,   n, k, c, dp, q) {
+      n = length(s)
+      if (substr(s, i, 1) == "`") {
+        for (k = i + 1; k <= n; k++) { c = substr(s, k, 1); if (c == "\\") k++; else if (c == "`") return k }
+        return n }
+      dp = 1; q = ""
+      for (k = i + 2; k <= n; k++) {
+        c = substr(s, k, 1)
+        if (q != "") { if (c == q) q = ""; else if (q == "\"" && c == "\\") k++; continue }
+        if (c == "\\") { k++; continue }
+        if (c == "\047" || c == "\"") { q = c; continue }
+        if (c == "(") dp++
+        else if (c == ")" && --dp == 0) return k
+      }
+      return n
+    }
+    # gate_cmd(S, D): 1 when a segment of S (split outside quotes at ; & | ( ) and newline) runs a
+    # gate verb. A command substitution, $(...) or backticks, bare or inside double quotes, runs
+    # its body: the body is followed one level down (D < 3) and stands as one plain word.
+    function gate_cmd(s, d,   i, c, q, seg, j, o) {
+      q = ""; seg = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "\047" && (c == "`" || (c == "$" && substr(s, i + 1, 1) == "("))) {
+          o = (c == "`") ? 1 : 2; j = sub_end(s, i)
+          if (d < 3 && gate_cmd(substr(s, i + o, j - i - o), d + 1)) return 1
+          seg = seg "S"; i = j; continue }
+        if (q != "") { seg = seg c; if (c == q) q = ""; else if (q == "\"" && c == "\\") seg = seg substr(s, ++i, 1); continue }
+        if (c == "\\") { seg = seg c substr(s, ++i, 1); continue }
+        if (c == "\047" || c == "\"") { q = c; seg = seg c; continue }
+        if (index(";&|()\n", c)) { if (gate_seg(seg, d)) return 1; seg = ""; continue }
+        seg = seg c
+      }
+      return gate_seg(seg, d)
+    }
+    # gate_seg(S, D): skip NAME=value words and the wrappers, then one shell with its options
+    # (following -c STR one level down, D < 3); exempt iff the basename of the next word is a gate verb.
+    function gate_seg(s, d,   w, n, i, b) {
+      n = words(s, w); i = 1
+      while (i <= n) {
+        b = unq(w[i]); sub(/.*\//, "", b)
+        if (w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || b == "exec" || b == "command" || b == "nohup") { i++; continue }
+        if (b == "time") { i++; if (w[i] == "-p") i++; continue }
+        if (b ~ /^(if|then|elif|else|do|while|until|!|[{])$/) { i++; continue }
+        if (b == "xargs") { i++; while (i <= n && w[i] ~ /^-/) { if (w[i] ~ /^-[nIPLsEd]$/) i++; i++ }; continue }
+        if (b == "stdbuf") { i++; while (i <= n && w[i] ~ /^-/) { if (w[i] ~ /^-[ioe]$/) i++; i++ }; continue }
+        if (b == "caffeinate") { i++; while (i <= n && w[i] ~ /^-/) { if (w[i] ~ /^-[tw]$/) i++; i++ }; continue }
+        if (b == "env") { i++
+          while (i <= n && (w[i] ~ /^-/ || w[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/)) { if (w[i] ~ /^-[uCS]$/) i++; i++ }
+          continue }
+        if (b == "nice") { i++; if (w[i] == "-n") i += 2; else if (w[i] ~ /^-n?[0-9]+$/) i++; continue }
+        if (b == "timeout" || b == "gtimeout") { i++
+          while (i <= n && w[i] ~ /^-/) { if (w[i] ~ /^-[sk]$/) i++; i++ }
+          i++; continue }
+        break
+      }
+      if (i > n) return 0
+      b = unq(w[i]); sub(/.*\//, "", b)
+      if (b ~ /^(sh|bash|dash|zsh)$/) {
+        for (i++; i <= n && w[i] ~ /^[-+]/; i++) {
+          if (w[i] ~ /^[-+]o$/) { i++; continue }
+          if (w[i] ~ /^-[A-Za-z]*c[A-Za-z]*$/) return (i < n && d < 3) ? gate_cmd(unq(w[i + 1]), d + 1) : 0
+        }
+        if (i > n) return 0
+        b = unq(w[i]); sub(/.*\//, "", b)
+      }
+      return b ~ /^studio-(test|run|setup|gate)$/
+    }
     # gone(ID): ID or a subagent call it ran under (any depth) is answered.
     function gone(id,   d) {
       for (d = 0; id != "" && d < 50; d++) { if (id in closed) return 1; id = par[id] }
@@ -1718,7 +1810,7 @@ open_calls() {
       }
       for (i = n; i >= 1; i--) {
         if (gone(cid[i])) continue
-        if (mode == "gate") { if (cfull[i] ~ /studio-(test|run|setup|gate)/) { print "gate"; exit } ; continue }
+        if (mode == "gate") { if (gate_cmd(cfull[i], 0)) { print "gate"; exit } ; continue }
         s = ctxt[i]; gsub(/[\t\r\n]/, " ", s); print cut(s, 120)
       }
     }' "$1" 2>/dev/null
@@ -1897,6 +1989,60 @@ reg_end() {
   REG_ENTRY=""
 }
 
+# ---- Watchdog liveness (#63) ----
+# Both watchdogs (run_unit's, overnight-lanes.sh merge_wait's) are `( … ) &`
+# subshells forked by the process that runs run_unit / merge_wait: the lane
+# subshell (LANE_PID) under a lane, else the runner (`$$`, which a subshell
+# keeps). The watchdog checks that parent after every nap and before each
+# signal: alive iff kill -0 succeeds and the watchdog's own ppid still names it
+# (kill -0 succeeds on a zombie; the ppid read decides; a failed ps read counts
+# as alive). Once the parent is gone the watchdog stays an orphan while the
+# process group it caps (GROUP) is alive, so its cap and idle check still end
+# the session; a pgid cannot be reused while any member lives. Once the group
+# is gone too, it exits and signals nothing.
+# wd_init GROUP — in the watchdog, first: sets WD_ME, WD_PP0 and WD_GRP;
+# under a lane it names itself in LDIR/wpid (atomically), so a lane killed
+# before its own write still leaves it tracked.
+wd_init() {
+  WD_GRP="${1:-}"
+  WD_ME="$(exec sh -c 'echo $PPID')"    # this subshell's pid (no $BASHPID in sh)
+  WD_PP0="${LANE_PID:-$$}"
+  if [ -n "${LDIR:-}" ] && [ -n "$WD_ME" ]; then
+    printf '%s\n' "$WD_ME" > "$LDIR/wpid.$WD_ME" 2>/dev/null && mv -f "$LDIR/wpid.$WD_ME" "$LDIR/wpid" 2>/dev/null
+  fi
+  wd_hook start
+}
+# wd_parent_ok — 0 while the process that forked the watchdog is alive and still its parent.
+wd_parent_ok() {
+  kill -0 "$WD_PP0" 2>/dev/null || return 1
+  _wd_pp="$(ps -o ppid= -p "${WD_ME:-0}" 2>/dev/null | tr -d ' ')"
+  [ -z "$_wd_pp" ] || [ "$_wd_pp" = "$WD_PP0" ]
+}
+# wd_check — returns while the parent is alive, or while the capped group is;
+# else drops its pid files (wd_drop) and exits 0, signalling nothing.
+wd_check() {
+  wd_parent_ok && return 0
+  [ -z "${WD_GRP:-}" ] || ! kill -0 -"$WD_GRP" 2>/dev/null || return 0
+  wd_drop; exit 0
+}
+# wd_drop — an orphaned watchdog that is leaving removes LDIR/wpid when it names
+# this watchdog and LDIR/cpid when it names the capped group: no one else is
+# left to, and a stale file would later make a sweep signal a reused pid.
+wd_drop() {
+  [ -n "${LDIR:-}" ] || return 0
+  [ "$(cat "$LDIR/wpid" 2>/dev/null)" != "$WD_ME" ] || rm -f "$LDIR/wpid"
+  [ -z "${WD_GRP:-}" ] || [ "$(cat "$LDIR/cpid" 2>/dev/null)" != "$WD_GRP" ] || rm -f "$LDIR/cpid"
+}
+# wd_hook AT — the STUDIO_OVERNIGHT_WD_HOOK test seam (AT: start | deadline, in _wd_at).
+wd_hook() { [ -z "${STUDIO_OVERNIGHT_WD_HOOK:-}" ] || { _wd_at="$1"; eval "$STUDIO_OVERNIGHT_WD_HOOK"; }; }
+# wd_end PID — in the parent: end the watchdog PID and its sleep child (so the
+# teardown never waits out a nap), then reap it. PID is this shell's own
+# unreaped child, so pkill -P cannot hit a reused number. Empty PID: no-op.
+wd_end() {
+  [ -n "${1:-}" ] || return 0
+  kill -TERM "$1" 2>/dev/null; pkill -TERM -P "$1" 2>/dev/null; wait "$1" 2>/dev/null
+}
+
 # start_session ARGS — the session in the background, its pid in CPID. Its
 # env words are LAUNCH_ENV (manifest mode: the story's, story_launch_env),
 # else the caps then OMEGA_AUTOPILOT=1; STUDIO_GATE_HELD never reaches a session (D17), nor an operator-shell
@@ -1980,13 +2126,19 @@ run_unit() {
   # it has not grown for _idle s, and the unit has no live registered gate
   # (live_gates) and no open gate-routed Bash call, it stages `.ended.stall`, takes the claim and
   # moves the marker inside it (D5), then ends the session as the cap does.
-  # With the idle check off (idle_minutes 0) it naps once, to the deadline.
-  ( _sp=; _why=; trap 'kill $_sp 2>/dev/null; exit 0' TERM
+  # Lifecycle (#63): it naps at most _poll s, idle check on or off, names
+  # itself in LDIR/wpid as it starts (wd_init), and checks its parent after
+  # every nap and before each signal (wd_check): once the lane or runner that
+  # forked it is gone, it still caps the session while its group lives, then
+  # exits, signalling nothing to a group that is gone.
+  ( _sp=; _why=; trap 'kill $_sp 2>/dev/null; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid.${WD_ME:-x}"; exit 0' TERM
     _end=$(( $(date +%s) + 1 )); [ "$_end" -ge "$UNIT_DEADLINE" ] || _end="$UNIT_DEADLINE"; _sz=""; _quiet=$(date +%s)
+    wd_init "$CPID"
     while :; do
       _left=$(( _end - $(date +%s) )); [ "$_left" -gt 0 ] || break
-      _nap="$_left"; [ -z "$_idle" ] || [ "$_nap" -le "$_poll" ] || _nap="$_poll"
+      _nap="$_left"; [ "$_nap" -le "$_poll" ] || _nap="$_poll"
       sleep "$_nap" & _sp=$!; wait "$_sp"; _sp=
+      wd_check
       [ -n "$_idle" ] || continue
       _s="$(wc -c < "$_log" 2>/dev/null | tr -d ' ')"; _now=$(date +%s)
       if [ "${_s:-0}" != "$_sz" ]; then _sz="${_s:-0}"; _quiet="$_now"; continue; fi
@@ -1999,15 +2151,21 @@ run_unit() {
       else rm -f "$_claim.stall"; [ ! -d "$_claim" ] || exit 0; fi
       _why=stall; break
     done
+    wd_hook deadline
     # Lost only to the runner's claim (the dir exists); a mkdir failing for
     # any other reason (run dir gone, disk full) still ends a hung session.
     [ "$_why" = stall ] || mkdir "$_claim" 2>/dev/null || [ ! -d "$_claim" ] || exit 0
+    wd_check
     kill -TERM -"$CPID" 2>/dev/null || { pkill -TERM -P "$CPID"; kill -TERM "$CPID"; }
     sleep "$GRACE" & _sp=$!; wait "$_sp"
+    wd_check
     kill -KILL -"$CPID" 2>/dev/null || { pkill -KILL -P "$CPID"; kill -KILL "$CPID"; }
+    wd_parent_ok || wd_drop   # an orphan that had to KILL leaves no stale pid files
   ) > /dev/null 2>&1 &
   WPID=$!
-  # Under a lane, LDIR/wpid lets the runner end this watchdog if the lane dies.
+  [ -z "${STUDIO_OVERNIGHT_WPID_HOOK:-}" ] || eval "$STUDIO_OVERNIGHT_WPID_HOOK"
+  # Under a lane, LDIR/wpid lets the runner end this watchdog if the lane dies
+  # (the watchdog's own write names the same pid: no conflict).
   [ -z "${LDIR:-}" ] || printf '%s\n' "$WPID" > "$LDIR/wpid"
   _st=0
   while :; do
@@ -2020,7 +2178,7 @@ run_unit() {
   heartbeat_stop; rm -f "$UNIT_DIR/unit.now"
   UNIT_EXIT="$_st"; UNIT_TIMED_OUT=0; UNIT_STALLED=0; UNIT_STALL_MIN=""; UNIT_STALL_CMD=""
   _won=1; mkdir "$_claim" 2>/dev/null || _won=0
-  kill "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null
+  wd_end "$WPID"
   WPID=""; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid"   # reaped: never signal a pid number since reused
   if [ "$_won" = 0 ]; then
     # The watchdog won: a stall when its marker is in (or staged beside) the claim, else the cap.
@@ -2348,7 +2506,7 @@ finish_run() {
 # no group, as the watchdog does). The watchdog goes first: it must not act.
 # Then the unit's session slot or wait entry is released (session_release).
 end_session() {
-  [ -z "${WPID:-}" ] || { kill "$WPID" 2>/dev/null; wait "$WPID" 2>/dev/null; }
+  wd_end "${WPID:-}"
   heartbeat_stop
   { [ -n "${CPID:-}" ] && kill -0 "$CPID" 2>/dev/null; } || { unit_reap "${UNIT_TAG:-}"; session_release; return 0; }
   kill -TERM -"$CPID" 2>/dev/null || { pkill -TERM -P "$CPID"; kill -TERM "$CPID"; } 2>/dev/null

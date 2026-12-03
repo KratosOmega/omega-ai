@@ -384,6 +384,7 @@ for act in "$@"; do
     # orphan: print mode's line for background work it killed (unit_outcome's orphaned).
     orphan)           printf '%s\n' 'Background tasks still running after 600s; terminating.' >&2 ;;
     hang)             terminal=1; while :; do sleep 1; done ;;
+    termhang)         terminal=1; trap '' TERM; echo "$$" > "$CALLS/termhang.pid"; while :; do sleep 1; done ;;
     "exit "*)         terminal=1; code="${act#exit }" ;;
     repair)           terminal=1; w="$(story_wt)"
                       ( cd "$w" && sg fetch -q origin && git merge -q --no-edit -X theirs "origin/$TARGET" \
@@ -1457,6 +1458,30 @@ test_lanes_lane_kill9() {
   pkill -9 -f "$TMP/fakebin/claude" 2>/dev/null
   for _k in $_kids $_gkids; do kill -9 "$_k" 2>/dev/null; done
 }
+# #63 item 1: the unit watchdog names itself in lanes/K/wpid as it starts, so a
+# lane killed before its own write still leaves it tracked. The WPID hook holds
+# the lane's write; the file already names a child of the lane.
+test_lanes_watchdog_writes_own_wpid() {
+  lanes_fixture ownwpid integration A:-
+  cat > "$TMP/wpid-hook.sh" <<EOF
+[ "\${CUR_ID:-}" = A ] && [ ! -e '$CALLS/wpid-go' ] || return 0
+: > '$CALLS/wpid-held'; _h=0
+while [ ! -e '$CALLS/wpid-go' ] && [ "\$_h" -lt 300 ]; do sleep 0.2; _h=\$((_h + 1)); done
+EOF
+  STUDIO_OVERNIGHT_WPID_HOOK=". '$TMP/wpid-hook.sh'"; export STUDIO_OVERNIGHT_WPID_HOOK
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/ow.out" 2>&1 & RPID=$!
+  unset STUDIO_OVERNIGHT_WPID_HOOK
+  wait_for '[ -e "$CALLS/wpid-held" ]' 60
+  R="$(last_lanes_dir)"; _k="$(cat "$R/claims/1/lane" 2>/dev/null)"; _lp="$(cat "$R/claims/1/pid" 2>/dev/null)"
+  wait_for '[ -s "$R/lanes/${_k:-0}/wpid" ]' 30
+  _w="$(cat "$R/lanes/${_k:-0}/wpid" 2>/dev/null)"
+  assert_eq "${_lp:-none}" "$(ps -o ppid= -p "${_w:-999999}" 2>/dev/null | tr -d ' ')" "with the lane's own write held, lanes/K/wpid already names the lane's watchdog"
+  : > "$CALLS/wpid-go"
+  wait_pid_or_fail "$RPID" 120 "the run ends once the write is released"
+  assert_contains "$R/stories/A" "^landed " "the story lands"
+  assert_missing "$R/lanes/${_k:-0}/wpid" "the reaped watchdog's wpid is removed"
+  assert_eq 0 "$(ls "$R/lanes/${_k:-0}"/wpid.* 2>/dev/null | wc -l | tr -d ' ')" "no wpid.<pid> temp file is left"
+}
 # lanes_end_sessions under a run dir whose path has a space: the session in
 # lanes/K/cpid (its own group) and the watchdog in lanes/K/wpid are ended and
 # both files removed; with no lane named, every lane's.
@@ -1466,7 +1491,7 @@ test_lanes_end_sessions_spaced_path() {
     . "$BIN/overnight-lanes.sh"
     mkdir -p "$RUN_DIR/lanes/1" "$RUN_DIR/lanes/2"
     ( own_group "$TMP/bin/msleep" 301 ) & _c1=$!; ( own_group "$TMP/bin/msleep" 302 ) & _c2=$!
-    "$TMP/bin/msleep" 303 & _w1=$!
+    sh -c '"$1" 303; :' studio-overnight "$TMP/bin/msleep" & _w1=$!   # args name studio-overnight, as a watchdog subshell does
     printf '%s\n' "$_c1" > "$RUN_DIR/lanes/1/cpid"; printf '%s\n' "$_w1" > "$RUN_DIR/lanes/1/wpid"
     printf '%s\n' "$_c2" > "$RUN_DIR/lanes/2/cpid"
     lanes_end_sessions 1
@@ -1481,6 +1506,70 @@ test_lanes_end_sessions_spaced_path() {
     echo done
   ) 2>/dev/null )"   # stderr: only the shell's own "Terminated" job notices
   assert_eq "done" "$_sp_out" "sessions and watchdogs end on a spaced path, named lane first, then every lane"
+}
+# Review fix: lanes/K/wpid may name a pid since reused by another program. A pid
+# that is no studio-overnight watchdog is not signalled, nor are its children
+# (pkill -P).
+test_lanes_end_sessions_reused_wpid() {
+  _rw_out="$( (
+    SELF_DIR="$BIN"; GRACE=1; RUN_DIR="$TMP/rw/r"
+    . "$BIN/overnight-lanes.sh"
+    mkdir -p "$RUN_DIR/lanes/1"
+    # It survives the TERM (a handler, so its child keeps the default) and stays the parent of its child.
+    ( trap ':' TERM; "$TMP/bin/msleep" 304 & echo "$!" > "$TMP/rw-child"; while :; do wait; sleep 1; done ) & _w=$!
+    wait_for '[ -s "$TMP/rw-child" ]' 10; _k="$(cat "$TMP/rw-child")"
+    printf '%s\n' "$_w" > "$RUN_DIR/lanes/1/wpid"
+    lanes_end_sessions 1
+    sleep 1
+    pid_live "$_k" || echo "child of a reused wpid was TERMed"
+    kill -9 "$_w" "$_k" 2>/dev/null
+    echo done
+  ) 2>/dev/null )"
+  assert_eq "done" "$_rw_out" "a wpid naming no studio-overnight watchdog: its children are left alone"
+}
+# Review fix (round 2): stale lanes/K/cpid and lanes/K/wpid files naming unrelated
+# live processes (no group of their own, no studio-overnight args) are removed
+# without signalling either process.
+test_lanes_end_sessions_stale_pids() {
+  _st_out="$( (
+    SELF_DIR="$BIN"; GRACE=1; RUN_DIR="$TMP/stale/r"
+    . "$BIN/overnight-lanes.sh"
+    mkdir -p "$RUN_DIR/lanes/1"
+    "$TMP/bin/msleep" 305 & _u1=$!
+    "$TMP/bin/msleep" 306 & _u2=$!
+    printf '%s\n' "$_u1" > "$RUN_DIR/lanes/1/cpid"; printf '%s\n' "$_u2" > "$RUN_DIR/lanes/1/wpid"
+    lanes_end_sessions 1
+    pid_live "$_u1" || echo "a stale cpid naming an unrelated process was signalled"
+    pid_live "$_u2" || echo "a stale wpid naming an unrelated process was signalled"
+    [ ! -f "$RUN_DIR/lanes/1/cpid" ] || echo "cpid left"; [ ! -f "$RUN_DIR/lanes/1/wpid" ] || echo "wpid left"
+    kill -9 "$_u1" "$_u2" 2>/dev/null
+    echo done
+  ) 2>/dev/null )"
+  assert_eq "done" "$_st_out" "stale cpid and wpid files naming unrelated live processes: removed, nothing signalled"
+}
+# Review fix (round 2): an orphaned unit watchdog that has to KILL a TERM-ignoring
+# session leaves no stale pid files: lanes/K/wpid and lanes/K/cpid go with it.
+test_lanes_orphan_watchdog_kill_drops_pid_files() {
+  lanes_fixture orphk integration A:-
+  printf 'termhang\n' > "$SCEN/A"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=15; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1; KILL_GRACE_SECONDS=2
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS KILL_GRACE_SECONDS
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/ok.out" 2>&1 & RPID=$!
+  unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS KILL_GRACE_SECONDS
+  wait_for '[ -s "$CALLS/termhang.pid" ]' 60
+  R="$(last_lanes_dir)"; _k="$(cat "$R/claims/1/lane" 2>/dev/null)"; _lp="$(cat "$R/claims/1/pid" 2>/dev/null)"
+  wait_for '[ -s "$R/lanes/${_k:-0}/cpid" ] && [ -s "$R/lanes/${_k:-0}/wpid" ]' 30
+  _c="$(cat "$R/lanes/${_k:-0}/cpid" 2>/dev/null)"; _w="$(cat "$R/lanes/${_k:-0}/wpid" 2>/dev/null)"
+  kill -STOP "$RPID"
+  kill -9 "${_lp:-999999}"
+  wait_for '! kill -0 -"${_c:-999999}" 2>/dev/null' 60
+  assert_status 1 "the orphaned watchdog KILLs the TERM-ignoring session group at its cap" -- kill -0 -"${_c:-999999}"
+  wait_for '! pid_alive "${_w:-999999}"' 30
+  assert_missing "$R/lanes/${_k:-0}/wpid" "the orphan removes the wpid that names it"
+  assert_missing "$R/lanes/${_k:-0}/cpid" "and the cpid of the group it ended"
+  kill -CONT "$RPID"
+  wait_pid_or_fail "$RPID" 120 "the run ends after the lane death"
+  kill -9 -"${_c:-999999}" "$(cat "$CALLS/termhang.pid" 2>/dev/null)" 2>/dev/null
 }
 test_lanes_sigint() {
   LANES_CONFIG='{"overnight": {"max_lanes": 2}}'; export LANES_CONFIG
@@ -2963,6 +3052,36 @@ test_lanes_direct_merge_timeout_term_ignored() {
   _alive=0; kill -0 "${_mp:-999999}" 2>/dev/null && _alive=1; kill -0 "${_sp:-999999}" 2>/dev/null && _alive=1
   assert_eq 0 "$_alive" "no process of the TERM-ignoring merge group survives"
   kill -9 "${_mp:-999999}" "${_sp:-999999}" 2>/dev/null
+}
+# #63 item 1: merge_wait's watchdog polls its lane. The runner is stopped, so the
+# killed lane stays an unreaped zombie (kill -0 still succeeds on it). While the
+# merge command's group lives the orphaned watchdog stays (its cap must hold);
+# once the group is gone it exits on its own and removes the wpid that names it,
+# before any sweep could.
+test_lanes_merge_wait_watchdog_reparent() {
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture mwrep direct A:-
+  MERGE_OUTCOMES=hang; STUDIO_OVERNIGHT_SESSION_SECONDS=600; STUDIO_OVERNIGHT_WD_POLL_SECONDS=1
+  export MERGE_OUTCOMES STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/mw.out" 2>&1 & RPID=$!
+  unset MERGE_OUTCOMES STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  wait_for '[ -s "$CALLS/merge.pid" ]' 60
+  R="$(last_lanes_dir)"; _k="$(cat "$R/claims/1/lane" 2>/dev/null)"; _lp="$(cat "$R/claims/1/pid" 2>/dev/null)"
+  wait_for '[ -s "$R/lanes/${_k:-0}/wpid" ]' 30; _w="$(cat "$R/lanes/${_k:-0}/wpid" 2>/dev/null)"
+  assert_eq "${_lp:-none}" "$(ps -o ppid= -p "${_w:-999999}" 2>/dev/null | tr -d ' ')" "the merge watchdog is the lane's child"
+  kill -STOP "$RPID"
+  kill -9 "${_lp:-999999}"
+  sleep 3   # three polls: a watchdog that left on the lane loss alone is gone by now
+  assert_status 0 "with the merge group alive, the orphaned merge watchdog stays" -- pid_alive "${_w:-999999}"
+  _mg="$(ps -o pgid= -p "$(cat "$CALLS/merge.pid" 2>/dev/null)" 2>/dev/null | tr -d ' ')"
+  kill -9 -"${_mg:-999999}" 2>/dev/null
+  wait_for '! pid_alive "${_w:-999999}"' 60
+  assert_status 1 "once the group is gone, the merge watchdog of a dead lane exits on its own" -- pid_alive "${_w:-999999}"
+  assert_missing "$R/lanes/${_k:-0}/wpid" "and removes the wpid that names it"
+  kill -CONT "$RPID"
+  wait_pid_or_fail "$RPID" 120 "the run ends after the lane's death"
+  assert_contains "$R/stories/A" "^stopped: lane crashed (137)$" "the story records the crash"
+  kill -9 "$(cat "$CALLS/merge.pid" 2>/dev/null)" "$(cat "$CALLS/merge-sleep.pid" 2>/dev/null)" 2>/dev/null
 }
 # A final unit that leaves uncommitted work: discarded, never gated, red.
 test_lanes_final_dirty_unit_is_red() {
@@ -6452,6 +6571,8 @@ FAKEGIT
 # exclusive-scan: test_lanes_land_lock_reclaim out (d) the second story finishes on a release file set once the dead holder's lock exists, an event; the one-second value is a poll interval
 # exclusive-scan: test_lanes_direct_merge_timeout_after_merge_lands in (d) a spec seed: the hung merge must outlast a session limit of a few seconds
 # exclusive-scan: test_lanes_direct_merge_timeout_term_ignored in (d) a spec seed: the TERM-ignoring merge must be cut by a session limit of a few seconds plus a short grace
+# exclusive-scan: test_lanes_merge_wait_watchdog_reparent out (d) the 1 s poll is a seam, not a window: event waits on the merge pid, the wpid and the watchdog exit, each with a minute ceiling
+# exclusive-scan: test_lanes_orphan_watchdog_kill_drops_pid_files out (d) the 2 s grace and 15 s cap only have to arrive; every wait is an event wait with a ceiling, and a late lane kill still ends with both files gone
 # exclusive-scan: test_lanes_report_on_lane_crash out (d) the grace value is no window: the test kills the lane and its session itself, then waits on the runner with a ceiling of a minute
 # exclusive-scan: test_lanes_detach_child_exit_fast_under_long_cap out (a) the 60 s bound only tells the child's exit from the 300 s cap: the child exits at once, the window ends on the next 0.2 s poll, and the foreground checks take seconds even under load
 # exclusive-scan: test_lanes_detach_poll_rejects_bad_value out (d) a false hit: the flagged value is the one the runner refuses at start, before any clock runs
@@ -6530,7 +6651,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_temp
   test_lanes_two_independent_to_landed test_lanes_max_lanes_one_serializes test_lanes_models_and_env \
   test_lanes_story_stop_isolated test_lanes_budget test_lanes_budget_sums_all_lanes test_lanes_overhead \
   test_lanes_docs_revision test_lanes_waiting_chain_starts_after_deps test_lanes_skip_on_stopped_dep \
-  test_lanes_lane_kill9 test_lanes_end_sessions_spaced_path test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
+  test_lanes_lane_kill9 test_lanes_watchdog_writes_own_wpid test_lanes_end_sessions_spaced_path test_lanes_end_sessions_reused_wpid test_lanes_end_sessions_stale_pids test_lanes_orphan_watchdog_kill_drops_pid_files test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
   test_lanes_land_clean_integration test_lanes_land_clean_direct test_lanes_land_conflict_one_repair \
   test_lanes_land_second_conflict_stops test_lanes_land_repair_no_progress test_lanes_direct_refused_then_repaired test_lanes_direct_merged_never_repairs test_lanes_direct_merge_timeout test_lanes_direct_merge_runs_in_story_checkout test_lanes_direct_merge_program_changed_by_story test_lanes_land_program_resolution \
   test_lanes_land_once_explicit_branch test_lanes_land_idempotent \
@@ -6548,7 +6669,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_temp
   test_lanes_final_base_resume_unchanged_is_done test_lanes_final_base_changed_on_resume_refused test_lanes_final_base_changed_after_close_proceeds \
   test_lanes_final_skipped_on_stop_or_nothing_landed test_lanes_final_stop_before_setup test_lanes_final_gate_default test_lanes_direct_progress_landing \
   test_lanes_final_dirty_unit_is_red test_lanes_final_unit_stop_pointer_invisible test_lanes_final_budget test_lanes_final_conflict_then_red test_lanes_final_gate_interrupted_not_recorded \
-  test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored \
+  test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored test_lanes_merge_wait_watchdog_reparent \
   test_lanes_status_dead_old_lock_not_masking test_lanes_status_per_story test_lanes_report_every_ending test_lanes_report_cost_estimate test_lanes_report_on_lane_crash \
   test_lanes_done_marker test_lanes_settle_keeps_open test_lanes_settle_start_and_check test_lanes_status_reaps_dead_runner test_lanes_reap_names_final_pr \
   test_lanes_detach_strips_env test_lanes_detach_shows_push_warning test_lanes_push_check_target_workflows test_lanes_detach_refusal_in_foreground test_lanes_detach_child_refusal_surfaces \

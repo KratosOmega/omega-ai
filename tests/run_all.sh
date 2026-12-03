@@ -127,13 +127,15 @@ ncpu() {
 }
 
 # The suite table: shard counts and assertion floors (each suite's count on origin/main).
+# A floor is the serial (TEST_JOBS=1) count, the lowest any TEST_JOBS gives: sharded,
+# a suite's TESTS_FINAL tests run once per partition and add their assertions each time.
 # Heaviest first: this is also the launch order. A suite with no row runs as one job, floor 1.
 table() {
   if [ -n "${RUN_ALL_TABLE:-}" ]; then cat "$RUN_ALL_TABLE"; return; fi
   cat <<'EOF'
 # suite                      shards  floor
-overnight_lanes_test         8       1710
-overnight_test               4       1611
+overnight_lanes_test         8       1711
+overnight_test               4       1844
 gate_lanes_test              1       226
 isolate_test                 1       131
 toolkit_test                 1       351

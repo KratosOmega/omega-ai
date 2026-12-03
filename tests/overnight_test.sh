@@ -117,6 +117,9 @@ for act in "$@"; do
                   mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$!" ;;
     stalegate)    ( : ) & _sg=$!; wait "$_sg"
                   mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$_sg" ;;
+    # reusedgate: an entry whose pid is live but is no studio-gate (a reused pid).
+    reusedgate)   sleep 300 & echo "$!" > "$CALLS/reused.pid"
+                  mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$!" ;;
     ignoreterm)   trap '' TERM ;;
     hang)         while :; do sleep 1; done ;;
     orphan)       printf '%s\n' 'Background tasks still running after 600s; terminating. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.' >&2 ;;
@@ -344,7 +347,8 @@ test_overnight_help() {
            "STUDIO_OVERNIGHT_INBOX_WAIT — test hook" "events.jsonl" "next tool call" \
            "deny-rules \[--dir" "STUDIO_RUN_ORIGIN" \
            "STUDIO_GATE_MINUTES" "min(45, session_minutes/3)" "min(60, session_minutes/2)" \
-           "gate_cap_factor .*0-10" "STUDIO_GATE_CAP_FACTOR" "idle_minutes .*0-120" "STUDIO_OVERNIGHT_IDLE_SECONDS — test hook" "STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook"; do
+           "gate_cap_factor .*0-10" "STUDIO_GATE_CAP_FACTOR" "idle_minutes .*0-120" "STUDIO_OVERNIGHT_IDLE_SECONDS — test hook" "STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook" \
+           "STUDIO_OVERNIGHT_WD_HOOK — test hook" "STUDIO_OVERNIGHT_WPID_HOOK — test hook" "STUDIO_OVERNIGHT_WD_POLL_SECONDS — test hook"; do
     assert_contains "$TMP/help.txt" "$w" "help names $w"
   done
   assert_contains "$REPO_ROOT/docs/game-dev/overnight-events.md" "deny-rules" "the contract doc lists deny-rules"
@@ -3736,6 +3740,22 @@ test_overnight_open_calls() {
   assert_eq "Bash: sleep 999" "$(sh "$RUNNER" activity --open "$TMP/ocphantom.jsonl")" "an answered subagent's inner calls are not open"
   assert_eq "" "$(sh "$RUNNER" activity --open-gate "$TMP/ocphantom.jsonl")" "nor gate calls: the hung sleep can stall"
 }
+# #63 item 2: the idle check spares only a command that RUNS a gate verb (an anchored
+# command word), never one that only mentions it. One fixture row per verdict:
+# toolu_E<n> exempt, toolu_N<n> not.
+test_overnight_idle_exemption_anchored() {
+  F="$REPO_ROOT/tests/fixtures/overnight-open-gate.jsonl"; _n=0
+  while IFS= read -r _row; do
+    _n=$((_n + 1))
+    { printf '%s\n' '{"type":"system","subtype":"init"}'; printf '%s\n' "$_row"; } > "$TMP/og.jsonl"
+    _want=""; case "$_row" in *'"id":"toolu_E'*) _want=gate ;; esac
+    _id="$(printf '%s' "$_row" | sed 's/.*"id":"toolu_\([EN][0-9]*\)".*/\1/')"
+    assert_eq "$_want" "$(sh "$RUNNER" activity --open-gate "$TMP/og.jsonl")" "row $_id: $( [ -n "$_want" ] && echo exempt || echo 'not exempt')"
+  done < "$F"
+  assert_eq 27 "$_n" "every fixture row ran"
+  grep '"toolu_E6"' "$F" | { printf '%s\n' '{"type":"system","subtype":"init"}'; cat; } > "$TMP/og-nl.jsonl"
+  assert_eq 1 "$(sh "$RUNNER" activity --open "$TMP/og-nl.jsonl" | grep -c .)" "a multi-line command still lists as one flattened line"
+}
 PRD_FIX="$REPO_ROOT/tests/fixtures/overnight-permission-denied.jsonl"
 PRD_CMD='/Applications/Godot_mono.app/Contents/MacOS/Godot --headless --path . --script res://tools/web_tools_importer.gd 2>&1 | tail -5'
 # #66 R5 + Review Focus 5: the note activity --denied prints is the one run_unit appends.
@@ -3876,11 +3896,20 @@ test_overnight_idle_spares_gate_call() {
   scenario "emit $TMP/plain.jsonl; gatereg; hang"
   idle_on 3 1 10; run_start; idle_off
   assert_eq "timed out" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a gate registered under the unit's tag exempts it"
-  # A2 minor 2: an entry whose gate is dead exempts nothing.
+}
+# #63 item 4 (A2 minor 2): a gate registration whose pid is dead, or now runs
+# something other than studio-gate, exempts nothing (live_gates).
+test_overnight_idle_dead_gate_registration() {
+  stall_log "$TMP/plain.jsonl" "sleep 999"
   fixture spare3 '{ "overnight": { "retries": 0 } }'
   scenario "emit $TMP/plain.jsonl; stalegate; hang"
   idle_on 3 1 12; run_start; idle_off
   assert_eq "stalled" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a stale registration (dead gate) does not exempt it"
+  fixture spare4 '{ "overnight": { "retries": 0 } }'
+  scenario "emit $TMP/plain.jsonl; reusedgate; hang"
+  idle_on 3 1 12; run_start; idle_off
+  assert_eq "stalled" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a registration whose pid now runs something other than studio-gate does not exempt it"
+  kill -9 "$(cat "$CALLS/reused.pid" 2>/dev/null)" 2>/dev/null
 }
 # AC5: 0 turns it off; bad values are refused.
 test_overnight_idle_off_and_refusals() {
@@ -3895,6 +3924,8 @@ test_overnight_idle_off_and_refusals() {
   refuse_case "bad idle seam" "STUDIO_OVERNIGHT_IDLE_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_IDLE_SECONDS
   fixture pollseam; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=0; export STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
   refuse_case "zero poll seam" "STUDIO_OVERNIGHT_IDLE_POLL_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  fixture wdpoll; STUDIO_OVERNIGHT_WD_POLL_SECONDS=0; export STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  refuse_case "zero merge poll seam" "STUDIO_OVERNIGHT_WD_POLL_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_WD_POLL_SECONDS
 }
 # Both idle seams at their production defaults (idle_minutes 20, a 30 s poll):
 # a unit silent for about 5 s with an open plain call ends on its own, never stalled.
@@ -3907,6 +3938,102 @@ test_overnight_idle_default_seams() {
   assert_eq 1 "$(awk -F'\t' 'END { print NR }' "$R/units.tsv")" "the unit ran"
   assert_eq ended "$(awk -F'\t' 'NR == 1 { print ($7 == "stalled" || $7 == "timed out") ? $7 : "ended" }' "$R/units.tsv")" "it ends on its own, neither stalled nor timed out"
   assert_not_contains "$R/events.jsonl" '"unit_stalled"' "no stall event"
+}
+# ---- #63 item 1: the unit watchdog tracks itself and dies with its parent ----
+# wd_hook_on [KILL] — the watchdogs' STUDIO_OVERNIGHT_WD_HOOK for the next run: each
+# logs "<at> <its pid> <its birth parent>" to $CALLS/wd.log; with KILL=1 it SIGKILLs
+# its parent at its deadline and waits (10 s ceiling) to be reparented. wd_hook_off
+# unsets it.
+wd_hook_on() {
+  cat > "$TMP/wd-hook.sh" <<'EOF'
+printf '%s %s %s\n' "$_wd_at" "$WD_ME" "$WD_PP0" >> "$WD_TEST_LOG"
+if [ "$_wd_at" = deadline ] && [ "${WD_TEST_KILL:-0}" = 1 ]; then
+  kill -9 "$WD_PP0"; _h=0
+  while [ "$(ps -o ppid= -p "$WD_ME" | tr -d ' ')" = "$WD_PP0" ] && [ "$_h" -lt 100 ]; do sleep 0.1; _h=$((_h + 1)); done
+fi
+EOF
+  STUDIO_OVERNIGHT_WD_HOOK=". '$TMP/wd-hook.sh'"; WD_TEST_LOG="$CALLS/wd.log"; WD_TEST_KILL="${1:-0}"
+  export STUDIO_OVERNIGHT_WD_HOOK WD_TEST_LOG WD_TEST_KILL
+}
+wd_hook_off() { unset STUDIO_OVERNIGHT_WD_HOOK WD_TEST_LOG WD_TEST_KILL; }
+# wd_pid_gone PID — waits (60 s hang guard) until PID is gone; status 0 when it is.
+wd_pid_gone() {
+  _wg_i=0; while kill -0 "${1:-999999}" 2>/dev/null && [ "$_wg_i" -lt 300 ]; do sleep 0.2; _wg_i=$((_wg_i + 1)); done
+  ! kill -0 "${1:-999999}" 2>/dev/null
+}
+# wd_reparent_case NAME CONFIG — a hung unit with a 30 s cap and a 1 s poll; the runner
+# (the watchdog's parent) is SIGKILLed and not reaped yet (a zombie parent). While the
+# session's process group lives the orphaned watchdog stays (its cap must still hold);
+# once the group is gone it leaves on its next poll, never reaching its deadline.
+wd_reparent_case() {
+  fixture "$1" "$2"; scenario "hang"; wd_hook_on 0
+  STUDIO_OVERNIGHT_SESSION_SECONDS=30; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS; wd_hook_off
+  wait_for "$CALLS/wd.log"; wait_for "$CALLS/1.pid"
+  _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"
+  assert_eq "$RPID" "$(awk '$1 == "start" { print $3; exit }' "$CALLS/wd.log" 2>/dev/null)" "$1: the watchdog's birth parent is the runner"
+  kill -9 "$RPID"
+  sleep 3   # three polls: a watchdog that left on parent loss alone is gone by now
+  assert_status 0 "$1: with its session group alive, the orphaned watchdog stays" -- kill -0 "${_w:-999999}"
+  _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
+  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null
+  assert_status 0 "$1: once the group is gone it exits on its next poll" -- wd_pid_gone "$_w"
+  assert_not_contains "$CALLS/wd.log" "^deadline" "$1: it never reached its deadline"
+  bg_status
+}
+test_overnight_watchdog_exits_when_reparented() {
+  wd_reparent_case wdrep '{ "overnight": { "retries": 0 } }'
+}
+# With the idle check off the watchdog still naps at most one poll, so it still sees its group go.
+test_overnight_watchdog_idle_off_still_polls() {
+  wd_reparent_case wdoff '{ "overnight": { "retries": 0, "idle_minutes": 0 } }'
+}
+# Review fix: a runner SIGKILLed mid-unit leaves its session capped. The orphaned
+# watchdog still ends the live group at the deadline, then exits.
+test_overnight_watchdog_orphan_keeps_cap() {
+  fixture wdcap '{ "overnight": { "retries": 0 } }'; scenario "hang"; wd_hook_on 0
+  STUDIO_OVERNIGHT_SESSION_SECONDS=6; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS; wd_hook_off
+  wait_for "$CALLS/wd.log"; wait_for "$CALLS/1.pid"
+  _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"; _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
+  kill -9 "$RPID"
+  assert_status 0 "the orphaned watchdog still ends the session at its cap" -- wd_pid_gone "$_s"
+  assert_contains "$CALLS/wd.log" "^deadline " "it reached its deadline"
+  assert_status 0 "then it exits" -- wd_pid_gone "$_w"
+  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null; bg_status
+}
+# The parent dies at the deadline itself: the group still lives, so the cap still ends it.
+test_overnight_watchdog_rechecks_before_kill() {
+  fixture wdrck '{ "overnight": { "retries": 0 } }'; scenario "hang"; wd_hook_on 1
+  STUDIO_OVERNIGHT_SESSION_SECONDS=3; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS; wd_hook_off
+  _i=0; while ! grep -q '^deadline' "$CALLS/wd.log" 2>/dev/null && [ "$_i" -lt 300 ]; do sleep 0.2; _i=$((_i + 1)); done
+  assert_contains "$CALLS/wd.log" "^deadline " "the watchdog reached its deadline"
+  _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"
+  _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
+  assert_status 0 "the parent died at the deadline, but its session group lived: the cap still ends it" -- wd_pid_gone "$_s"
+  assert_status 0 "and the watchdog exits" -- wd_pid_gone "$_w"
+  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null; bg_status
+}
+# A regression pin: the teardown ends the watchdog's pending nap (its sleep child too).
+test_overnight_teardown_ends_nap() {
+  fixture wdnap '{ "overnight": { "retries": 0 } }'; scenario "cost 1"
+  STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=600; export STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  bg_end 120 "a unit that ends with a 600 s watchdog nap pending: the teardown never waits it out"
+  assert_eq 1 "$(calls)" "one unit ran"
+}
+# Review Focus 3: ps failing its ppid reads keeps the watchdog (the cap must not fail open).
+test_overnight_watchdog_ps_failure_keeps_cap() {
+  mkdir -p "$TMP/psfail"
+  printf '#!/bin/sh\ncase "$*" in *ppid=*) exit 1 ;; esac\nexec /bin/ps "$@"\n' > "$TMP/psfail/ps"; chmod +x "$TMP/psfail/ps"
+  fixture wdps '{ "overnight": { "retries": 0 } }'; scenario "hang"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=3; export STUDIO_OVERNIGHT_SESSION_SECONDS
+  _op="$PATH"; PATH="$TMP/psfail:$PATH"; run_start; PATH="$_op"; unset STUDIO_OVERNIGHT_SESSION_SECONDS
+  assert_eq "timed out" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "ps failing: the watchdog stays, the cap still ends it"
 }
 # Review Focus 2: a stalled command containing " until " holds, shows and ends intact.
 # The first (isolating) unit emits an open studio-test call first, so a slow
@@ -4012,8 +4139,12 @@ FAKE
 # exclusive-scan: test_overnight_idle_default_seams out (d) the 5 s session must outlast nothing: at the 20 min default no idle check can fire, and load only lengthens the run
 # exclusive-scan: test_overnight_unit_caps out (static) reads the caps the stub recorded from its environment; no clock
 # exclusive-scan: test_overnight_open_calls out (d) a false hit: "--seconds 5" is text in a fixture log line; activity only parses the log
+# exclusive-scan: test_overnight_watchdog_rechecks_before_kill out (d) the 3 s cap only has to arrive: the hook kills the parent at the deadline however late, and each wait after it is an event wait with a 60 s guard
+# exclusive-scan: test_overnight_watchdog_orphan_keeps_cap out (d) the 6 s cap only has to arrive after the runner is killed; every wait is an event wait with a 60 s guard
+# exclusive-scan: test_overnight_watchdog_ps_failure_keeps_cap out (d) the 3 s cap only has to fire on a hung session; a late cap gives the same timed out
+# exclusive-scan: test_overnight_idle_dead_gate_registration in (d) the same idle 3 s / poll 1 s window as test_overnight_idle_spares_gate_call: the stub must emit and register before it closes
 TESTS_EXCLUSIVE="test_overnight_hold_on_feature_stop test_overnight_stop_held_by_operator test_overnight_overhead test_overnight_timeout test_overnight_inhibitor test_overnight_claim_without_run_dir test_inbox_lock_busy test_overnight_sighup_while_held test_overnight_sigterm test_overnight_sigint test_overnight_stop_beats_resume test_overnight_resume_wins_at_deadline \
-  test_overnight_idle_stall test_overnight_idle_spares_gate_call test_overnight_stall_holds_with_until_command \
+  test_overnight_idle_stall test_overnight_idle_spares_gate_call test_overnight_idle_dead_gate_registration test_overnight_stall_holds_with_until_command \
   test_overnight_deadline_small_session"
 TESTS_REAL_CLOCK="test_overnight_kill_after_grace test_overnight_sighup test_inbox_lock_released_on_signal test_overnight_hold_default_poll"
 # The knobs run at their production value in the real-clock and exclusive tests; every
@@ -4039,8 +4170,11 @@ test_help_final_base_and_direct_detach() {
 }
 run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_detach test_overnight_tools_after_setup test_overnight_help_setup_preflight \
   test_overnight_fixture_copy_equals_build test_overnight_fixture_failed_build_not_reused \
-  test_overnight_open_calls test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_hold_hint_strips_lead test_overnight_denied_note_empty_command test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_open_calls test_overnight_idle_exemption_anchored test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_hold_hint_strips_lead test_overnight_denied_note_empty_command test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_idle_dead_gate_registration \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \
+  test_overnight_watchdog_exits_when_reparented test_overnight_watchdog_idle_off_still_polls test_overnight_watchdog_orphan_keeps_cap test_overnight_watchdog_rechecks_before_kill \
+  test_overnight_teardown_ends_nap test_overnight_watchdog_ps_failure_keeps_cap \
   test_overnight_report_done test_overnight_report_not_done test_overnight_preflight_env_warns_not_blocks test_preflight_runner_behind_warns \
   test_overnight_report_anchors test_overnight_report_blocks test_overnight_report_gate_block test_overnight_resume_quote test_overnight_label_t1 \
   test_overnight_session_seconds_refused test_overnight_claim_without_run_dir \

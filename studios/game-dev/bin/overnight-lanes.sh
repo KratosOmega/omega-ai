@@ -657,17 +657,34 @@ land_once() {
 # KILL would orphan), then the gate's. Who ended it is decided once by an atomic
 # mkdir of LDIR/ID-land.ended. Under a lane, LDIR/cpid and LDIR/wpid name it
 # for lanes_end_sessions. Returns 1 when the watchdog ended it (timed out).
+# The watchdog (#63, studio-overnight's wd_* helpers) names itself in
+# LDIR/wpid as it starts, naps at most STUDIO_OVERNIGHT_WD_POLL_SECONDS
+# (default 30) and checks its parent, the lane, after every nap and before
+# each signal: once the lane is gone it still caps the merge group while that
+# lives, then exits, signalling nothing to a group that is gone, and removes
+# LDIR/wpid and LDIR/cpid when they name it and that group.
 merge_wait() {
   _mw_secs="${STUDIO_OVERNIGHT_SESSION_SECONDS:-$((SESSION_MINUTES * 60))}"
   _mw_claim="${LDIR:-$RUN_DIR}/$1-land.ended"; rmdir "$_mw_claim" 2>/dev/null
   [ -z "${LDIR:-}" ] || printf '%s\n' "$2" > "$LDIR/cpid"
-  ( _sp=; trap 'kill $_sp 2>/dev/null; exit 0' TERM
-    sleep "$_mw_secs" & _sp=$!; wait "$_sp"
+  _mw_poll="${STUDIO_OVERNIGHT_WD_POLL_SECONDS:-30}"
+  ( _sp=; trap 'kill $_sp 2>/dev/null; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid.${WD_ME:-x}"; exit 0' TERM
+    _mw_end=$(( $(date +%s) + _mw_secs ))
+    wd_init "$2"
+    while _mw_left=$(( _mw_end - $(date +%s) )); [ "$_mw_left" -gt 0 ]; do
+      [ "$_mw_left" -le "$_mw_poll" ] || _mw_left="$_mw_poll"
+      sleep "$_mw_left" & _sp=$!; wait "$_sp"; _sp=
+      wd_check
+    done
+    wd_hook deadline
     mkdir "$_mw_claim" 2>/dev/null || [ ! -d "$_mw_claim" ] || exit 0
+    wd_check
     kill -TERM -"$2" 2>/dev/null || { pkill -TERM -P "$2"; kill -TERM "$2"; }
     sleep "${GRACE:-30}" & _sp=$!; wait "$_sp"
+    wd_check
     for _k in $(pgrep -P "$2"); do kill -KILL -"$_k" 2>/dev/null; done
     kill -KILL -"$2" 2>/dev/null || { pkill -KILL -P "$2"; kill -KILL "$2"; }
+    wd_parent_ok || wd_drop   # an orphan that had to KILL leaves no stale pid files
   ) > /dev/null 2>&1 &
   _mw_w=$!
   [ -z "${LDIR:-}" ] || printf '%s\n' "$_mw_w" > "$LDIR/wpid"
@@ -678,7 +695,7 @@ merge_wait() {
   [ -z "${LDIR:-}" ] || rm -f "$LDIR/cpid"
   _mw_to=0
   mkdir "$_mw_claim" 2>/dev/null || _mw_to=1
-  kill "$_mw_w" 2>/dev/null; wait "$_mw_w" 2>/dev/null
+  wd_end "$_mw_w"
   [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid"
   rmdir "$_mw_claim" 2>/dev/null
   [ "$_mw_to" = 0 ]
@@ -1443,8 +1460,12 @@ lanes_wait() {
 # when none is named): its process group, else the session's children and
 # pid. After up to GRACE s, KILL whatever of it is still alive, group or
 # not. The lane's unit watchdog (lanes/K/wpid) and heartbeat (lanes/K/hbpid)
-# are ended first, so a dead lane's watchdog never outlives it to signal a
-# reused pgid at its deadline. The gates each lane's session left behind are
+# are ended first (the watchdog's sleep child too). A watchdog whose lane died
+# keeps capping the session while its group lives and leaves by itself once its
+# lane and its session group are gone (#63), removing its pid files. A wpid is
+# signalled only while it still runs studio-overnight, and a cpid only while it
+# names a live process group (lanes_group_ok), so a stale file never signals a
+# reused pid. The gates each lane's session left behind are
 # reaped in parallel, so the teardown waits one grace, not one per lane.
 # Once its session is ended, a dead lane's session slot and wait entry go
 # (lane_slot_drop, #39 AC27); a live lane releases its own on exit.
@@ -1452,6 +1473,14 @@ lanes_wait() {
 # the sweep for a lane that died with its session live. Paths are quoted
 # throughout (a project path may hold a space); lane names are numbers.
 # Its grace poll is STUDIO_OVERNIGHT_REAP_POLL_SECONDS (studio-overnight's help), read at startup into REAP_POLL/REAP_TPS; sourced alone (a unit test), the 1 s default applies.
+# lanes_group_ok PID — 0 when PID names a live process group of its own: PID
+# runs and leads it (its pgid is PID), or PID is gone but members of group PID
+# are left (a pgid is never reused while a member lives). A cpid file naming a
+# reused pid that leads no group fails, so it is never signalled.
+lanes_group_ok() {
+  if pid_live "$1"; then [ "$(ps -o pgid= -p "$1" 2>/dev/null | tr -d ' ')" = "$1" ]
+  else kill -0 -"$1" 2>/dev/null; fi
+}
 lanes_end_sessions() {
   if [ "$#" -eq 0 ]; then
     for _es_d in "$RUN_DIR"/lanes/*; do [ ! -d "$_es_d" ] || set -- "$@" "${_es_d##*/}"; done
@@ -1461,7 +1490,14 @@ lanes_end_sessions() {
     _es_d="$RUN_DIR/lanes/$_es_k"
     if [ -f "$_es_d/wpid" ]; then
       _es_w="$(cat "$_es_d/wpid" 2>/dev/null)"
-      [ -z "$_es_w" ] || kill "$_es_w" 2>/dev/null   # its TERM trap ends its sleep
+      # Not this shell's child (no wait): TERM it, and its sleep child only when
+      # the pid still runs studio-overnight (a watchdog subshell keeps the
+      # runner's args), so a reused pid's children are never TERMed.
+      if [ -n "$_es_w" ]; then
+        case "$(ps -o args= -p "$_es_w" 2>/dev/null)" in
+          *studio-overnight*) kill -TERM "$_es_w" 2>/dev/null; pkill -TERM -P "$_es_w" 2>/dev/null ;;
+        esac
+      fi
       rm -f "$_es_d/wpid"
     fi
     if [ -f "$_es_d/hbpid" ]; then
@@ -1469,10 +1505,11 @@ lanes_end_sessions() {
       [ -z "$_es_h" ] || kill "$_es_h" 2>/dev/null   # its TERM trap ends its sleep
       rm -f "$_es_d/hbpid"
     fi
-    [ ! -f "$_es_d/cpid" ] || _es_pids="$_es_pids $(cat "$_es_d/cpid" 2>/dev/null)"
+    _es_c="$(cat "$_es_d/cpid" 2>/dev/null)"
+    [ -z "$_es_c" ] || ! lanes_group_ok "$_es_c" || _es_pids="$_es_pids $_es_c"
   done
   for _es_p in $_es_pids; do
-    kill -TERM -"$_es_p" 2>/dev/null || { pkill -TERM -P "$_es_p"; kill -TERM "$_es_p"; } 2>/dev/null
+    kill -TERM -"$_es_p" 2>/dev/null
   done
   _es_g=0
   while [ -n "$_es_pids" ] && [ "$_es_g" -lt $(( ${GRACE:-30} * ${REAP_TPS:-1} )) ]; do
@@ -1484,7 +1521,7 @@ lanes_end_sessions() {
     sleep "${REAP_POLL:-1}"; _es_g=$((_es_g + 1))
   done
   for _es_p in $_es_pids; do
-    kill -KILL -"$_es_p" 2>/dev/null || { pkill -KILL -P "$_es_p"; kill -KILL "$_es_p"; } 2>/dev/null
+    lanes_group_ok "$_es_p" && kill -KILL -"$_es_p" 2>/dev/null
   done
   _es_r=""
   for _es_k in "$@"; do
