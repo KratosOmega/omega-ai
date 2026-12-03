@@ -93,6 +93,9 @@ story. #106's D2 ruled out "a checkpoint line alone". This design narrows that r
   checkpoint: …`. That ending is added to `holdable`.
   - `task_timeouts` keeps its meaning for capped units.
   - Whichever bound is reached first wins.
+  - *Amended after review (PR #118):* the bound counts **every** unit of the task, whatever its
+    outcome (partial, noprog, capped, stalled, orphaned, retries included; repairs not), default 6;
+    a stalled or orphaned unit is never `partial`; the checkpoint comparison uses the whole, uncut text.
 - **Continue from the checkpoint.** A `partial` unit's successor gets the checkpoint as a task-scoped
   directive. Reuse `carry_queue`/`carry_note`, which already does this for retries, with the wording
   "done: …; left: …; do not redo". The operator no longer has to relay it with `say --task` + `resume`.

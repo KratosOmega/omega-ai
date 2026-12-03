@@ -191,6 +191,8 @@ result, run it now, before the approval stop:
 A probe that cannot run unattended at plan time (it needs a person or the
 Godot MCP) stays a run task, and the plan states what happens for each
 possible outcome. A windowed run through `studio-gate godot -- …` is unattended: it runs at plan time.
+A windowed timing or pixel series runs as `studio-gate --windowed godot -- …`: it takes every
+machine slot while it runs, so the plan never says "wait for load < 2".
 
 **Go/no-go spikes.** A spike is a check that decides whether the spec is
 right. Its acceptance criterion makes a failure a BLOCK, or sends the story
@@ -227,13 +229,22 @@ killed at `session_minutes` (`overnight.session_minutes`, default 90). For
 each task, estimate its verify time from `Verify:` and its steps: each
 full-suite run × the `studio-test` median in the main checkout's
 `.studio/gate.times` (its `studio-test` rows with rc 0, field 3 in seconds; no rows: `session_minutes / 4`), plus each windowed
-or probe series × its count, plus each fix round × its re-run. A task over
+or probe series × its count (repeated windowed series add up: a parity
+series run per light, per remap and per repeat is one series each; a `--windowed`
+series first waits for the machine's heavy runs to finish), plus
+each fix round × its re-run, plus each expected review pass (at most two,
+execute §4a: a reviewer dispatch, 20 min, then a fix round and its re-run). A task over
 `session_minutes / 2`, or with an unbounded loop ("until 0", "every
-difference", "fix and re-run"), is split; the task says so, and a loop task
+difference", "fix and re-run"), is split before the approval stop; the task says so, and a loop task
 names its max rounds, then a Block or a Stop. Example: a T12 that loops a
 probe until 0 differences, then checks a 30-log clean-exit series, is two
 tasks: the probe-to-zero loop (max rounds, then a Block per remaining
-difference) and the clean-exit series.
+difference) and the clean-exit series. A long series splits by series, and
+the split tasks renumber into consecutive tasks (task numbers are digits:
+`studio-brief` never briefs a `### Task 1a:`): `T1: series A–C`,
+`T2: series D–F and verdict`, the later tasks moving up by one. A task that ports code
+and compares it against goldens, then expects review → fix → re-review,
+splits the port from the comparison.
 
 Run the writing-plans self-review (spec coverage, placeholder scan, name
 consistency). Additionally check: every acceptance criterion in the spec maps
@@ -387,6 +398,12 @@ and in the same session, before anything is printed:
    a substitute. Ask all of them, three or four per `AskUserQuestion`, each
    option with its Gains and Costs (CLAUDE.md's Decision Questions), until
    none is left, and write each answer into `## Decisions`.
+   A `## Decisions` clause of the form "stop (the run) if X", where X is a
+   defect (a failing test, a mismatch, nondeterminism) and not a decision, is
+   itself a finding. Rewrite it as "diagnose X; stop only if Y", where Y is a
+   human-owned decision. Example: "if twin cooks differ at --fixed-fps 60,
+   stop" becomes "find the leaked state; stop only if cook N also differs
+   between processes". The literal form is `diagnose X; stop only if Y`.
 3. Run `studio-state ledger "Decisions swept <id>"`, then commit the plan and
    `.studio/ledger`: `git add <plan path> .studio/ledger`, then, only when it succeeded, `git commit -m "docs(plans): sweep <id>"` (two calls).
 4. Print `/clear`, then the command `studio-overnight next` prints. The plan

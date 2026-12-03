@@ -1,0 +1,19 @@
+rec A: stopped stop: boom
+rec B: skipped A
+rows: 1 A-T1 progress,2 A-T2 stop,
+{"v":1,"event":"story_state","story":"A","state":"queued"}
+{"v":1,"event":"story_state","story":"B","state":"queued"}
+{"v":1,"event":"story_state","story":"A","state":"running"}
+{"v":1,"event":"unit_started","story":"A","label":"T1","model":"sonnet"}
+{"v":1,"event":"unit_ended","story":"A","label":"T1","outcome":"progress"}
+{"v":1,"event":"unit_started","story":"A","label":"T2","model":"sonnet"}
+{"v":1,"event":"unit_ended","story":"A","label":"T2","outcome":"stop"}
+{"v":1,"event":"story_state","story":"A","state":"stopped","why":"stop: boom"}
+{"v":1,"event":"story_state","story":"B","state":"skipped","why":"A"}
+Ending: partial: N landed, N stopped, N skipped
+Ending: stopped stop: boom
+Not landed: stopped — stop: boom
+| N | A-TN | N | N | N | N | progress |
+| N | A-TN | N | N | N | N | stop |
+Ending: skipped A
+Not landed: skipped — waits on A

@@ -1,0 +1,10 @@
+{"type":"system","subtype":"init"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_A","name":"Agent","input":{"subagent_type":"game-dev:gameplay-programmer","description":"T1 implement","prompt":"Implement T1."}}]}}
+{"type":"assistant","parent_tool_use_id":"toolu_A","message":{"content":[{"type":"tool_use","id":"toolu_R1","name":"Bash","input":{"command":"git add .github/scripts/merge.sh tools/x.py","description":"Stage T1"}}]}}
+{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_R1","agent_id":"a1","decision_reason_type":"subcommandResults","message":"Permission to use Bash with command git add .github/scripts/merge.sh tools/x.py has been denied."}
+{"type":"user","parent_tool_use_id":"toolu_A","message":{"content":[{"tool_use_id":"toolu_R1","type":"tool_result","content":"Permission to use Bash with command git add .github/scripts/merge.sh tools/x.py has been denied.","is_error":true}]}}
+{"type":"assistant","parent_tool_use_id":"toolu_A","message":{"content":[{"type":"tool_use","id":"toolu_R2","name":"Bash","input":{"command":"bash -n .github/scripts/merge.sh"}}]}}
+{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_R2","agent_id":"a1","decision_reason_type":"rule","message":"Permission to use Bash with command bash -n .github/scripts/merge.sh has been denied."}
+{"type":"user","parent_tool_use_id":"toolu_A","message":{"content":[{"tool_use_id":"toolu_R2","type":"tool_result","content":"{\"subtype\":\"permission_denied\",\"decision_reason_type\":\"rule\"} quoted text is not an event","is_error":true}]}}
+{"type":"user","message":{"content":[{"tool_use_id":"toolu_A","type":"tool_result","content":"T1 left uncommitted"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"I've stopped task 1 of KAN-1961.\n\n**Why:** the permission system refused \"git add\".","total_cost_usd":0.5,"permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_R1","tool_input":{"command":"git add .github/scripts/merge.sh tools/x.py"}}]}

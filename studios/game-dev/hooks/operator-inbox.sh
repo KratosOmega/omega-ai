@@ -6,11 +6,19 @@
 # it runs on every tool call of every claude-gd session. Never fails a tool
 # call: exit 0 on every path, errors to <run dir>/hook.log (AC29).
 #
-# startup, PostToolUse (main session only: no agent_id): claim each pending
-# message of the unit's story, lowest id first, by mv into
-# inbox/<story>/delivered/<unit tag>/ (a message another hook claimed first
-# is skipped), and print one delivery block — plain text at SessionStart,
-# hookSpecificOutput.additionalContext JSON at PostToolUse.
+# startup, PostToolUse: claim each pending message of the unit's story,
+# lowest id first, by mv into inbox/<story>/delivered/<unit tag>/ (a message
+# another hook claimed first is skipped), and print one delivery block —
+# plain text at SessionStart, hookSpecificOutput.additionalContext JSON at
+# PostToolUse.
+# A subagent's PostToolUse (a top-level agent_id, #116) claims too, so a
+# message reaches a unit whose main session waits on a subagent. It never
+# claims a runner note, and its block says to apply the message, not record
+# it. Each message it claims leaves a relay marker
+# inbox/<story>/relay/<unit tag>/<id>.msg (the agent id): the main session's
+# next claim takes each marker once (mv; a lost race skips it) and shows
+# those messages as already delivered to a subagent, with the usual record
+# instructions. message_delivered is logged once per message, at the claim.
 # compact: re-show what this unit tag already claimed, claiming nothing.
 #
 # Deadline notices (every session of the unit, subagents too, with or without
@@ -166,16 +174,31 @@ fi
 
 BLOCKOUT=""
 inbox_part() {
-[ "$NOSTORY" = 0 ] && [ "$AGENT" = 0 ] || return 0
-IB="$RD/inbox/$S"; DL="$IB/delivered/$TAG"
+[ "$NOSTORY" = 0 ] || return 0
+IB="$RD/inbox/$S"; DL="$IB/delivered/$TAG"; RL="$IB/relay/$TAG"
 [ -d "$IB" ] || return 0
 
-SHOW=""
+SHOW=""; RELAY=""; RWHO=""
 if [ "$MODE" = claim ]; then
-  HEAD="OPERATOR MESSAGES — from the user, for story $S (overnight run)."
+  if [ "$AGENT" = 0 ]; then
+    # Messages a subagent of this unit claimed: shown here once (#116).
+    for m in $(list "$RL"); do
+      # Take the marker by mv to a name of this hook alone, as messages are claimed:
+      # a rename has one winner; two racing plain rm calls could both report success.
+      mv "$RL/$m" "$RL/.taken.$$.$m" 2>/dev/null || continue   # another hook showed it first
+      _who="$(cat "$RL/.taken.$$.$m" 2>/dev/null)"; rm -f "$RL/.taken.$$.$m"
+      [ -f "$DL/$m" ] || continue           # requeued since: it is pending again
+      RELAY="$RELAY $m"
+      case " $RWHO " in *" ${_who:-x} "*) ;; *) RWHO="${RWHO:+$RWHO }${_who:-x}" ;; esac
+    done
+    HEAD="OPERATOR MESSAGES — from the user, for story $S (overnight run)."
+  else
+    HEAD="OPERATOR MESSAGES — from the user, for story $S (overnight run), delivered to you as a subagent."
+  fi
   for m in $(list "$IB"); do
     case "$(msg_get scope "$IB/$m")" in
-      story|unit|task|retire|note) ;;
+      note) [ "$AGENT" = 0 ] || continue ;;   # the runner's note briefs the orchestrator
+      story|unit|task|retire) ;;
       *) [ -f "$IB/$m" ] || continue   # another hook claimed it first: not malformed
          # a malformed message is logged once, not on every tool call
          grep -qF "operator-inbox: $IB/$m has no scope header" "$RD/hook.log" 2>/dev/null \
@@ -185,36 +208,63 @@ if [ "$MODE" = claim ]; then
     mkdir -p "$DL" || break
     mv "$IB/$m" "$DL/$m" 2>/dev/null || continue   # another hook claimed it first
     SHOW="$SHOW $m"
-    sh "$EV" "$RD" message_delivered "story=$S" "id:=${m%.msg}" "scope=$(msg_get scope "$DL/$m")" "unit=$TAG" "via=$VIA" || true
+    if [ "$AGENT" = 1 ]; then
+      { mkdir -p "$RL" && printf '%s\n' "$AGENT_ID" > "$RL/$m"; } || true
+      sh "$EV" "$RD" message_delivered "story=$S" "id:=${m%.msg}" "scope=$(msg_get scope "$DL/$m")" "unit=$TAG" "via=subagent" "agent=$AGENT_ID" || true
+    else
+      sh "$EV" "$RD" message_delivered "story=$S" "id:=${m%.msg}" "scope=$(msg_get scope "$DL/$m")" "unit=$TAG" "via=$VIA" || true
+    fi
   done
 else
   HEAD="OPERATOR MESSAGES — reminder: already delivered in this unit, from the user, for story $S (overnight run)."
   SHOW="$(list "$DL")"
+  # The re-show is the main session seeing them: a subagent claim among them
+  # is shown, so its relay marker goes (no second showing, and requeue_check
+  # counts it as seen).
+  for m in $SHOW; do rm -f "$RL/$m" 2>/dev/null; done
 fi
-[ -n "$(printf '%s' "$SHOW" | tr -d ' \n')" ] || return 0
+[ -n "$(printf '%s' "$SHOW$RELAY" | tr -d ' \n')" ] || return 0
 
 # record_how — the recording instruction's lines after its first, shared by
 # story and task messages.
 record_how() {
   printf '%s\n' "    ledger at your recording point — after §0 step (c), not merely after" \
-    "    EnterWorktree; in a --land or --gate-repair unit, after entering the" \
+    "    EnterWorktree; in a --land, --gate-repair or --debug-repair unit, after entering the" \
     "    feature checkout — single-quoted, and commit it with your next ledger" \
     "    commit (push only what you would push anyway):"
 }
-# block — the runner's notes first (each under its own heading, never
-# recorded), then the operator's messages under HEAD.
+# block HEAD LIST [sub|notes|ops] — LIST's runner notes first (each under its
+# own heading, never recorded), then its operator messages under HEAD, then the
+# conflict rule. sub: a subagent's block (apply the messages, record nothing);
+# notes: only the notes; ops: only the operator messages (no rule).
 block() {
-  OPS=0
+  HEAD="$1"; SHOW="$2"; MODE="${3:-}"; OPS=0
   for m in $SHOW; do
     f="$DL/$m"
     if [ "$(msg_get scope "$f")" != note ]; then OPS=1; continue; fi
+    [ "$MODE" != ops ] || continue
     printf 'RUNNER NOTE (previous attempt of %s)\n' "$(msg_get task "$f")"
     printf '%s\n' "$(msg_body "$f")"
     printf '%s\n' "  → From the overnight runner, not the user: where the last unit left this" \
       "    task. Pick up from it; do not record it."
   done
-  [ "$OPS" = 1 ] || return 0
+  [ "$MODE" != notes ] && [ "$OPS" = 1 ] || return 0
   printf '%s\n' "$HEAD"
+  if [ "$MODE" = sub ]; then
+    for m in $SHOW; do
+      f="$DL/$m"; id="${m%.msg}"
+      case "$(msg_get scope "$f")" in
+        retire) printf '[retire %s]\n' "$(msg_get target "$f")"
+                printf '%s\n' "  → Stop following directive $(msg_get target "$f") now." ;;
+        task)   printf '[%s, task %s] %s\n' "$id" "$(msg_get task "$f")" "$(msg_body "$f")" ;;
+        *)      printf '[%s, %s] %s\n' "$id" "$(msg_get scope "$f")" "$(msg_body "$f")" ;;
+      esac
+    done
+    printf '%s\n' "Apply these to the work you are doing now. Do not record them: your orchestrator" \
+      "is shown them when you return and records them. Say in your report that you got them," \
+      "and name any that conflicts with your brief."
+    return 0
+  fi
   for m in $SHOW; do
     f="$DL/$m"; id="${m%.msg}"
     case "$(msg_get scope "$f")" in
@@ -239,11 +289,27 @@ block() {
         printf '    studio-state ledger %s\n' "$(sq "Directive $tg retired")" ;;
     esac
   done
+  [ "$MODE" != ops ] || return 0
+  conflict_rule
+}
+conflict_rule() {
   printf '%s\n' "If a message conflicts with the approved plan or spec, follow it for how you" \
-    'work; for what you build, record a `Stop:` with the conflict instead.'
+    'work; for what you build, record a `Stop: [scope] …` with the conflict instead.'
 }
 
-BLOCKOUT="$(block)"
+if [ "$AGENT" = 1 ]; then
+  BLOCKOUT="$(block "$HEAD" "$SHOW" sub)"
+else
+  # The runner notes first, then the messages a subagent took, then the ones
+  # claimed here; the conflict rule once, when any operator message is shown.
+  _nb="$(block "$HEAD" "$SHOW" notes)"; _rb=""; _tb=""
+  [ -z "$RELAY" ] || _rb="$(block "OPERATOR MESSAGES — already delivered to a subagent ($RWHO) of this unit, which applied them; from the user, for story $S (overnight run). Follow and record them as below." "$RELAY" ops)"
+  _cb="$(block "$HEAD" "$SHOW" ops)"
+  [ -z "$_rb$_cb" ] || _tb="$(conflict_rule)"
+  BLOCKOUT=""
+  for _bp in "$_nb" "$_rb" "$_cb" "$_tb"; do [ -z "$_bp" ] || BLOCKOUT="${BLOCKOUT:+$BLOCKOUT
+}$_bp"; done
+fi
 }
 inbox_part
 OUT="$BLOCKOUT"

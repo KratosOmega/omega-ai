@@ -139,14 +139,17 @@ ncpu() {
 }
 
 # The suite table: shard counts and floors (each suite's exact floor count; rewrite the floor
-# column with --update-floors, never by hand). Heaviest first: this is also the launch order.
-# A suite with no row runs as one job; a full run is red until --update-floors adds its row.
+# column with --update-floors, never by hand). A floor count is the same at any TEST_JOBS: it
+# sums each listed test's assertions once, so a TESTS_FINAL test that runs once per partition
+# when sharded counts once, as in a serial (TEST_JOBS=1) run. Heaviest first: this is also the
+# launch order. A suite with no row runs as one job; a full run is red until --update-floors
+# adds its row.
 table() {
   if [ -n "${RUN_ALL_TABLE:-}" ]; then cat "$RUN_ALL_TABLE"; return; fi
   cat <<'EOF'
 # suite                      shards  floor
-overnight_lanes_test         8       1710
-overnight_test               4       1611
+overnight_lanes_test         8       1711
+overnight_test               4       1851
 gate_lanes_test              1       226
 isolate_test                 1       131
 toolkit_test                 1       351
@@ -155,8 +158,8 @@ overnight_ids_test           1       91
 gate_times_test              1       22
 install_test                 1       475
 studio_setup_test            1       61
-hook_test                    1       630
-run_all_test                 1       191
+hook_test                    1       726
+run_all_test                 1       163
 studio_test                  1       862
 state_test                   1       245
 gate_class_test              1       102
