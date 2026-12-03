@@ -655,7 +655,8 @@ DET="$REPO_ROOT/studios/game-dev/bin/godot-cmd.awk"
 # godot_md FILE [OUT] — the detector's md output (rows, or OUT) for FILE.
 godot_md() { LC_ALL=C awk -v mode=md ${2:+-v out=$2} -f "$DET" "$1"; }
 # #66 AC3: a fenced block, a bullet's inline span, a prose line with two spans; prose ignored.
-test_godot_cmd_md_finds_bare_forms() {
+# md_ac3_fixture — $TMP/ac3.md (#66 AC3's plan text), for every test that reads it.
+md_ac3_fixture() {
   cat > "$TMP/ac3.md" <<'MD'
 # Plan
 Prose Godot --headless --script res://p.gd is not a command.
@@ -666,6 +667,9 @@ studio-gate godot -- Godot --headless --import .
 - [ ] **Step 3:** `Godot --headless --path . --script res://a.gd` then check.
 Run `Godot --headless --import .` and then `Godot --headless --path . --script res://b.gd`; done.
 MD
+}
+test_godot_cmd_md_finds_bare_forms() {
+  md_ac3_fixture
   printf '%s\t%s\t%s\n' \
     4 c 'Godot --headless --path . --script res://tools/importer.gd 2>&1' \
     7 c 'Godot --headless --path . --script res://a.gd' \
@@ -676,7 +680,8 @@ MD
   assert_eq "$(cat "$TMP/ac3.want")" "$(cat "$TMP/ac3.got")" "rows: line, verdict c, segment; prose and the gated line ignored"
 }
 # #66 Review Focus 3: span and fence edges, rows and rewrite.
-test_godot_cmd_md_span_edges() {
+# md_edge_fixture — $TMP/edge.md and its rewrite, $TMP/edge.rw.want.
+md_edge_fixture() {
   cat > "$TMP/edge.md" <<'MD'
 Double ``Godot --script `x` y`` here.
 Unclosed `Godot --script z
@@ -689,9 +694,6 @@ Already `studio-gate godot -- Godot --script res://c.gd` here.
 `Godot --script in-a-fence-is-shell-text.gd`
 ```
 MD
-  printf '%s\t%s\t%s\n' 1 c 'Godot --script `x` y' 4 c 'godot --import' 7 c 'Godot -s y.gd' > "$TMP/edge.want"
-  godot_md "$TMP/edge.md" > "$TMP/edge.got"
-  assert_eq "$(cat "$TMP/edge.want")" "$(cat "$TMP/edge.got")" "double-backtick span, indented ~~~ fence, && in a span; unclosed, gated, --version, -- args and fenced backticks ignored"
   cat > "$TMP/edge.rw.want" <<'MD'
 Double ``studio-gate godot -- Godot --script `x` y`` here.
 Unclosed `Godot --script z
@@ -704,6 +706,12 @@ Already `studio-gate godot -- Godot --script res://c.gd` here.
 `Godot --script in-a-fence-is-shell-text.gd`
 ```
 MD
+}
+test_godot_cmd_md_span_edges() {
+  md_edge_fixture
+  printf '%s\t%s\t%s\n' 1 c 'Godot --script `x` y' 4 c 'godot --import' 7 c 'Godot -s y.gd' > "$TMP/edge.want"
+  godot_md "$TMP/edge.md" > "$TMP/edge.got"
+  assert_eq "$(cat "$TMP/edge.want")" "$(cat "$TMP/edge.got")" "double-backtick span, indented ~~~ fence, && in a span; unclosed, gated, --version, -- args and fenced backticks ignored"
   godot_md "$TMP/edge.md" rewrite > "$TMP/edge.rw.got"
   TESTS_RUN=$((TESTS_RUN + 1))
   if cmp -s "$TMP/edge.rw.want" "$TMP/edge.rw.got"; then _pass "rewrite inserts the gate at each c segment, every other byte the same"
@@ -718,6 +726,40 @@ MD
 # second line), a blank line ending a paragraph, a ~~~ fence holding ``` lines,
 # a ```` fence holding a ``` line, a ``` line with a backtick in its info
 # string (a span, not a fence), and an unclosed fence running to EOF.
+# ---- #67: md mode — fence heredocs, $ prompts, CRLF continuations, blockquote spans ----
+# md_check NAME WANT_ROWS — rows of $TMP/NAME.md equal WANT_ROWS; the rewrite is compared by the caller.
+md_rows_eq() { godot_md "$TMP/$1.md" > "$TMP/$1.got"; assert_eq "$2" "$(cat "$TMP/$1.got")" "$1: rows"; }
+md_rw_eq() {
+  godot_md "$TMP/$1.md" rewrite > "$TMP/$1.rw"
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if cmp -s "$TMP/$1.rw.want" "$TMP/$1.rw"; then _pass "$1: rewrite"; else _fail "$1: rewrite ($(diff "$TMP/$1.rw.want" "$TMP/$1.rw" | head -n 4))"; fi
+}
+test_godot_cmd_md_fence_heredoc() {
+  printf '```sh\ncat > n.md <<EOF\nGodot --headless --script res://in-body.gd\nEOF\nGodot --import .\ncat <<-X\n\tGodot -s tabbed.gd\n\tX\ncat <<Q\r\nGodot -s crlf-body.gd\r\nQ\r\nGodot -s after-crlf.gd\n```\n```\ncat <<OPEN\nGodot -s unclosed.gd\n```\nGodot -s prose.gd\n' > "$TMP/mdh.md"
+  md_rows_eq mdh "$(printf '5\tc\tGodot --import .\n12\tc\tGodot -s after-crlf.gd')"
+  sed -e '5s/^/studio-gate godot -- /' -e '12s/^/studio-gate godot -- /' "$TMP/mdh.md" > "$TMP/mdh.rw.want"
+  md_rw_eq mdh
+}
+test_godot_cmd_md_prompt() {
+  printf '```console\n$ Godot --headless --script res://a.gd\n  $ godot --import\nx$ Godot -s no.gd\n$Godot -s nospace.gd\n```\nRun `$ Godot -s span.gd` here.\n' > "$TMP/mdp.md"
+  md_rows_eq mdp "$(printf '2\tc\tGodot --headless --script res://a.gd\n3\tc\tgodot --import')"
+  sed -e '2s/^\$ /$ studio-gate godot -- /' -e '3s/^  \$ /  $ studio-gate godot -- /' "$TMP/mdp.md" > "$TMP/mdp.rw.want"
+  md_rw_eq mdp
+}
+test_godot_cmd_md_crlf_continuation() {
+  printf '```sh\r\nGodot --headless --path . \\\r\n  --script res://y.gd\r\n```\r\n' > "$TMP/mdc.md"
+  godot_md "$TMP/mdc.md" > "$TMP/mdc.got"
+  assert_eq "$(printf '2\tc')" "$(cut -f1,2 "$TMP/mdc.got")" "a CRLF continuation joins: c, not a"
+  assert_contains "$TMP/mdc.got" "$(printf '\t')Godot --headless --path \. --script res://y\.gd *$" "the joined segment"
+  sed -e '2s/^/studio-gate godot -- /' "$TMP/mdc.md" > "$TMP/mdc.rw.want"
+  md_rw_eq mdc
+}
+test_godot_cmd_md_blockquote_span() {
+  printf '> Run `Godot --headless --path .\n> --script res://q.gd` now.\n\n> Then `Godot --headless\n>--script res://r.gd` too.\n' > "$TMP/mdq.md"
+  md_rows_eq mdq "$(printf '1\tc\tGodot --headless --path . --script res://q.gd\n4\tc\tGodot --headless --script res://r.gd')"
+  sed -e '1s/`Godot/`studio-gate godot -- Godot/' -e '4s/`Godot/`studio-gate godot -- Godot/' "$TMP/mdq.md" > "$TMP/mdq.rw.want"
+  md_rw_eq mdq
+}
 test_godot_cmd_md_multiline() {
   cat > "$TMP/ml.md" <<'MD'
 Intro text.
@@ -809,7 +851,32 @@ godot_fixture() {
   printf 'MARK-C1 `Godot --headless --import .`\n' > "$1/docs/c1.md"
 }
 # #66 AC4 + Review Focus 3: rewrite wraps only the c forms; every other byte is the same.
+# #67: a symlinked studio-brief finds its detector; a read-only or symlinked brief.
+test_brief_symlinked_self() {
+  mkdir -p "$TMP/linkbin" "$TMP/link2"; ln -s "$BRIEF" "$TMP/linkbin/studio-brief"; ln -s ../linkbin/studio-brief "$TMP/link2/studio-brief"
+  for b in "$TMP/linkbin/studio-brief" "$TMP/link2/studio-brief"; do
+    printf 'x `Godot --script a.gd`\n' | sh "$b" rewrite > "$TMP/ls.out" 2> "$TMP/ls.err"
+    assert_eq 'x `studio-gate godot -- Godot --script a.gd`' "$(cat "$TMP/ls.out")" "through $b: the detector is found"
+    assert_eq "" "$(cat "$TMP/ls.err")" "through $b: no missing-detector warning"
+  done
+}
+test_brief_rewrite_read_only() {
+  mkdir -p "$TMP/rro"; printf 'x `Godot --script a.gd`\n' > "$TMP/rro/b.md"; cp "$TMP/rro/b.md" "$TMP/rro.orig"; chmod 444 "$TMP/rro/b.md"
+  st=0; ( cd "$TMP/rro" && sh "$BRIEF" rewrite b.md ) 2> "$TMP/rro.err" || st=$?; chmod 644 "$TMP/rro/b.md"
+  assert_eq 0 "$st" "a read-only brief: exit 0"
+  TESTS_RUN=$((TESTS_RUN + 1)); if cmp -s "$TMP/rro.orig" "$TMP/rro/b.md"; then _pass "left untouched"; else _fail "left untouched"; fi
+  assert_eq "studio-brief: warning: b.md is not writable — not rewritten" "$(cat "$TMP/rro.err")" "one exact warning"
+  assert_eq "b.md" "$(ls -A "$TMP/rro")" "no temp file"
+}
+test_brief_rewrite_symlinked_brief() {
+  mkdir -p "$TMP/rsl/real" "$TMP/rsl/links"; printf 'x `Godot --script a.gd`\n' > "$TMP/rsl/real/b.md"; ln -s ../real/b.md "$TMP/rsl/links/b.md"
+  st=0; sh "$BRIEF" rewrite "$TMP/rsl/links/b.md" || st=$?
+  assert_eq 0 "$st" "exit 0"; assert_symlink "$TMP/rsl/links/b.md" "the link stays a link"
+  assert_eq 'x `studio-gate godot -- Godot --script a.gd`' "$(cat "$TMP/rsl/real/b.md")" "its target is rewritten"
+  assert_eq "b.md" "$(ls -A "$TMP/rsl/real")" "no temp beside the target"; assert_eq "b.md" "$(ls -A "$TMP/rsl/links")" "nor beside the link"
+}
 test_brief_rewrite_wraps_only() {
+  md_ac3_fixture; md_edge_fixture
   cat "$TMP/ac3.md" "$TMP/edge.md" > "$TMP/rw.in"
   { sed -e 's/^Godot --headless --path \. --script res:\/\/tools/studio-gate godot -- &/' \
         -e 's/`Godot --headless --path \. --script res:\/\/a\.gd`/`studio-gate godot -- Godot --headless --path . --script res:\/\/a.gd`/' \
@@ -1013,4 +1080,4 @@ test_brief_final_block_lines() {
   assert_not_contains "$out" "T1 complete" "other ledger lines are still absent"
 }
 
-run_tests test_godot_cmd_md_finds_bare_forms test_godot_cmd_md_span_edges test_godot_cmd_md_multiline test_brief_task test_brief_final test_brief_refusals test_brief_missing_sections test_brief_directives_task test_brief_directives_final test_brief_directive_text_not_ruling test_brief_directive_edge_cases test_brief_no_directives_no_part test_brief_task_directive_scoped test_brief_task_checkpoint_part test_brief_checkpoint_unesc_and_cut test_brief_missing_checkpoint_awk test_brief_context_appended test_brief_context_cap test_brief_context_missing_file test_brief_context_no_glob test_brief_final_plan_acceptance test_brief_check_verb test_brief_check_uses_truth_region test_brief_final_reads_check_rulings test_brief_original_plan_item test_brief_usage_names_check test_brief_single_line_item test_brief_validate_good_plan test_brief_validate_reports_all test_brief_validate_duplicate_task test_brief_validate_missing_plan_and_no_state test_brief_validate_relative_to_caller test_brief_rewrite_wraps_only test_brief_task_check_final_rewritten test_brief_validate_godot_form test_brief_missing_detector test_brief_broken_detector test_brief_rewrite_no_tmpdir test_brief_rewrite_file test_brief_task_blocks_default test_brief_task_blocks_sources test_brief_final_block_lines test_tracks_two_groups test_tracks_after_joins test_tracks_normalizes_paths test_tracks_ignores_backlog_and_fences test_tracks_deterministic test_validate_after_forward_fails test_validate_after_unknown_fails test_validate_after_ok test_tracks_no_tasks
+run_tests test_godot_cmd_md_finds_bare_forms test_godot_cmd_md_span_edges test_godot_cmd_md_multiline test_godot_cmd_md_fence_heredoc test_godot_cmd_md_prompt test_godot_cmd_md_crlf_continuation test_godot_cmd_md_blockquote_span test_brief_task test_brief_final test_brief_refusals test_brief_missing_sections test_brief_directives_task test_brief_directives_final test_brief_directive_text_not_ruling test_brief_directive_edge_cases test_brief_no_directives_no_part test_brief_task_directive_scoped test_brief_task_checkpoint_part test_brief_checkpoint_unesc_and_cut test_brief_missing_checkpoint_awk test_brief_context_appended test_brief_context_cap test_brief_context_missing_file test_brief_context_no_glob test_brief_final_plan_acceptance test_brief_check_verb test_brief_check_uses_truth_region test_brief_final_reads_check_rulings test_brief_original_plan_item test_brief_usage_names_check test_brief_single_line_item test_brief_validate_good_plan test_brief_validate_reports_all test_brief_validate_duplicate_task test_brief_validate_missing_plan_and_no_state test_brief_validate_relative_to_caller test_brief_rewrite_wraps_only test_brief_symlinked_self test_brief_rewrite_read_only test_brief_rewrite_symlinked_brief test_brief_task_check_final_rewritten test_brief_validate_godot_form test_brief_missing_detector test_brief_broken_detector test_brief_rewrite_no_tmpdir test_brief_rewrite_file test_brief_task_blocks_default test_brief_task_blocks_sources test_brief_final_block_lines test_tracks_two_groups test_tracks_after_joins test_tracks_normalizes_paths test_tracks_ignores_backlog_and_fences test_tracks_deterministic test_validate_after_forward_fails test_validate_after_unknown_fails test_validate_after_ok test_tracks_no_tasks
