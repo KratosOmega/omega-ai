@@ -1,8 +1,9 @@
 #!/bin/sh
-# Suite for studio-gate's gate.times records (#71 R6, D9): the 8-field row
-# `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|->`, the
-# 14-day / 50-per-who / 20000-line retention, and the rewrite under the reclaim
-# mutex with its unlocked fallback. Offline; temp git repos.
+# Suite for studio-gate's gate.times records (#71 R6, D9): the row
+# `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|-> <key>` (the
+# command's key, #130; an old 8-field row has none), the 14-day / 50-per-who-and-key /
+# 20000-line retention, the rewrite under the reclaim mutex with its unlocked
+# fallback, and the per-command learned cap. Offline; temp git repos.
 # Test-only knob set here: STUDIO_GATE_POLL_SECONDS (production 1), in
 # test_gate_times_concurrent_no_loss only.
 set -u
@@ -26,6 +27,8 @@ wait_file() {
   done
   return 1
 }
+# key WT WORD… — gate_cmd_key in a fresh sh that sources gate-times.sh (#130).
+key() { sh -c '. "$1/gate-times.sh"; shift; gate_cmd_key "$@"' sh "$BIN" "$@"; }
 # who_rows FILE WHO — every row (any field count) whose who is WHO.
 who_rows() { awk -v w="$2" '$2 == w { n++ } END { print n + 0 }' "$1" 2>/dev/null; }
 
@@ -45,10 +48,11 @@ test_gate_times_row_shape() {
   F="$GP/.studio/gate.times"
   ( cd "$GP" && STUDIO_UNIT_TAG=u1 sh "$GATE" w -- true ) >/dev/null 2>&1
   _r="$(gt_row "$F" w)"
-  assert_eq 1 "$(printf '%s\n' "$_r" | grep -cE '^[0-9]+ w [0-9]+ 0 [0-9]+ main exclusive u1$')" "an 8-field row with wait, lane, class and unit ($_r)"
+  assert_eq 1 "$(printf '%s\n' "$_r" | grep -cE '^[0-9]+ w [0-9]+ 0 [0-9]+ main exclusive u1 k[0-9]+$')" "a 9-field row with wait, lane, class, unit and key ($_r)"
+  assert_eq "$(key "$GP" true)" "$(printf '%s\n' "$_r" | awk '{ print $9 }')" "field 9 is the command's key"
   ( cd "$GP" && sh "$GATE" n -- true ) >/dev/null 2>&1
   _r="$(gt_row "$F" n)"
-  assert_eq 1 "$(printf '%s\n' "$_r" | grep -cE '^[0-9]+ n [0-9]+ 0 [0-9]+ main exclusive -$')" "with no unit tag field 8 is - ($_r)"
+  assert_eq 1 "$(printf '%s\n' "$_r" | grep -cE '^[0-9]+ n [0-9]+ 0 [0-9]+ main exclusive - k[0-9]+$')" "with no unit tag field 8 is - ($_r)"
 }
 
 test_gate_times_wait_recorded() {
@@ -86,13 +90,28 @@ test_gate_times_keeps_4_field_rows() {
 test_gate_times_14_day_retention() {
   gate_proj ret
   F="$GP/.studio/gate.times"
-  _now="$(date +%s)"
-  awk -v t="$((_now - 86400))" 'BEGIN { for (i = 1; i <= 60; i++) print t " w 1 0 0 main exclusive -" }' > "$F"
+  _now="$(date +%s)"; _k="$(key "$GP" true)"
+  awk -v t="$((_now - 86400))" -v k="$_k" 'BEGIN { for (i = 1; i <= 60; i++) print t " w 1 0 0 main exclusive - " k }' > "$F"
   ( cd "$GP" && sh "$GATE" w -- true ) >/dev/null 2>&1
-  assert_eq 61 "$(who_rows "$F" w)" "rows younger than 14 days are all kept, past 50 per who"
-  awk -v t="$((_now - 15 * 86400))" 'BEGIN { for (i = 1; i <= 60; i++) print t " w 1 0 0 main exclusive -" }' > "$F"
+  assert_eq 61 "$(who_rows "$F" w)" "rows younger than 14 days are all kept, past 50 per who and command"
+  awk -v t="$((_now - 15 * 86400))" -v k="$_k" 'BEGIN { for (i = 1; i <= 60; i++) print t " w 1 0 0 main exclusive - " k }' > "$F"
   ( cd "$GP" && sh "$GATE" w -- true ) >/dev/null 2>&1
-  assert_eq 50 "$(who_rows "$F" w)" "past 14 days only the newest 50 per who are kept"
+  assert_eq 50 "$(who_rows "$F" w)" "past 14 days only the newest 50 per who and command are kept"
+}
+# #130: retention counts each command (who and key) on its own, so a rare long command keeps its
+# history beside 50 quick probes of the same tool; old keyless rows are one group per who.
+test_gate_times_retention_per_key() {
+  gate_proj rpk
+  F="$GP/.studio/gate.times"
+  _now="$(date +%s)"; _old=$((_now - 15 * 86400))
+  awk -v t="$_old" 'BEGIN { for (i = 1; i <= 3; i++) print t " godot 2100 0 0 main exclusive - k111"
+                            for (i = 1; i <= 60; i++) print t " godot 8 0 0 main exclusive - k222"
+                            for (i = 1; i <= 55; i++) print t " godot 8 0 0 main exclusive -" }' > "$F"
+  ( cd "$GP" && sh "$GATE" godot -- true ) >/dev/null 2>&1
+  assert_eq 3 "$(awk '$9 == "k111" { n++ } END { print n + 0 }' "$F")" "the long command's 3 old rows outlive 60 newer probes"
+  assert_eq 50 "$(awk '$9 == "k222" { n++ } END { print n + 0 }' "$F")" "the probe keeps its newest 50"
+  assert_eq 50 "$(awk 'NF == 8 { n++ } END { print n + 0 }' "$F")" "old keyless rows keep their newest 50 as one group"
+  assert_eq 104 "$(who_rows "$F" godot)" "3 + 50 + 50 + the new run's row"
 }
 
 test_gate_times_line_cap() {
@@ -102,7 +121,7 @@ test_gate_times_line_cap() {
   awk -v t="$((_now - 60))" 'BEGIN { for (i = 1; i <= 20010; i++) print t " x" i " 1 0 0 main exclusive -" }' > "$F"
   ( cd "$GP" && sh "$GATE" w -- true ) >/dev/null 2>&1
   assert_eq 20000 "$(wc -l < "$F" | tr -d ' ')" "the file keeps at most 20000 lines"
-  assert_eq 1 "$(tail -n 1 "$F" | grep -cE '^[0-9]+ w [0-9]+ 0 [0-9]+ main exclusive -$')" "the run's row is the last line"
+  assert_eq 1 "$(tail -n 1 "$F" | grep -cE '^[0-9]+ w [0-9]+ 0 [0-9]+ main exclusive - k[0-9]+$')" "the run's row is the last line"
 }
 
 # A serialization sanity check (preflight F7): ten exclusive gates append while
@@ -115,7 +134,7 @@ test_gate_times_concurrent_no_loss() {
     ( cd "$GP" && STUDIO_GATE_POLL_SECONDS=0.1 sh "$GATE" "w$_i" -- true ) >/dev/null 2>&1 &
   done
   wait
-  assert_eq 10 "$(awk 'NF == 8 && $2 ~ /^w[0-9]+$/ { n++ } END { print n + 0 }' "$F")" "every one of ten gates leaves its row"
+  assert_eq 10 "$(awk 'NF == 9 && $2 ~ /^w[0-9]+$/ { n++ } END { print n + 0 }' "$F")" "every one of ten gates leaves its row"
 }
 
 # Preflight C1: the foreign mutex owner is planted from inside the gated
@@ -228,10 +247,114 @@ test_learned_cap_factor_zero() {
   assert_eq "" "$(cap "$F" w x 60)" "a non-numeric factor prints nothing"
 }
 
+# ---- the command's key (#130) ----
+# Normalised so a run's temp paths, pids and worktree do not make it a new command, while a
+# different script or argument stays a different command.
+test_gate_cmd_key_normalises() {
+  W=/Users/x/proj-lane2
+  _a="$(key "$W" Godot --headless --path "$W" --fixed-fps 60 --script res://t/g3/r9_sort_lift.gd -- repel_r2)"
+  assert_eq 1 "$(printf '%s\n' "$_a" | grep -cE '^k[0-9]+$')" "a key is k<digits> ($_a)"
+  assert_eq "$_a" "$(key /Users/x/proj /Applications/Godot.app/Contents/MacOS/Godot --headless --path /Users/x/proj --fixed-fps 60 --script res://t/g3/r9_sort_lift.gd -- repel_r2)" \
+    "another worktree and an absolute Godot binary give the same key"
+  assert_eq "$_a" "$(key "$W" Godot --headless --path . --fixed-fps 60 --script res://t/g3/r9_sort_lift.gd -- repel_r2)" "the worktree path is ."
+  _o="$(key "$W" Godot --headless --path . --fixed-fps 60 --script res://t/g3/r9_sort_lift.gd -- repel_r1)"
+  [ "$_o" != "$_a" ]; assert_eq 0 $? "another argument after -- is another command"
+  _o="$(key "$W" Godot --headless --path . --fixed-fps 60 --script res://t/g3/m5_lift.gd -- repel_r2)"
+  [ "$_o" != "$_a" ]; assert_eq 0 $? "another script is another command"
+  _o="$(key "$W" Godot --headless --path . --fixed-fps 30 --script res://t/g3/r9_sort_lift.gd -- repel_r2)"
+  [ "$_o" != "$_a" ]; assert_eq 0 $? "a short number (--fixed-fps 30) stays part of the key"
+  _o="$(key /Users/x/proj-lane20 Godot --headless --path /Users/x/proj-lane2 --fixed-fps 60 --script res://t/g3/r9_sort_lift.gd -- repel_r2)"
+  [ "$_o" != "$_a" ]; assert_eq 0 $? "a worktree path is replaced only whole (proj-lane20 is not proj-lane2)"
+  assert_eq "$(key "$W" sh -c "godot -s a.gd > /tmp/gate.12345.log 2>&1")" "$(key "$W" sh -c "godot -s a.gd > /tmp/gate.67890.log 2>&1")" \
+    "a /tmp file inside a sh -c string is one file (its pid is a run of digits)"
+  assert_eq "$(key "$W" run --out /private/var/folders/ab/xyz/T/tmp.AbCd/out.json)" "$(key "$W" run --out /var/folders/zz/qq/T/tmp.Q1w2/out.json)" \
+    "a /var/folders file (with or without /private) is one file whatever its directory"
+  assert_eq "$( TMPDIR=/scratch/me/; export TMPDIR; key "$W" run --out /scratch/me/a1/x.json )" \
+    "$( TMPDIR=/scratch/me/; export TMPDIR; key "$W" run --out /scratch/me/b2/x.json )" "a file under \$TMPDIR is one file whatever its directory"
+  _o="$(key "$W" run --out build/tmp/x.json)"
+  [ "$_o" != "$(key "$W" run --out build/tmp/y.json)" ]; assert_eq 0 $? "a relative path that holds /tmp/ is not a temp path"
+  assert_eq "$(key "$W" run --log out.12345.txt)" "$(key "$W" run --log out.99999.txt)" \
+    "4 or more digits inside a name (a pid, an epoch) are one"
+  assert_eq "$(key "$W" sh /Users/x/.claude/plugins/cache/omega/game-dev/1.2.3/bin/studio-dispatch test)" \
+    "$(key "$W" sh /opt/other/bin/studio-dispatch test)" "an absolute path word is its basename (a reinstall keeps the key)"
+  assert_eq "$(key "$W" ./tools/m5_lift.sh order)" "$(key "$W" m5_lift.sh order)" "the first word is its basename"
+  assert_eq "" "$(key "$W")" "no command: no key"
+}
+# #133 review: a collision (two commands, one key) is the #130 bug itself, a split (one command,
+# two keys) only falls back to the flat cap. So a temp path keeps its file name, a word that is a
+# number keeps it, and the worktree root ends at any shell separator.
+test_gate_cmd_key_no_collisions() {
+  W=/wt/proj
+  _a="$(key "$W" godot --headless --script /tmp/probe_a.gd)"
+  [ "$_a" != "$(key "$W" godot --headless --script /tmp/board_long.gd)" ]; assert_eq 0 $? "two temp scripts are two commands"
+  assert_eq "$_a" "$(key "$W" godot --headless --script /private/tmp/claude-501/x/scratchpad/probe_a.gd)" "one temp script in any temp dir is one command"
+  _a="$(key "$W" /tmp/x.sh go)"
+  [ "$_a" != "$(key "$W" /tmp/y.sh go)" ]; assert_eq 0 $? "two temp scripts as the first word are two commands"
+  assert_eq "$_a" "$(key "$W" /private/tmp/other/x.sh go)" "one temp script as the first word, from another temp dir, is one"
+  assert_eq "$(key "$W" sh -c "x > /tmp/a1/out.log; y")" "$(key "$W" sh -c "x > /tmp/b2/out.log; y")" "a temp path ends at ;"
+  _a="$(key "$W" godot --quit-after 3000 -s a.gd)"
+  [ "$_a" != "$(key "$W" godot --quit-after 300000 -s a.gd)" ]; assert_eq 0 $? "a word that is a number keeps it (3000 is not 300000)"
+  _a="$(key "$W" godot --quit-after=3000 -s a.gd)"
+  [ "$_a" != "$(key "$W" godot --quit-after=300000 -s a.gd)" ]; assert_eq 0 $? "so does a number after ="
+  _a="$(key "$W" sh -c "godot --quit-after 3000 -s a.gd")"
+  [ "$_a" != "$(key "$W" sh -c "godot --quit-after 300000 -s a.gd")" ]; assert_eq 0 $? "and a number word inside a sh -c string"
+  assert_eq "$(key "$W" sh -c "cd /wt/proj; godot -s a.gd")" "$(key "$W" sh -c "cd .; godot -s a.gd")" "the worktree root ends at ;"
+  assert_eq "$(key "$W" env PATH=/wt/proj:/usr/bin x)" "$(key "$W" env PATH=.:/usr/bin x)" "and at :"
+  assert_eq "$(key "$W" sh -c "(cd /wt/proj) && x")" "$(key "$W" sh -c "(cd .) && x")" "and at )"
+  assert_eq "$(key "$W" sh -c "cd /wt/proj&& x|y")" "$(key "$W" sh -c "cd .&& x|y")" "and at &"
+  assert_eq "$(key "$W" sh -c "cd /wt/proj|x")" "$(key "$W" sh -c "cd .|x")" "and at |"
+  assert_eq "$(key "$W" run a,/wt/proj,b)" "$(key "$W" run a,.,b)" "and at ,"
+}
+test_gate_key_verb() {
+  gate_proj kv
+  _k="$( cd "$GP" && sh "$GATE" --key -- Godot --path "$GP" --script res://a.gd )"
+  assert_eq "$(key "$GP" Godot --path . --script res://a.gd)" "$_k" "studio-gate --key prints the key a run from here gets"
+  _st=0; ( cd "$GP" && sh "$GATE" --key ) >/dev/null 2>&1 || _st=$?
+  assert_eq 2 "$_st" "--key with no command is usage"
+  assert_missing "$GP/.studio/gate.times" "--key runs nothing and writes no row"
+}
+# lkey_rows FILE WHO KEY SECS… — one 9-field main-lane rc-0 row of WHO with KEY per SECS.
+lkey_rows() {
+  _lk_f="$1"; _lk_w="$2"; _lk_k="$3"; shift 3
+  for _lk_s in "$@"; do printf '1000 %s %s 0 0 main exclusive - %s\n' "$_lk_w" "$_lk_s" "$_lk_k" >> "$_lk_f"; done
+}
+# kholds / kcap / kmedian ARGS… — the reader with exactly ARGS (a missing KEY is no key; an empty one is a key).
+kholds() { sh -c '. "$1/gate-times.sh"; shift; gate_times_holds "$@"' sh "$BIN" "$@"; }
+kcap() { sh -c '. "$1/gate-times.sh"; shift; gate_learned_cap "$@"' sh "$BIN" "$@"; }
+kmedian() { sh -c '. "$1/gate-times.sh"; shift; gate_median "$@"' sh "$BIN" "$@"; }
+test_gate_times_keyed_holds() {
+  F="$TMP/kh.times"; : > "$F"
+  lcap_rows "$F" godot main 0 5 6
+  lkey_rows "$F" godot k1 7 8
+  lkey_rows "$F" godot k2 2100
+  lkey_rows "$F" other k1 9
+  printf '1000 godot 9999 0 0 main exclusive - k1 extra\n' >> "$F"
+  assert_eq "7 8" "$(kholds "$F" godot k1 | tr '\n' ' ' | sed 's/ $//')" "with a key: only that command's rows of the who"
+  assert_eq "" "$(kholds "$F" godot k9)" "an unseen key has no rows (old keyless rows never feed it)"
+  assert_eq "" "$(kholds "$F" godot '')" "an empty key has no rows"
+  assert_eq "5 6 7 8 2100" "$(holds "$F" godot | tr '\n' ' ' | sed 's/ $//')" "without a key: the who's old and keyed rows, as before"
+  lkey_rows "$F" godot k1 9 10 11
+  assert_eq "9 5" "$(kmedian "$F" godot k1)" "gate_median takes the key too"
+}
+# The acceptance of #130: 50 quick probes of one godot command teach nothing about another.
+test_learned_cap_per_command() {
+  F="$TMP/lpc.times"; : > "$F"
+  _i=0; while [ "$_i" -lt 50 ]; do lkey_rows "$F" godot kprobe 8; lcap_rows "$F" godot main 0 8; _i=$((_i + 1)); done
+  assert_eq "15" "$(kcap "$F" godot 4 60 kprobe)" "the probe's own history: 4 x 8 s, floored to 15 min"
+  assert_eq "" "$(kcap "$F" godot 4 60 kboard)" "a command with no history of its own learns nothing (the flat cap)"
+  lkey_rows "$F" godot kboard 2160 2100 2200 2150
+  assert_eq "" "$(kcap "$F" godot 4 60 kboard)" "4 rows of its own are still too few"
+  lkey_rows "$F" godot kboard 2180
+  assert_eq "60" "$(kcap "$F" godot 4 60 kboard)" "5 rows of 36 min: 4 x median, clamped to MAXMIN"
+  assert_eq "15" "$(kcap "$F" godot 4 60)" "the who-wide reading is unchanged (no key)"
+}
+
 # exclusive-scan: test_gate_times_mutex_fallback in (a) asserts the fallback returns inside 15 s
 TESTS_EXCLUSIVE="test_gate_times_mutex_fallback"
 run_tests test_gt_rows_rejects_wrong_rc test_gate_times_row_shape test_gate_times_wait_recorded \
   test_gate_times_keeps_4_field_rows test_gate_times_14_day_retention test_gate_times_line_cap \
   test_gate_times_concurrent_no_loss test_gate_times_mutex_fallback \
   test_gate_times_holds_filters_and_orders test_learned_cap_needs_five_rows test_learned_cap_median_and_clamp \
-  test_learned_cap_skips_bad_rows test_learned_cap_factor_zero test_gate_median
+  test_learned_cap_skips_bad_rows test_learned_cap_factor_zero test_gate_median \
+  test_gate_times_retention_per_key test_gate_cmd_key_normalises test_gate_cmd_key_no_collisions test_gate_key_verb test_gate_times_keyed_holds \
+  test_learned_cap_per_command

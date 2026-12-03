@@ -266,9 +266,17 @@ stories as parallel lanes of dependency chains:
   parsing them into outcomes. A missing tool or a failing unpinned check stays
   a Stop or ordinary work.
 - Each `.studio/gate.times` row is
-  `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|->`; `lane` is
-  `main`, `short` or `main:<reason>`. Rows are kept if among the newest 50 per
-  `who` or younger than 14 days, at most 20000 lines. Old 4-field rows still read.
+  `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|-> <key>`; `lane` is
+  `main`, `short`, `main:<reason>` or `windowed[:nested]` (#115); `key` (#130) names the command, its argv
+  normalised so a temp directory, a pid in a file name and the worktree path do not change it (a temp file's name and a number word still do)
+  (`studio-gate --key -- <cmd…>` prints it). Rows are kept if among the newest
+  50 per `who` and key or younger than 14 days, at most 20000 lines. Old 8- and
+  4-field rows still read.
+- The learned gate cap is per command (#130): a run is stopped at
+  `gate_cap_factor` × the median of the last 50 main-lane passes of the same
+  command (same `who` and key), at least 15 min and never past the run cap,
+  once it has 5. A command with fewer runs of its own, including every command
+  before its first keyed rows (old rows have no key), runs under the flat cap.
 - Known limits of the short lane:
   - The gate classifies the command line, not the environment or the test
     content. A vitest file that starts a server in-process, a GUT file that
@@ -392,6 +400,14 @@ stories as parallel lanes of dependency chains:
   message (`--unit` for this unit only; `--task [T<n>]` until that task
   completes; `--file <path>` or `-` for a long or multi-line text, delivered
   verbatim; `said`, `unsay <story> <id>`), and
+  `say <story> --task [T<n>] --env STUDIO_GATE_SECONDS=<n>` (text optional;
+  `unsay` drops it) has the runner export it into every unit of that task it
+  starts from then on, retries included, until the task is done, so those
+  units need no prefix; a unit already running when it arrives prefixes its
+  gated commands (#131). `STUDIO_GATE_SECONDS` replaces the cap, learned or
+  not; `STUDIO_GATE_MINUTES`, the only other key, sets only the flat cap, so a
+  command's learned cap still applies (say prints a note). A retry of a task
+  is shown its recorded task directives again, in full, in a runner note. And
   `hold`, `resume` and `stop <story>` steer one story (`-` in a single-plan
   run; `--run <run>` names the run from anywhere). A message reaches the
   story's session at its start or its next tool call, or the next tool call
