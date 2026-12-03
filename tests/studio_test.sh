@@ -282,7 +282,7 @@ test_execute_contract() {
   E="$REPO_ROOT/studios/game-dev/skills/execute/SKILL.md"
   for lit in 'never resume or message an implementer' 'superpowers:subagent-driven-development' \
              '[Nn]ever a third' 'review-package' 'model: "opus"' 'never folded' 'Verify prior fixes' \
-             'final|gate|review' 'final fix wave' 'A task is complete' 'final review done' 'studio-lint' \
+             'final|gate|stop|review' 'final fix wave' 'A task is complete' 'final review done' 'studio-lint' \
              'subagent_type: "game-dev:producer"' 'gh pr create' '[-][-]draft' 'local, default branch' \
              'Play before merging' 'studio-state set stage idle' 'new run clears' \
              'studio-state set branch "<that name>"' 'before the fast-forward' 'ledger "base' \
@@ -477,7 +477,7 @@ test_execute_one_contract() {
   assert_contains "$S" "no next implementer is dispatched" "--one cuts SDD's loop after one task"
   assert_contains "$S" "overrides SDD's instruction to continue to the next task" "the cut overrides SDD"
   assert_contains "$S" "^    .git push -u origin <branch>.;$" "§8 task unit ends with the push (not §7 step 4)"
-  assert_contains "$S" 'studio-state ledger "Stop: <reason>"' "every stop writes a Stop: line under --one"
+  assert_contains "$S" 'studio-state ledger "Stop: \[<category>\] <reason>"' "every stop writes a Stop: line under --one"
   assert_contains "$S" 'git commit -m "chore(studio): stop"' "the Stop: line is committed in a feature checkout"
   assert_contains "$S" "Under \`--one\`, a push that fails for any reason is a stop the first time" "a failed push under --one is a stop at once"
   assert_contains "$S" "Stop: push rejected — <git's last error line>" "the push stop names git's last error line"
@@ -488,7 +488,8 @@ test_execute_one_contract() {
   assert_contains "$S" "a missing \`origin\`" "under --one a missing origin points to §8's push rule"
   assert_contains "$S" "a failed push$" "the Every stop list names the failed push"
   assert_eq 2 "$(sed -n '/^## 9\. /,/^## 10\. /p' "$S" | grep -c "§8's push rule")" "§9 (sync repair and land repair) points to §8's push rule"
-  assert_eq 1 "$(sed -n '/^## 11\. /,$p' "$S" | grep -c "§8's push rule")" "§11 points to §8's push rule"
+  assert_eq 1 "$(sed -n '/^## 11\. /,/^## 12\. /p' "$S" | grep -c "§8's push rule")" "§11 points to §8's push rule"
+  assert_eq 1 "$(sed -n '/^## 12\. /,$p' "$S" | grep -c "§8's push rule")" "§12 points to §8's push rule"
   assert_contains "$S" "never runs \`omega:handoff\`" "--one writes no handoff"
   assert_contains "$S" "\`--one\` with \`--inline\` is refused" "--one is subagent-driven only"
   assert_contains "$S" "Under \`--one\`, see §8" "the sections that stop or continue point at §8"
@@ -652,7 +653,7 @@ test_execute_lanes() {
   assert_contains "$E" 'the gate runs once, no `fix(gate)` round follows, and a red gate never ships' "a red lane gate is not retried and never ships"
   assert_contains "$E" 'Stop: gate red — <failing command and line>' "a red lane gate ledgers a Stop: line"
   assert_contains "$E" '`studio-lint` exit 3 (gdtoolkit not installed) is noted in the gate line, not red, and the story goes on.' "a lane gate keeps lint exit 3 non-red"
-  assert_contains "$E" '`studio-state ledger "Stop: <the printed message>"` (not `gate red`)' "a lane engine stop is not gate red"
+  assert_contains "$E" '`studio-state ledger "Stop: \[env\] <the printed message>"` (not `gate red`)' "a lane engine stop is not gate red"
 }
 
 # The finish unit's gate (phoenix mob-composer-parity, 2026-10-02): a
@@ -817,7 +818,7 @@ test_execute_gate_repair() {
   assert_contains "$E" 'Up to three rounds, a round' "§11 counts rounds, not single runs"
   # The runner starts both repair units in the start checkout, and the Stop
   # and shipped lines they check are in the feature ledger: enter, then check.
-  for _sec in '## 9\.' '## 11\.'; do
+  for _sec in '## 9\.' '## 11\.' '## 12\.'; do
     assert_eq "enter-first" "$(awk -v s="^$_sec" '
       $0 ~ s { in_s = 1; next } in_s && /^## / { in_s = 0 }
       in_s && /^- \*\*Enter the feature checkout\*\*/ && !e { e = NR }
@@ -835,18 +836,52 @@ test_execute_checkpoint_rules() {
   assert_contains "$E" 'fix(suite): <summary>' "the checkpoint fixer's commit"
   assert_contains "$E" 'Stop: gate red — checkpoint after T<n> — <failing line>' "a red checkpoint's stop"
   assert_contains "$E" 'A checkpoint never re-opens it' "the task stays complete"
-  assert_eq 1 "$(grep -cF 'fix\((T[0-9]+|final|gate|review|suite|B[0-9]+)\)' "$E" | awk '{ print ($1 > 0) }')" "the final reviewer verifies checkpoint fixes"
+  assert_eq 1 "$(grep -cF 'fix\((T[0-9]+|final|gate|stop|review|suite|B[0-9]+)\)' "$E" | awk '{ print ($1 > 0) }')" "the final reviewer verifies checkpoint fixes"
   assert_contains "$E" "Exit codes keep §7's lane meaning[.]" "a checkpoint's exit codes are §7's"
   assert_contains "$E" 'a red finish gate or a red checkpoint (§8)' "§11 takes a red checkpoint too"
   assert_contains "$E" 'resumes the story: the next task, or a fresh finish' "§11: the runner resumes the story"
   assert_not_contains "$E" 'launches a fresh finish' "§11 does not always launch a fresh finish"
   assert_not_contains "$E" 'launches the fresh finish' "§11 does not always launch the fresh finish"
   RV="$REPO_ROOT/studios/game-dev/skills/review/SKILL.md"
-  assert_eq 1 "$(grep -cF 'fix\((T[0-9]+|final|gate|review|suite|B[0-9]+)\)' "$RV" | awk '{ print ($1 > 0) }')" "review's verify-prior-fixes pattern agrees with execute §5 step 2"
+  assert_eq 1 "$(grep -cF 'fix\((T[0-9]+|final|gate|stop|review|suite|B[0-9]+)\)' "$RV" | awk '{ print ($1 > 0) }')" "review's verify-prior-fixes pattern agrees with execute §5 step 2"
 }
 
 # section_count FILE HEADING_RE PATTERN — matches of PATTERN between the
 # `## ` heading matching HEADING_RE and the next `## ` heading.
+# #69 S5: every Stop names a human-owned category; the list in the execute
+# skill equals the runner's STOP_HUMAN_CATS; the plan sweep rewrites stop-if-X.
+test_stop_categories_contract() {
+  E="$REPO_ROOT/studios/game-dev/skills/execute/SKILL.md"; L="$REPO_ROOT/studios/game-dev/bin/overnight-lanes.sh"
+  _x="$(sed -n 's/^.*The categories, in this order: \(.*\)\.$/\1/p' "$E" | tr -d '`,')"
+  _l="$(sed -n 's/^STOP_HUMAN_CATS="\(.*\)"$/\1/p' "$L")"
+  assert_eq "taste scope perm env human" "$_x" "the execute skill lists the five categories in this order"
+  assert_eq "$_l" "$_x" "its category list equals STOP_HUMAN_CATS in overnight-lanes.sh"
+  assert_contains "$E" 'studio-state ledger "Stop: \[<category>\] <reason>"' "every stop names a category"
+  assert_contains "$E" 'Relaxing, skipping or loosening a check is never the offered fix' "relaxing a check is never the fix"
+  assert_contains "$E" '"flaky" are not stop reasons' "can't-find-the-cause is not a stop reason"
+  assert_eq 4 "$(grep -c 'Stop: \[env\] <the printed message>' "$E")" "the engine hard stops (§7, §9, §11, §12) are env"
+  assert_eq 0 "$(grep -c '"Stop: <the printed message>"' "$E")" "no uncategorised engine stop is left"
+  assert_eq 1 "$(grep -cF 'fix\((T[0-9]+|final|gate|stop|review|suite|B[0-9]+)\)' "$E" | awk '{ print ($1 > 0) }')" "§5 verifies fix(stop) commits"
+  PL="$REPO_ROOT/studios/game-dev/skills/plan/SKILL.md"
+  assert_contains "$PL" 'diagnose X; stop only if Y' "the plan sweep rewrites stop-if-X clauses"
+}
+# #69 S5: the debug-repair unit (§12).
+test_execute_debug_repair() {
+  E="$REPO_ROOT/studios/game-dev/skills/execute/SKILL.md"
+  assert_contains "$E" '^## 12. Debug repair (--debug-repair)$' "§12 exists"
+  assert_contains "$E" '^- `--debug-repair`' "§1 lists --debug-repair"
+  assert_contains "$E" 'STUDIO_REPAIR=stop:<label>' "the repair names the stopped task"
+  assert_contains "$E" 'its latest `Stop:` line names no human-owned category' "§12's preconditions"
+  assert_contains "$E" 'superpowers:systematic-debugging' "it diagnoses with systematic-debugging"
+  assert_contains "$E" 'fix(stop): <summary>' "the repair commit"
+  assert_contains "$E" 'Repair: stop — <root cause>; <fix>' "the ledger line the runner reads"
+  assert_contains "$E" 'Stop: \[<category>\] debug repair — ' "no root cause: a categorised stop"
+  assert_contains "$E" 'Stop: \[human\] debug repair — <precondition>' "a missed precondition"
+  assert_contains "$E" 'match across processes but differ within one' "the determinism triage recipe"
+  assert_eq 1 "$(section_count "$E" '^## 12[.] ' 'Never ships, never lands')" "§12 never ships"
+  assert_contains "$E" '`land`, `sync`, `gate` or `debug`), committed as their red stop is' "§8 wrap-up names the debug repair's out-of-time stop"
+  assert_eq 1 "$(section_count "$E" '^## 12[.] ' 'Stop: debug repair out of time — done …; left …')" "§12 says what a debug repair does at wrap-up"
+}
 section_count() {
   awk -v h="$2" -v p="$3" '/^## / { s = ($0 ~ h) } s && index($0, p) { n++ } END { print n + 0 }' "$1"
 }
@@ -868,11 +903,12 @@ test_execute_operator_messages() {
   assert_contains "$E" "committed with the unit's next ledger commit" "commit with the next ledger commit"
   assert_contains "$E" 'a red stop pushes nothing' "push only what the unit pushes"
   assert_contains "$E" 'is committed in a `chore(studio): ledger` commit before the unit ends' "the closing ledger commit"
-  assert_contains "$E" 'for what you build, record a `Stop:` with the conflict instead' "the conflict rule"
+  assert_contains "$E" 'for what you build, record a `Stop: \[scope\] …` with the conflict instead' "the conflict rule: a scope stop"
   assert_eq 2 "$(section_count "$E" '^## 0[.] ' '(see §8, Operator messages)')" "§0 points at the block twice (lane base line, (c))"
   assert_eq 1 "$(section_count "$E" '^## 7[.] ' '(see §8, Operator messages)')" "§7 points at the block"
   assert_eq 1 "$(section_count "$E" '^## 9[.] ' '(see §8, Operator messages)')" "§9 points at the block"
   assert_eq 1 "$(section_count "$E" '^## 11[.] ' '(see §8, Operator messages)')" "§11 points at the block"
+  assert_eq 1 "$(section_count "$E" '^## 12[.] ' '(see §8, Operator messages)')" "§12 points at the block"
   assert_eq 1 "$(section_count "$E" '^## 8[.] ' '### Operator messages (overnight units)')" "the block is under §8"
 }
 
@@ -1160,5 +1196,5 @@ run_tests test_plugin_manifests test_skill_frontmatter test_agent_frontmatter \
   test_no_ship_references test_superpowers_requires_referenced test_no_last_playtest_callers \
   test_execute_one_contract test_skill_execute_block_outcome test_router_overnight_lock test_execute_lanes test_execute_lane_gate_foreground test_execute_suite_cap_stop test_skill_windowed_gate test_execute_command_caps_text test_docs_59_wording test_agent_gameplay_programmer_file_runs test_short_lane_unit_rule_text test_execute_land_and_progress test_execute_gate_repair test_execute_operator_messages test_execute_adopt test_final_wave_contracts \
   test_plan_brainstorm_lanes test_execute_sync_repair_form test_execute_peers_brief_rule test_plan_brainstorm_slug_form test_plan_brainstorm_check_id \
-  test_sdd_script_references test_execute_checkpoint_rules test_execute_task_brief_rewritten test_plan_gated_godot_forms test_plan_probe_rule test_plan_split_rules \
+  test_sdd_script_references test_execute_checkpoint_rules test_stop_categories_contract test_execute_debug_repair test_execute_task_brief_rewritten test_plan_gated_godot_forms test_plan_probe_rule test_plan_split_rules \
   test_execute_default_branch_records_base_commit test_execute_resume_rebuilds_base_commit test_execute_merge_base_uses_base_commit test_review_scope_uses_base_commit test_no_reader_matches_base_commit

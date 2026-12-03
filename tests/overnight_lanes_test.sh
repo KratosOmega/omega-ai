@@ -53,14 +53,15 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   the most calls seen running at once.
 # - Scenario: line m of $SCEN/<id> (unit prompts), $SCEN/<id>.land
 #   (`--land`), $SCEN/<id>.sync (`--land` with STUDIO_REPAIR=sync:<ref>),
-#   $SCEN/<id>.gate (`--gate-repair`), $SCEN/progress
+#   $SCEN/<id>.gate (`--gate-repair`), $SCEN/<id>.debug (`--debug-repair`),
+#   $SCEN/progress
 #   (`--progress`) or $SCEN/final-repair
 #   (`/omega:integration repair`). A missing file or line means `auto`.
 # - A line is a `;`-separated list of actions, run in order. `auto` runs
 #   last unless the line names a terminal action (stop, noop, hang, exit,
 #   repair, fakerepair, gaterepair, syncrepair, checkpoint, progress); naming `auto`
 #   itself changes nothing. Post actions (push_target, push_main, push_ref, dirty,
-#   localcommit, rmwt) run after auto or the terminal action, in order.
+#   localcommit, rmwt, stage) run after auto or the terminal action, in order.
 # - Actions:
 #   auto            one well-behaved unit, as execute §0/§8 would: §0 adds
 #                   the story worktree $TMP_WT/<Branch> (--no-track; from
@@ -82,13 +83,16 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   cost <usd>      the result event's total_cost_usd (default 1)
 #   nocost          no result event (the runner estimates the unit's cost)
 #   sleep <s>       sleep s seconds
-#   waitfor <path>  poll up to 60 s for <path> to exist and be non-empty
+#   waitfor <path>  poll up to 180 s (by the clock) for <path> to exist and be non-empty
 #                   (e.g. a peer run's landed.tsv); the unit then goes on
 #   waitexist <path> as waitfor, but an empty file counts (a stop file, a
 #                   release file). In waitfor, waitafter and waitexist paths
 #                   @RUN@ stands for $STUDIO_RUN_DIR. A wait that reaches its
-#                   ceiling (STUB_WAIT_TICKS, default 600 ticks of 0.1 s)
-#                   appends its path to $CALLS/wait.timeout.
+#                   ceiling (STUB_WAIT_SECONDS, default 180, an epoch deadline;
+#                   STUB_WAIT_TICKS=n is an alias for (n + 9) / 10 seconds when
+#                   STUB_WAIT_SECONDS is unset) appends its path to
+#                   $CALLS/wait.timeout. bggate's wait for its pid file uses
+#                   the same ceiling.
 #   gate <s>        studio-gate studio-test around a sleep of s seconds,
 #                   logging `s|e <story> <epoch>` lines to $CALLS/gate.iv
 #   bggate <s>      studio-gate studio-test around a sleep of s seconds,
@@ -105,6 +109,9 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #                   target`, commit, push
 #   fakerepair      terminal: ledgers `Repair: merged target` and commits it
 #                   in the story worktree; no merge, no push
+#   stoprepair      terminal (`--debug-repair`): in the story worktree, an
+#                   empty commit `fix(stop): fixed`, ledger `Repair: stop —
+#                   leaked state; reset it`, commit, push
 #   gaterepair      terminal (`--gate-repair`): in the story worktree, ledger
 #                   `Repair: gate — fixed`, commit, push
 #   checkpoint <reason> terminal: the unit completes its task as auto does
@@ -161,6 +168,7 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   dirty <f>       post: an untracked <f> in the story worktree
 #   localcommit     post: an empty commit in the story worktree, not pushed
 #   rmwt            post: removes the story worktree (the branch stays)
+#   stage <s>       post: `studio-state set stage <s>` in the cwd (as auto sets it)
 #   mergehook on|off  modifier: adds (on) or removes (off) a pre-merge-commit
 #                   hook that exits 1, in the common git dir
 #   probe           modifier: the story worktree's state now, as key=value
@@ -191,8 +199,14 @@ if [ "${1:-}" = "--version" ]; then
   echo "2.1.287 (Claude Code)"; exit 0
 fi
 id="${STUDIO_STORY:-}"; prompt="${2:-}"
+# The ceiling of every wait below, in seconds of wall clock (an epoch deadline, not a tick count).
+if [ -n "${STUB_WAIT_SECONDS:-}" ]; then _sws="$STUB_WAIT_SECONDS"
+elif [ -n "${STUB_WAIT_TICKS:-}" ]; then _sws=$(( (STUB_WAIT_TICKS + 9) / 10 )); else _sws=180; fi
+# swait TEST PATH — poll every 0.1 s until `[ TEST PATH ]` holds or the ceiling passes.
+swait() { _wd=$(( $(date +%s) + _sws )); while [ ! "$1" "$2" ] && [ "$(date +%s)" -le "$_wd" ]; do sleep 0.1; done; }
 case "$prompt" in
   *--gate-repair*) kind="$id.gate" ;;
+  *--debug-repair*) kind="$id.debug" ;;
   *--land*) case "${STUDIO_REPAIR:-}" in sync:*) kind="$id.sync" ;; *) kind="$id.land" ;; esac ;;
   *--progress*) kind=progress ;;
   *'/omega:integration repair'*) kind=final-repair ;;
@@ -205,7 +219,8 @@ rmdir "$CALLS/n.lock"
 # #39: live-session counter. live/<pid> while this session runs; max holds the
 # largest count seen (updated under n.lock).
 mkdir -p "$CALLS/live"; : > "$CALLS/live/$$"
-trap 'rm -f "$CALLS/live/$$"' EXIT; trap 'rm -f "$CALLS/live/$$"; exit 143' TERM
+# A TERM (the session cap) also ends a `sleep` action's child, so it never outlives the session.
+_sl=""; trap 'rm -f "$CALLS/live/$$"' EXIT; trap 'rm -f "$CALLS/live/$$"; [ -z "$_sl" ] || kill "$_sl" 2>/dev/null; exit 143' TERM
 while ! mkdir "$CALLS/n.lock" 2>/dev/null; do sleep 0.1; done
 _lv="$(ls "$CALLS/live" | grep -c .)"; _mx="$(cat "$CALLS/max" 2>/dev/null || echo 0)"
 [ "$_lv" -le "$_mx" ] || echo "$_lv" > "$CALLS/max"
@@ -345,12 +360,12 @@ for act in "$@"; do
     "conflict "*)     conflict="${act#conflict }" ;;
     "cost "*)         cost="${act#cost }" ;;
     nocost)           cost="" ;;
-    "sleep "*)        sleep "${act#sleep }" ;;
-    "waitfor "*)      _wf="$(printf '%s' "${act#waitfor }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -s "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "sleep "*)        sleep "${act#sleep }" & _sl=$!; wait "$_sl"; _sl="" ;;
+    "waitfor "*)      _wf="$(printf '%s' "${act#waitfor }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -s "$_wf"
                       [ -s "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
-    "waitexist "*)    _wf="$(printf '%s' "${act#waitexist }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -e "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "waitexist "*)    _wf="$(printf '%s' "${act#waitexist }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -e "$_wf"
                       [ -e "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
     "gate "*)         s="${act#gate }"
                       sh "$(dirname "$STUB_STATE_BIN")/studio-gate" studio-test -- sh -c \
@@ -361,12 +376,15 @@ for act in "$@"; do
                       # shells are), left running when the session ends.
                       perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh "$(dirname "$STUB_STATE_BIN")/studio-gate" studio-test -- \
                         sh -c "echo \$\$ > '$CALLS/bggate.pid'; sleep $s" < /dev/null > /dev/null 2>&1 &
-                      _bi=0; while [ ! -s "$CALLS/bggate.pid" ] && [ "$_bi" -lt 600 ]; do sleep 0.1; _bi=$((_bi + 1)); done ;;
+                      swait -s "$CALLS/bggate.pid" ;;
     "emit "*)         cat "${act#emit }" ;;
     "stop "*)         terminal=1; w="$(story_wt)"
                       ( [ -z "$w" ] || cd "$w"; st ledger "Stop: ${act#stop }" ) ;;
     noop)             terminal=1 ;;
+    # orphan: print mode's line for background work it killed (unit_outcome's orphaned).
+    orphan)           printf '%s\n' 'Background tasks still running after 600s; terminating.' >&2 ;;
     hang)             terminal=1; while :; do sleep 1; done ;;
+    termhang)         terminal=1; trap '' TERM; echo "$$" > "$CALLS/termhang.pid"; while :; do sleep 1; done ;;
     "exit "*)         terminal=1; code="${act#exit }" ;;
     repair)           terminal=1; w="$(story_wt)"
                       ( cd "$w" && sg fetch -q origin && git merge -q --no-edit -X theirs "origin/$TARGET" \
@@ -379,7 +397,7 @@ for act in "$@"; do
                         && git commit -q --allow-empty -m "fix(sync): resolve $_ref" \
                         && st ledger "Synced: merged $_ref" \
                         && git add -A && git commit -q -m "docs(ledger): synced" && sg push -q origin HEAD ) >> "$CALLS/$n.log" 2>&1 ;;
-    "push_target "*|"push_main "*|"push_ref "*|"dirty "*|"mark "*|"waitafter "*|localcommit|rmwt) post="$post${post:+;}$act" ;;
+    "push_target "*|"push_main "*|"push_ref "*|"dirty "*|"mark "*|"waitafter "*|localcommit|rmwt|"stage "*) post="$post${post:+;}$act" ;;
     "mergehook "*)    _hd="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)/hooks"; mkdir -p "$_hd"
                       if [ "${act#mergehook }" = on ]; then printf '#!/bin/sh\nexit 1\n' > "$_hd/pre-merge-commit"; chmod +x "$_hd/pre-merge-commit"
                       else rm -f "$_hd/pre-merge-commit"; fi ;;
@@ -390,6 +408,9 @@ for act in "$@"; do
                           "$(if git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then echo 1; else echo 0; fi)" ) > "$CALLS/$n.probe" ;;
     "checkpoint "*)   terminal=1; ( auto ) >&2
                       w="$(story_wt)"; ( cd "$w" && st ledger "Stop: ${act#checkpoint }" && commit_ledger checkpoint-stop && sg push -q origin "$BRANCH" ) ;;
+    stoprepair)       terminal=1; w="$(story_wt)"
+                      ( cd "$w" && git commit -q --allow-empty -m "fix(stop): fixed" && st ledger "Repair: stop — leaked state; reset it" \
+                        && commit_ledger debug-repair && sg push -q origin "$BRANCH" ) >&2 ;;
     gaterepair)       terminal=1; w="$(story_wt)"
                       ( cd "$w" && st ledger "Repair: gate — fixed" && commit_ledger gate-repair && sg push -q origin "$BRANCH" ) ;;
     gatelog)          w="$(story_wt)"
@@ -438,11 +459,12 @@ for act in "$@"; do
     "push_ref "*)     _pr="${act#push_ref }"; push_to "${_pr%% *}" "${_pr#* }" ;;
     "dirty "*)        w="$(story_wt)"; : > "$w/${act#dirty }" ;;
     "mark "*)         echo 1 > "${act#mark }" ;;
-    "waitafter "*)    _wf="$(printf '%s' "${act#waitafter }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -s "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "waitafter "*)    _wf="$(printf '%s' "${act#waitafter }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -s "$_wf"
                       [ -s "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
     localcommit)      w="$(story_wt)"; git -C "$w" commit -q --allow-empty -m "local: not pushed" ;;
     rmwt)             w="$(story_wt)"; git worktree remove --force "$w" ;;
+    "stage "*)        st set stage "${act#stage }" ;;
   esac
 done
 printf '{"type":"system","subtype":"init"}\n'
@@ -656,10 +678,7 @@ lanes_fixture() {
   if [ "$LANES_FIXTURE_TEMPLATES" = 0 ]; then
     lf_build "$P" "$TMP/$_lf_name.git" "$_lf_mode" "$@" || lf_failed
   else
-    # The key is the whole tuple the build reads (mode, rows, every LANES_* input, the stub path).
-    # The date is in the key: ledger lines carry the build day, so a run crossing midnight rebuilds.
-    _lf_t="$TMP/tpl/l-$(printf '%s|' "$(date +%Y-%m-%d)" "$_lf_mode" "$@" "${LANES_CONFIG:-}" "${LANES_CELLS:-}" "${LANES_PROGRESS:-}" \
-      "${LANES_MAIN_MOVES:-}" "${LANES_TASKS:-}" "${LANES_MAIN_PRE:-}" "$(lf_pre_sum)" "$FAKE" | cksum | tr ' ' -)"
+    _lf_t="$TMP/tpl/l-$(lf_key "$_lf_mode" "$@")"
     if [ ! -f "$_lf_t/ok" ]; then
       if lf_build "$_lf_t/p" "$_lf_t/p.git" "$_lf_mode" "$@"; then : > "$_lf_t/ok"; else rm -rf "$_lf_t"; fi
     fi
@@ -667,6 +686,13 @@ lanes_fixture() {
          && git -C "$P" remote set-url origin "$TMP/$_lf_name.git"; then :; else lf_failed; fi
   fi
   unset LANES_CONFIG LANES_CELLS LANES_PROGRESS LANES_MAIN_MOVES LANES_TASKS LANES_MAIN_PRE
+}
+# lf_key MODE ROW… — the template key (the text after l-): the whole tuple the build reads
+# (mode, rows, every LANES_* input, MAIN_PRE's file sums, the stub path). The date is in the
+# key: ledger lines carry the build day, so a run crossing midnight rebuilds (#64 item 9).
+lf_key() {
+  printf '%s|' "$(date +%Y-%m-%d)" "$@" "${LANES_CONFIG:-}" "${LANES_CELLS:-}" "${LANES_PROGRESS:-}" \
+    "${LANES_MAIN_MOVES:-}" "${LANES_TASKS:-}" "${LANES_MAIN_PRE:-}" "$(lf_pre_sum)" "$FAKE" | cksum | tr ' ' -
 }
 # lf_pre_sum — LANES_MAIN_PRE's files and their contents, for the template key (empty when unset).
 lf_pre_sum() {
@@ -1433,6 +1459,30 @@ test_lanes_lane_kill9() {
   pkill -9 -f "$TMP/fakebin/claude" 2>/dev/null
   for _k in $_kids $_gkids; do kill -9 "$_k" 2>/dev/null; done
 }
+# #63 item 1: the unit watchdog names itself in lanes/K/wpid as it starts, so a
+# lane killed before its own write still leaves it tracked. The WPID hook holds
+# the lane's write; the file already names a child of the lane.
+test_lanes_watchdog_writes_own_wpid() {
+  lanes_fixture ownwpid integration A:-
+  cat > "$TMP/wpid-hook.sh" <<EOF
+[ "\${CUR_ID:-}" = A ] && [ ! -e '$CALLS/wpid-go' ] || return 0
+: > '$CALLS/wpid-held'; _h=0
+while [ ! -e '$CALLS/wpid-go' ] && [ "\$_h" -lt 300 ]; do sleep 0.2; _h=\$((_h + 1)); done
+EOF
+  STUDIO_OVERNIGHT_WPID_HOOK=". '$TMP/wpid-hook.sh'"; export STUDIO_OVERNIGHT_WPID_HOOK
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/ow.out" 2>&1 & RPID=$!
+  unset STUDIO_OVERNIGHT_WPID_HOOK
+  wait_for '[ -e "$CALLS/wpid-held" ]' 60
+  R="$(last_lanes_dir)"; _k="$(cat "$R/claims/1/lane" 2>/dev/null)"; _lp="$(cat "$R/claims/1/pid" 2>/dev/null)"
+  wait_for '[ -s "$R/lanes/${_k:-0}/wpid" ]' 30
+  _w="$(cat "$R/lanes/${_k:-0}/wpid" 2>/dev/null)"
+  assert_eq "${_lp:-none}" "$(ps -o ppid= -p "${_w:-999999}" 2>/dev/null | tr -d ' ')" "with the lane's own write held, lanes/K/wpid already names the lane's watchdog"
+  : > "$CALLS/wpid-go"
+  wait_pid_or_fail "$RPID" 120 "the run ends once the write is released"
+  assert_contains "$R/stories/A" "^landed " "the story lands"
+  assert_missing "$R/lanes/${_k:-0}/wpid" "the reaped watchdog's wpid is removed"
+  assert_eq 0 "$(ls "$R/lanes/${_k:-0}"/wpid.* 2>/dev/null | wc -l | tr -d ' ')" "no wpid.<pid> temp file is left"
+}
 # lanes_end_sessions under a run dir whose path has a space: the session in
 # lanes/K/cpid (its own group) and the watchdog in lanes/K/wpid are ended and
 # both files removed; with no lane named, every lane's.
@@ -1442,7 +1492,7 @@ test_lanes_end_sessions_spaced_path() {
     . "$BIN/overnight-lanes.sh"
     mkdir -p "$RUN_DIR/lanes/1" "$RUN_DIR/lanes/2"
     ( own_group "$TMP/bin/msleep" 301 ) & _c1=$!; ( own_group "$TMP/bin/msleep" 302 ) & _c2=$!
-    "$TMP/bin/msleep" 303 & _w1=$!
+    sh -c '"$1" 303; :' studio-overnight "$TMP/bin/msleep" & _w1=$!   # args name studio-overnight, as a watchdog subshell does
     printf '%s\n' "$_c1" > "$RUN_DIR/lanes/1/cpid"; printf '%s\n' "$_w1" > "$RUN_DIR/lanes/1/wpid"
     printf '%s\n' "$_c2" > "$RUN_DIR/lanes/2/cpid"
     lanes_end_sessions 1
@@ -1457,6 +1507,70 @@ test_lanes_end_sessions_spaced_path() {
     echo done
   ) 2>/dev/null )"   # stderr: only the shell's own "Terminated" job notices
   assert_eq "done" "$_sp_out" "sessions and watchdogs end on a spaced path, named lane first, then every lane"
+}
+# Review fix: lanes/K/wpid may name a pid since reused by another program. A pid
+# that is no studio-overnight watchdog is not signalled, nor are its children
+# (pkill -P).
+test_lanes_end_sessions_reused_wpid() {
+  _rw_out="$( (
+    SELF_DIR="$BIN"; GRACE=1; RUN_DIR="$TMP/rw/r"
+    . "$BIN/overnight-lanes.sh"
+    mkdir -p "$RUN_DIR/lanes/1"
+    # It survives the TERM (a handler, so its child keeps the default) and stays the parent of its child.
+    ( trap ':' TERM; "$TMP/bin/msleep" 304 & echo "$!" > "$TMP/rw-child"; while :; do wait; sleep 1; done ) & _w=$!
+    wait_for '[ -s "$TMP/rw-child" ]' 10; _k="$(cat "$TMP/rw-child")"
+    printf '%s\n' "$_w" > "$RUN_DIR/lanes/1/wpid"
+    lanes_end_sessions 1
+    sleep 1
+    pid_live "$_k" || echo "child of a reused wpid was TERMed"
+    kill -9 "$_w" "$_k" 2>/dev/null
+    echo done
+  ) 2>/dev/null )"
+  assert_eq "done" "$_rw_out" "a wpid naming no studio-overnight watchdog: its children are left alone"
+}
+# Review fix (round 2): stale lanes/K/cpid and lanes/K/wpid files naming unrelated
+# live processes (no group of their own, no studio-overnight args) are removed
+# without signalling either process.
+test_lanes_end_sessions_stale_pids() {
+  _st_out="$( (
+    SELF_DIR="$BIN"; GRACE=1; RUN_DIR="$TMP/stale/r"
+    . "$BIN/overnight-lanes.sh"
+    mkdir -p "$RUN_DIR/lanes/1"
+    "$TMP/bin/msleep" 305 & _u1=$!
+    "$TMP/bin/msleep" 306 & _u2=$!
+    printf '%s\n' "$_u1" > "$RUN_DIR/lanes/1/cpid"; printf '%s\n' "$_u2" > "$RUN_DIR/lanes/1/wpid"
+    lanes_end_sessions 1
+    pid_live "$_u1" || echo "a stale cpid naming an unrelated process was signalled"
+    pid_live "$_u2" || echo "a stale wpid naming an unrelated process was signalled"
+    [ ! -f "$RUN_DIR/lanes/1/cpid" ] || echo "cpid left"; [ ! -f "$RUN_DIR/lanes/1/wpid" ] || echo "wpid left"
+    kill -9 "$_u1" "$_u2" 2>/dev/null
+    echo done
+  ) 2>/dev/null )"
+  assert_eq "done" "$_st_out" "stale cpid and wpid files naming unrelated live processes: removed, nothing signalled"
+}
+# Review fix (round 2): an orphaned unit watchdog that has to KILL a TERM-ignoring
+# session leaves no stale pid files: lanes/K/wpid and lanes/K/cpid go with it.
+test_lanes_orphan_watchdog_kill_drops_pid_files() {
+  lanes_fixture orphk integration A:-
+  printf 'termhang\n' > "$SCEN/A"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=15; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1; KILL_GRACE_SECONDS=2
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS KILL_GRACE_SECONDS
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/ok.out" 2>&1 & RPID=$!
+  unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS KILL_GRACE_SECONDS
+  wait_for '[ -s "$CALLS/termhang.pid" ]' 60
+  R="$(last_lanes_dir)"; _k="$(cat "$R/claims/1/lane" 2>/dev/null)"; _lp="$(cat "$R/claims/1/pid" 2>/dev/null)"
+  wait_for '[ -s "$R/lanes/${_k:-0}/cpid" ] && [ -s "$R/lanes/${_k:-0}/wpid" ]' 30
+  _c="$(cat "$R/lanes/${_k:-0}/cpid" 2>/dev/null)"; _w="$(cat "$R/lanes/${_k:-0}/wpid" 2>/dev/null)"
+  kill -STOP "$RPID"
+  kill -9 "${_lp:-999999}"
+  wait_for '! kill -0 -"${_c:-999999}" 2>/dev/null' 60
+  assert_status 1 "the orphaned watchdog KILLs the TERM-ignoring session group at its cap" -- kill -0 -"${_c:-999999}"
+  wait_for '! pid_alive "${_w:-999999}"' 30
+  assert_missing "$R/lanes/${_k:-0}/wpid" "the orphan removes the wpid that names it"
+  assert_missing "$R/lanes/${_k:-0}/cpid" "and the cpid of the group it ended"
+  kill -CONT "$RPID"
+  wait_pid_or_fail "$RPID" 120 "the run ends after the lane death"
+  kill -9 -"${_c:-999999}" "$(cat "$CALLS/termhang.pid" 2>/dev/null)" 2>/dev/null
 }
 test_lanes_sigint() {
   LANES_CONFIG='{"overnight": {"max_lanes": 2}}'; export LANES_CONFIG
@@ -2106,6 +2220,328 @@ test_lanes_gate_repair_halt() {
     assert_missing "$CALLS/wait.timeout" "no stub wait hit its ceiling"
   done
 }
+# ---- #69 S5: a task unit's Stop that names no human-owned category gets a debug repair ----
+# debug_calls — how many sessions ran an `execute --debug-repair` unit.
+debug_calls() { grep -l -- '--debug-repair' "$CALLS"/*.argv 2>/dev/null | wc -l | tr -d ' '; }
+# debug_call — the call number of the first debug-repair unit.
+debug_call() { grep -l -- '--debug-repair' "$CALLS"/*.argv 2>/dev/null | sed 's#.*/\([0-9]*\)\.argv#\1#' | sort -n | head -n 1; }
+# sr_norm DIR — what a stop_repairs-0 run shows, volatile fields masked:
+# records, unit rows, story_state/unit_* events, the report's ending and
+# its story-A unit rows.
+sr_norm() {
+  for _sn_id in A B; do printf 'rec %s: %s\n' "$_sn_id" "$(cat "$1/stories/$_sn_id" 2>/dev/null)"; done
+  printf 'rows: %s\n' "$(story_rows A)"
+  grep -E '"event":"(story_state|unit_started|unit_ended)"' "$1/events.jsonl" \
+    | sed -E 's/"(ts|run|unit|until)":"[^"]*",?//g; s/"usd":[^,}]*,?//g; s/"usd_est":[^,}]*,?//g; s/,}/}/'
+  grep -E '^(Ending|Not landed|Skipped)|^\| [0-9]+ \| A-' "$1/report.md" | sed -E 's/[0-9]+(\.[0-9]+)?/N/g'
+}
+# A1: with stop_repairs 0 a task unit's uncategorised Stop ends the story as
+# before S5 — records, rows, events and report match the golden written on
+# the runner before S5.
+test_lanes_stop_repairs_zero_today() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 0}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srzero integration A:- B:A
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  G="$REPO_ROOT/tests/fixtures/overnight-stop-repairs-zero.golden"
+  if [ "${TEST_SR_GOLDEN_WRITE:-}" = 1 ]; then sr_norm "$(last_lanes_dir)" > "$G"; fi
+  sr_norm "$(last_lanes_dir)" > "$TMP/srzero.out"
+  assert_eq "" "$(diff "$G" "$TMP/srzero.out")" "stop_repairs 0: records, rows, events and report as before S5"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "the task unit's stop ends the story"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+# Spec 2026-10-21 §8.3: stop_repairable's conditions, one row each (a
+# sourced unit test; isolated is O's, so it is stubbed here).
+test_lanes_stop_repairable_table() {
+  _srt="$( (
+    SELF_DIR="$BIN"; RUN_DIR="$TMP/srt"; . "$BIN/overnight-lanes.sh"
+    isolated() { [ "$SRT_ISO" = 1 ]; }
+    # c WANT REASON [LABEL SRC ISO STAGE NOTE USED CAP] — one row; prints only a mismatch.
+    c() {
+      STOP_ENDING="stop: $2"; UNIT_DENY_NOTE="${7-}"; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"
+      STOP_LABEL="${3-T2}"; STOP_SRC="${4-feature}"; SRT_ISO="${5-1}"; SIG_STAGE="${6-execute}"
+      _rs_srep="${8-0}"; STOP_REPAIRS="${9-1}"
+      if stop_repairable; then _g=yes; else _g=no; fi
+      [ "$_g" = "$1" ] || printf 'want %s got %s: [%s] %s/%s/%s/%s/[%s]/[%s]/%s/%s\n' "$1" "$_g" "$2" \
+        "$STOP_LABEL" "$STOP_SRC" "$SRT_ISO" "$SIG_STAGE" "$UNIT_DENY_NOTE" "${UNIT_DENY_LEAD:-}" "$_rs_srep" "$STOP_REPAIRS"
+    }
+    for r in "boom" "[bug] boom" "[taste]x" "t boom" "e x" "[*] x" "x [env] y" "[env]_x" "[environment] x"; do c yes "$r"; done
+    for k in taste scope perm env human; do c no "[$k] x"; done
+    # Review fix 6: any case, then a space, a colon or a dash.
+    for r in "[Taste] x" "[ENV] x" "[env]: x" "[env]:x" "[env]- x" "[env]–x" "[env]—x" "[Scope]— x"; do c no "$r"; done
+    # Round 2, fix 3: leading space or `*`, any non-word character or the end
+    # after the bracket, and a group naming a category among other words.
+    for r in " [taste] x" "$(printf '[env]\tx')" "[human]" "[env], x" "[env]. x" "[env][perm] x" \
+             "[taste/scope] x" "[human-decision] x" " [env] x" "**[env]** x"; do c no "$r"; done
+    # Round 3, 3d: leading backticks, quotes and `_` too.
+    for r in '`[env]` x' '"[env]" x' "'[perm]' x" "_[env] x" "\`**[scope]**\` x"; do c no "$r"; done
+    for r in "gate red — x" "gate timed out — x" "gate timed out" "gate repair red — x" "land repair red — x" \
+             "sync repair red — x" "gate repair out of time — done a; left b" "land repair out of time — x" \
+             "sync repair out of time — x" "debug repair out of time — done a; left b" "push rejected — x" \
+             "worktree setup failed — exit 5" "adopt sync — T1: empty range" "check — x"; do c no "$r"; done
+    for l in T1 T12 T12-retry; do c yes boom "$l"; done
+    for l in "" T Tx T1x T1-retry-x final-review check finish debug-repair; do c no boom "$l"; done
+    c no boom T2 start; c no boom T2 feature 0; c no boom T2 feature 1 plan
+    c no boom T2 feature 1 execute " [permission-route — denied: x]"
+    # #113 (#125): a unit with deny-rule denials (UNIT_DENY_LEAD) is perm too.
+    UNIT_DENY_LEAD="stop: permission denied — x (×1); unit result: y"; c no boom; UNIT_DENY_LEAD=""
+    c no boom T2 feature 1 execute "" 1 1; c yes boom T2 feature 1 execute "" 2 3; c no boom T2 feature 1 execute "" 0 0
+    # A runner-made ending, not the unit Stop, is never repaired.
+    STOP_ENDING="stop: boom"; ENDING="stop: unexpected stage idle"; stop_repairable && echo "runner-made ending repaired"
+    STOP_ENDING=""; ENDING="stop: run budget"; stop_repairable && echo "empty STOP_ENDING repaired"
+  ) 2>&1 )"
+  assert_eq "" "$_srt" "stop_repairable: every row of spec §8.3's table"
+}
+# A task unit's uncategorised Stop: one debug-repair unit (model_repair,
+# STUDIO_REPAIR=stop:T2), then the task again; A and B land.
+test_lanes_stop_repair_then_lands() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"model_repair": "r-m"}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srland integration A:- B:A
+  printf 'auto\nstop boom\nauto\nauto\nauto\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_eq 0 "$LS_STATUS" "the run is done"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands after the debug repair"
+  assert_contains "$(last_lanes_dir)/stories/B" "^landed " "B lands"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  _drn="$(debug_call)"
+  assert_contains "$CALLS/$_drn.argv" "^/game-dev:execute --debug-repair$" "its prompt"
+  assert_eq r-m "$(sed -n 4p "$CALLS/$_drn.argv")" "on model_repair"
+  assert_contains "$CALLS/$_drn.env" "^STUDIO_REPAIR=stop:T2$" "STUDIO_REPAIR names the stopped task"
+  assert_eq "1 A-T1 progress,2 A-T2 stop,3 A-debug-repair progress,4 A-T2 progress,5 A-final-review progress,6 A-finish done," "$(story_rows A)" "the rows"
+  assert_contains "$(last_lanes_dir)/report.md" "^| 3 | A-debug-repair | " "the report names the debug-repair unit"
+  assert_contains "$(last_lanes_dir)/events.jsonl" '"state":"debug-repair"' "its story_state"
+  assert_contains "$(last_lanes_dir)/events.jsonl" '"label":"debug-repair","model":"r-m"' "its unit_started"
+}
+# Review fix 7: the T<n> rerun after a successful debug repair gets the
+# runner note of the stopped unit again (the repair session took the first).
+# Round 2, fix 2: a failed repair (its session took the queued runner note)
+# leaves the stopped unit's note pending again for the unit a resume runs.
+test_lanes_stop_repair_failed_keeps_note() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srfn integration A:-
+  lholds_on 120
+  printf 'auto\nlastwords next I will reset the scan; stop boom\n' > "$SCEN/A"; printf 'inbox; noop\n' > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair made no progress — after boom until " "the failed repair holds"
+  assert_contains "$CALLS/3.inbox" "RUNNER NOTE (previous attempt of T2)" "the repair session took the first note"
+  _nf="$(grep -l '^scope: note$' "$(last_lanes_dir)"/inbox/A/[0-9]*.msg 2>/dev/null | head -n 1)"
+  assert_contains "${_nf:-/dev/null}" "^task: T2$" "a runner note for T2 is pending again"
+  assert_contains "${_nf:-/dev/null}" "last words: next I will reset the scan" "with the stopped unit's last words"
+  sr_held_end "the run ends"
+}
+# Round 2, fix 4: a unit that finished its task and then stopped is not the
+# task's stop: no debug repair, so the next task never gets its note.
+test_lanes_stop_repair_after_task_done_holds() {
+  LANES_TASKS=3; export LANES_TASKS
+  lanes_fixture srdone integration A:-
+  printf 'auto\ncheckpoint boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "the stop after T2 completed ends the story"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+# Round 2, fix 6b: two Stops in one unit, one of them human-owned: the
+# human one decides, whatever order the snapshot sorts them in.
+test_lanes_stop_repair_two_stops_human_decides() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture sr2s integration A:-
+  printf 'auto\nstop [human] need art; stop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: " "the story stops"
+}
+# Round 3, fix 2: a repair that dies before its session claims the queued
+# note leaves exactly one runner note pending, not two.
+test_lanes_stop_repair_failed_one_note() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srone integration A:-
+  lholds_on 120
+  printf 'auto\nlastwords next I will reset the scan; stop boom\n' > "$SCEN/A"; printf 'noop\n' > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair made no progress — after boom until " "the failed repair holds"
+  assert_eq 1 "$(grep -l '^scope: note$' "$(last_lanes_dir)"/inbox/A/[0-9]*.msg 2>/dev/null | xargs grep -l '^task: T2$' 2>/dev/null | wc -l | tr -d ' ')" "exactly one runner note for T2 is pending"
+  sr_held_end "the run ends"
+}
+# #125 interplay: a debug repair that hit deny-rule denials fails with the
+# deny lead before its ending (`<lead>; ending: debug repair made no
+# progress — …`); holdable strips the lead, so the story still holds.
+test_lanes_stop_repair_denied_still_holds() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srdl integration A:-
+  lholds_on 120
+  printf 'auto\nstop boom\n' > "$SCEN/A"
+  printf 'emit %s; noop\n' "$REPO_ROOT/tests/fixtures/overnight-rule-denied.jsonl" > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: .*; ending: debug repair made no progress — after boom until " "the lead lands before the repair's ending, and the story holds"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  sr_held_end "the run ends"
+}
+test_lanes_stop_repair_rerun_gets_note() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srnote integration A:-
+  printf 'auto\nlastwords next I will reset the scan; stop boom\ninbox\nauto\nauto\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands"
+  assert_eq "1 A-T1 progress,2 A-T2 stop,3 A-debug-repair progress,4 A-T2 progress,5 A-final-review progress,6 A-finish done," "$(story_rows A)" "the rows"
+  assert_contains "$CALLS/4.inbox" "RUNNER NOTE (previous attempt of T2)" "the rerun gets the stopped unit's runner note"
+  assert_contains "$CALLS/4.inbox" "last words: next I will reset the scan" "with its last words"
+}
+test_lanes_stop_repair_direct_mode() {
+  LANES_TASKS=2; LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srdirect direct A:-
+  printf 'auto\nstop boom\nauto\nauto\nauto\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "direct mode: A lands after the debug repair"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+}
+test_lanes_stop_repair_human_category_holds() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srcat integration A:- B:- C:- D:- E:-
+  set -- taste scope perm env human
+  for _sc_id in A B C D E; do printf 'auto\nstop [%s] x\n' "$1" > "$SCEN/$_sc_id"; printf 'stoprepair\n' > "$SCEN/$_sc_id.debug"; shift; done
+  run_lanes start "$MFP"
+  set -- taste scope perm env human
+  for _sc_id in A B C D E; do
+    assert_contains "$(last_lanes_dir)/stories/$_sc_id" "^stopped stop: \[$1\] x$" "[$1]: the stop ends the story"; shift
+  done
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit for a human-owned category"
+}
+test_lanes_stop_repair_fixed_text_holds() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srfix integration A:- B:- C:-
+  printf 'auto\nstop gate timed out — studio-test ran past 90 min\n' > "$SCEN/A"
+  printf 'auto\nstop worktree setup failed — exit 5\n' > "$SCEN/B"
+  printf 'auto\nauto\nauto\nstop gate red — x\n' > "$SCEN/C"; printf 'gaterepair\n' > "$SCEN/C.gate"
+  for _sc_id in A B C; do printf 'stoprepair\n' > "$SCEN/$_sc_id.debug"; done
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: gate timed out — studio-test ran past 90 min$" "a gate timeout is not repaired"
+  assert_contains "$(last_lanes_dir)/stories/B" "^stopped stop: worktree setup failed — exit 5$" "a setup failure is not repaired"
+  assert_contains "$(last_lanes_dir)/stories/C" "^landed " "gate red still gets the gate repair"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+  assert_eq 1 "$(gate_calls)" "one gate-repair unit"
+}
+# Never a repair of a repair (spec §8.3 4b).
+test_lanes_stop_repair_never_chains() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 3}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srchain integration A:-
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'stop still broken\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: still broken$" "the repair's own stop ends the story"
+  assert_eq 1 "$(debug_calls)" "no second repair"
+}
+test_lanes_stop_repair_non_task_unit() {
+  lanes_fixture srfr integration A:-
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "a final-review unit's stop is not repaired"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+test_lanes_stop_repair_skips_denied_unit() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srdeny integration A:-
+  F="$REPO_ROOT/tests/fixtures/overnight-permission-denied.jsonl"
+  printf 'auto\nemit %s; stop boom\n' "$F" > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom \[permission-route — " "a denied unit's stop is not repaired"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+test_lanes_stop_repair_plan_stage_holds() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 3}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srplan integration A:-
+  printf 'auto; stage plan\nstop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "a plan-stage unit's stop is not repaired"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 3}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srplan2 integration A:-
+  printf 'auto; stage plan\nstop boom; stage execute\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: boom$" "a plan unit that flips to execute, then stops, is not repaired"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
+test_lanes_stop_repair_then_gate_red() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"gate_repairs": 1, "stop_repairs": 1}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srgate integration A:-
+  printf 'auto\nstop boom\nauto\nauto\nstop gate red — x\nauto\n' > "$SCEN/A"
+  printf 'stoprepair\n' > "$SCEN/A.debug"; printf 'gaterepair\n' > "$SCEN/A.gate"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands"
+  assert_eq "1|1" "$(debug_calls)|$(gate_calls)" "one debug repair and one gate repair: the counters are independent"
+  assert_eq "1 A-T1 progress,2 A-T2 stop,3 A-debug-repair progress,4 A-T2 progress,5 A-final-review progress,6 A-finish stop,7 A-gate-repair progress,8 A-finish done," "$(story_rows A)" "the rows"
+}
+# A gate-repair unit's uncategorised Stop after a task unit set STOP_LABEL holds.
+test_lanes_stop_repair_gate_repair_stop_holds() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"stop_repairs": 3}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srgrs integration A:-
+  printf 'auto\nstop boom\nauto\nauto\nstop gate red — x\n' > "$SCEN/A"
+  printf 'stoprepair\n' > "$SCEN/A.debug"; printf 'stop weird\n' > "$SCEN/A.gate"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: weird$" "the gate repair's own stop ends the story"
+  assert_eq "1|1" "$(debug_calls)|$(gate_calls)" "the T2 repair only, and the gate repair"
+}
+# The debug repair's failure endings hold (spec §8.5); held_end STOP-MSG ends the run.
+sr_held_end() { lverb stop A; wait_pid_or_fail "$RPID" 60 "$1"; lholds_off; }
+test_lanes_stop_repair_no_progress_holds() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srnp integration A:-
+  lholds_on 120
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'noop\n' > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair made no progress — after boom until " "a repair with no progress holds"
+  assert_contains "$(last_lanes_dir)/lanes/1/units.tsv" "	A-debug-repair	.*	noprog	" "its row"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  sr_held_end "the run ends"
+}
+test_lanes_stop_repair_timed_out_holds() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"kill_grace_seconds": 5}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srto integration A:-
+  lholds_on 120
+  printf 'auto\nstop boom\n' > "$SCEN/A"; printf 'hang\n' > "$SCEN/A.debug"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=10; export STUDIO_OVERNIGHT_SESSION_SECONDS
+  lanes_bg; wait_for 'is_held A' 90; unset STUDIO_OVERNIGHT_SESSION_SECONDS
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair timed out (session_minutes 90) — after boom until " "a repair killed at the cap holds"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  sr_held_end "the run ends"
+}
+test_lanes_stop_repair_stalled_holds() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"kill_grace_seconds": 5}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srst integration A:-
+  lholds_on 120
+  printf '%s\n' '{"type":"system","subtype":"init"}' \
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 999"}}]}}' > "$TMP/srst.jsonl"
+  printf '%s\n' '{"type":"system","subtype":"init"}' \
+    '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"studio-test"}}]}}' > "$TMP/srst-gate.jsonl"
+  printf 'emit %s; auto\nemit %s; stop boom\n' "$TMP/srst-gate.jsonl" "$TMP/srst-gate.jsonl" > "$SCEN/A"
+  printf 'emit %s; hang\n' "$TMP/srst.jsonl" > "$SCEN/A.debug"
+  STUDIO_OVERNIGHT_IDLE_SECONDS=3 STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1 STUDIO_OVERNIGHT_SESSION_SECONDS=60
+  export STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_SESSION_SECONDS
+  lanes_bg; wait_for 'is_held A' 120; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair stalled (no output for 20 min: Bash: sleep 999) — after boom until " "a stalled repair holds"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
+  sr_held_end "the run ends"
+}
+# The cap counts the repairs before a resume: a later stop holds at once.
+test_lanes_stop_repair_cap_across_resume() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srcap integration A:-
+  lholds_on 120
+  printf 'auto\nstop boom\nstop again\nauto\nauto\nauto\n' > "$SCEN/A"; printf 'noop\n' > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair made no progress — after boom until " "the first repair failed: held"
+  lverb resume A
+  wait_for 'case "$(rec A)" in "held stop: again"*) true ;; *) false ;; esac' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held stop: again until " "after the resume, a new stop holds at once"
+  assert_eq 1 "$(debug_calls)" "the cap was used before the resume"
+  sr_held_end "the run ends"
+}
+# The run budget at the repair boundary (Review Focus 5).
+test_lanes_stop_repair_budget() {
+  LANES_TASKS=2; LANES_CONFIG='{"overnight": {"run_usd": 30, "session_usd": 25}}'; export LANES_TASKS LANES_CONFIG
+  lanes_fixture srbudget integration A:-
+  printf 'cost 2\ncost 4; stop boom\n' > "$SCEN/A"; printf 'stoprepair\n' > "$SCEN/A.debug"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: run budget$" "spent 6 + 25 > 30: the run budget refuses the repair"
+  assert_eq 0 "$(debug_calls)" "no debug-repair unit"
+}
 test_lanes_gate_repair_budget() {
   LANES_CONFIG='{"overnight": {"run_usd": 30, "session_usd": 25}}'; export LANES_CONFIG
   lanes_fixture gatebudget integration A:-
@@ -2210,15 +2646,17 @@ test_lanes_sync_conflict_launches_repair() {
   assert_eq "" "$(sync_merges A)" "a conflict is never merged by the runner"
 }
 test_lanes_sync_repair_stops() {
+  _srf="$REPO_ROOT/tests/fixtures/overnight-permission-denied.jsonl"
+  _srn=" \[permission-route — denied: /Applications/Godot_mono\.app/Contents/MacOS/Godot --headless --path \. --script res://tools/web_tools_importer\.gd 2>&1 | tail -5 (+1 more)\]"
   for _sr in stop noop hang stall; do
     LANES_TASKS=2; export LANES_TASKS
     LANES_CONFIG='{"overnight": {"kill_grace_seconds": 5}}'; export LANES_CONFIG
     lanes_fixture "syncstop-$_sr" integration A:-
     printf 'push_target A-T1.txt\n' > "$SCEN/A"
     case "$_sr" in
-      stop) printf 'stop cannot resolve\n' > "$SCEN/A.sync"; _want="stop: cannot resolve" ;;
-      noop) printf 'noop\n' > "$SCEN/A.sync"; _want="no progress" ;;
-      hang) printf 'hang\n' > "$SCEN/A.sync"; _want="timed out (session_minutes 90)"
+      stop) printf 'emit %s; stop cannot resolve\n' "$_srf" > "$SCEN/A.sync"; _want="stop: cannot resolve" ;;
+      noop) printf 'emit %s; noop\n' "$_srf" > "$SCEN/A.sync"; _want="no progress" ;;
+      hang) printf 'emit %s; hang\n' "$_srf" > "$SCEN/A.sync"; _want="timed out (session_minutes 90)"
             STUDIO_OVERNIGHT_SESSION_SECONDS=10; export STUDIO_OVERNIGHT_SESSION_SECONDS ;;
       # #59: a silent sync repair. The task unit before it first emits an
       # open studio-test call, so a slow unit under load is never stalled.
@@ -2227,12 +2665,12 @@ test_lanes_sync_repair_stops() {
              printf '%s\n' '{"type":"system","subtype":"init"}' \
                '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"studio-test"}}]}}' > "$TMP/stl2-gate.jsonl"
              printf 'emit %s; push_target A-T1.txt\n' "$TMP/stl2-gate.jsonl" > "$SCEN/A"
-             printf 'emit %s; hang\n' "$TMP/stl2.jsonl" > "$SCEN/A.sync"; _want="stalled (no output for 20 min: Bash: sleep 999)"
+             printf 'emit %s; emit %s; hang\n' "$_srf" "$TMP/stl2.jsonl" > "$SCEN/A.sync"; _want="stalled (no output for 20 min: Bash: sleep 999)"
              STUDIO_OVERNIGHT_IDLE_SECONDS=3 STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1 STUDIO_OVERNIGHT_SESSION_SECONDS=60
              export STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_SESSION_SECONDS ;;
     esac
     run_lanes start "$MFP"; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
-    assert_contains "$(last_lanes_dir)/stories/A" "^stopped sync repair: $_want$" "$_sr: the story ends stopped sync repair: $_want"
+    assert_contains "$(last_lanes_dir)/stories/A" "^stopped sync repair: $_want$_srn\$" "$_sr: the story ends stopped sync repair: $_want, with the permission-route note (#67)"
     assert_eq 1 "$(cat "$CALLS/m-A.sync" 2>/dev/null)" "$_sr: no retry"
     assert_eq 1 "$(cat "$CALLS/m-A" 2>/dev/null)" "$_sr: no unit after it"
   done
@@ -2616,6 +3054,36 @@ test_lanes_direct_merge_timeout_term_ignored() {
   assert_eq 0 "$_alive" "no process of the TERM-ignoring merge group survives"
   kill -9 "${_mp:-999999}" "${_sp:-999999}" 2>/dev/null
 }
+# #63 item 1: merge_wait's watchdog polls its lane. The runner is stopped, so the
+# killed lane stays an unreaped zombie (kill -0 still succeeds on it). While the
+# merge command's group lives the orphaned watchdog stays (its cap must hold);
+# once the group is gone it exits on its own and removes the wpid that names it,
+# before any sweep could.
+test_lanes_merge_wait_watchdog_reparent() {
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture mwrep direct A:-
+  MERGE_OUTCOMES=hang; STUDIO_OVERNIGHT_SESSION_SECONDS=600; STUDIO_OVERNIGHT_WD_POLL_SECONDS=1
+  export MERGE_OUTCOMES STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/mw.out" 2>&1 & RPID=$!
+  unset MERGE_OUTCOMES STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  wait_for '[ -s "$CALLS/merge.pid" ]' 60
+  R="$(last_lanes_dir)"; _k="$(cat "$R/claims/1/lane" 2>/dev/null)"; _lp="$(cat "$R/claims/1/pid" 2>/dev/null)"
+  wait_for '[ -s "$R/lanes/${_k:-0}/wpid" ]' 30; _w="$(cat "$R/lanes/${_k:-0}/wpid" 2>/dev/null)"
+  assert_eq "${_lp:-none}" "$(ps -o ppid= -p "${_w:-999999}" 2>/dev/null | tr -d ' ')" "the merge watchdog is the lane's child"
+  kill -STOP "$RPID"
+  kill -9 "${_lp:-999999}"
+  sleep 3   # three polls: a watchdog that left on the lane loss alone is gone by now
+  assert_status 0 "with the merge group alive, the orphaned merge watchdog stays" -- pid_alive "${_w:-999999}"
+  _mg="$(ps -o pgid= -p "$(cat "$CALLS/merge.pid" 2>/dev/null)" 2>/dev/null | tr -d ' ')"
+  kill -9 -"${_mg:-999999}" 2>/dev/null
+  wait_for '! pid_alive "${_w:-999999}"' 60
+  assert_status 1 "once the group is gone, the merge watchdog of a dead lane exits on its own" -- pid_alive "${_w:-999999}"
+  assert_missing "$R/lanes/${_k:-0}/wpid" "and removes the wpid that names it"
+  kill -CONT "$RPID"
+  wait_pid_or_fail "$RPID" 120 "the run ends after the lane's death"
+  assert_contains "$R/stories/A" "^stopped: lane crashed (137)$" "the story records the crash"
+  kill -9 "$(cat "$CALLS/merge.pid" 2>/dev/null)" "$(cat "$CALLS/merge-sleep.pid" 2>/dev/null)" 2>/dev/null
+}
 # A final unit that leaves uncommitted work: discarded, never gated, red.
 test_lanes_final_dirty_unit_is_red() {
   lanes_fixture findirty integration A:-
@@ -2762,7 +3230,7 @@ test_lanes_status_per_story() {
   wait_for 'chain_unit_now 1 && [ -s "$(last_lanes_dir)/claims/2/lane" ]' 60
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/st.out"; st=$?
   : > "$SCEN/release-stat"
-  wait_pid_or_fail "$RPID" 60 "the run ends"
+  wait_pid_or_fail "$RPID" 180 "the run ends"   # a hang guard: release to exit takes 30-65 s under load (#78)
   assert_eq 0 "$st" "status exits 0 during a run"
   # The run's block follows the project's sessions line (#39 AC10, D15).
   assert_eq "A B C" "$(awk '!/^ / && !/^progress:/ && !/^sessions:/ { if (++r > 3) exit; printf "%s%s", s, $1; s=" " }' "$TMP/st.out")" "stories in manifest order"
@@ -3310,10 +3778,8 @@ status_from() { ST_RC=0; ( cd "$1" && sh "$RUNNER" status ) > "$TMP/st.out" 2>&1
 # and no gate outlives its unit.
 test_lanes_left_gate_reaped() {
   lanes_fixture orphan integration A:-
-  printf 'bggate 100; noop\ngate 1\n' > "$SCEN/A"
-  _t0="$(date +%s)"
+  printf 'bggate 600; noop\ngate 1\n' > "$SCEN/A"
   run_lanes start "$MFP"
-  _secs=$(( $(date +%s) - _t0 ))
   _gp="$(cat "$CALLS/bggate.pid" 2>/dev/null)"
   assert_eq 0 "$LS_STATUS" "A lands after its left-behind gate is ended"
   assert_status 1 "the left-behind gate's command is gone" -- kill -0 "${_gp:-999999}"
@@ -3322,7 +3788,12 @@ test_lanes_left_gate_reaped() {
   assert_missing "$P/.studio/gate.units" "every unit's gate registry is cleared"
   assert_contains "$LS_ERR" "left a gate running after it ended (pid [0-9]*) — ended it" "the runner says it ended the gate"
   assert_eq 1 "$(grep -c '^s A ' "$CALLS/gate.iv" 2>/dev/null)" "the retry's own gate ran"
-  assert_eq yes "$([ "$_secs" -lt 60 ] && echo yes || echo "no ($_secs s)")" "the retry never waited behind the 100 s gate"
+  # The retry's own gate (gate.times: epoch who hold rc wait lane class unit) is the
+  # green row tagged with the retry unit; its wait column says it never queued behind
+  # the left-behind gate. The whole run's wall time is not asserted: load stretches it (#78).
+  _rw="$(awk '$8 ~ /-A-T1-retry$/ && $4 == 0 { print $5 }' "$P/.studio/gate.times" 2>/dev/null)"
+  assert_eq 1 "$(printf '%s\n' "$_rw" | grep -c .)" "exactly one green gate row of the retry"
+  assert_eq 1 "$([ "${_rw:-x}" -lt 30 ] 2>/dev/null && echo 1 || echo 0)" "the retry's own gate queued below the 30-second bound (wait $_rw)"
   assert_contains "$(last_lanes_dir)/lanes/1/units.tsv" "	A-T1	0	[^	]*	[^	]*	0	noprog	" "the unit that left the gate made no progress"
   assert_contains "$CALLS/1.fullenv" "^STUDIO_UNIT_TAG=overnight-demo-[0-9-]*-1-1-A-T1$" "each session carries its unit tag"
 }
@@ -3830,6 +4301,22 @@ test_lanes_gate_repair_noprog_holds() {
     "$(story_rows A)" "repair, hold, repair, fresh finish"
   lholds_off
 }
+# #105: an orphaned gate repair's ending carries the orphan note; it still holds.
+test_lanes_gate_repair_orphan_holds() {
+  LANES_CONFIG='{"overnight": {"gate_repairs": 1}}'; export LANES_CONFIG
+  lanes_fixture gro2 integration A:-
+  lholds_on 120
+  printf 'auto\nauto\nstop gate red — x\nauto\n' > "$SCEN/A"
+  printf 'orphan; noop\ngaterepair\n' > "$SCEN/A.gate"
+  lanes_bg
+  wait_for 'is_held A' 60
+  assert_contains "$(last_lanes_dir)/stories/A" "^held gate repair made no progress (orphaned: the session ended its turn with background work running) until " \
+    "an orphaned gate repair holds, the note kept"
+  lverb resume A
+  wait_pid_or_fail "$RPID" 120 "the run finishes"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands after the resume"
+  lholds_off; unset LANES_CONFIG
+}
 # Execute §8: a gate repair cut short at wrap-up writes `Stop: gate repair
 # out of time — …`; the hold's resume goes back to the gate repair, not to a
 # fresh finish (the gate is still red).
@@ -3880,6 +4367,14 @@ test_lanes_permission_route_note() {
   run_lanes start "$MFP"
   use_gate true
   assert_contains "$(last_lanes_dir)/report.md" "^Final note: .*the final-repair unit ended$N" "the final repair's note"
+  # #67: a gate repair that writes a Stop line keeps the note too.
+  LANES_CONFIG='{"overnight": {"gate_repairs": 1}}'; export LANES_CONFIG
+  lanes_fixture prgs integration A:-
+  printf 'auto\nauto\nstop gate red — x\n' > "$SCEN/A"
+  printf 'emit %s; stop gate repair red — y\n' "$F" > "$SCEN/A.gate"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: gate repair red — y$N\$" "a gate repair's Stop carries the note"
+  unset LANES_CONFIG
 }
 test_lanes_landing_never_holds() {
   lholds_on 120
@@ -4321,15 +4816,77 @@ test_lanes_partial_counts_toward_bound() {
   assert_eq "partial|partial" "$(ucol 2 7)|$(ucol 3 7)" "both partial"
   lholds_off
 }
-# C1: an uncapped unit that ends early with pushed commits but no finished
-# task is noprog (it must not escape both counters).
-test_lanes_uncapped_early_end_is_noprog() {
+# #114 (spec 2026-11-30 §4.2, narrowing #106 C1): an uncapped unit that ends
+# early with pushed commits of its own and no finished task is partial
+# progress: retries 0 does not stop the story.
+test_lanes_uncapped_commit_is_partial() {
   LANES_CONFIG='{"overnight": {"retries": 0}}'; LANES_TASKS=2; export LANES_CONFIG LANES_TASKS
   lanes_fixture cke integration A:-
-  printf 'auto\nwtcommit fix.gd; pushwt; noop\n' > "$SCEN/A"
+  printf 'auto\nwtcommit fix.gd; pushwt; noop\nauto\n' > "$SCEN/A"
   cap_on 600; run_lanes start "$MFP"; cap_off
-  assert_eq "noprog|0|0" "$(ucol 2 7)|$(ucol 2 6)|$(ucol 2 9)" "row 2: noprog, not timed out, not capped"
-  assert_eq "stopped no progress on T2" "$(rec A)" "retries 0: no progress on T2"
+  assert_eq "partial|0|0" "$(ucol 2 7)|$(ucol 2 6)|$(ucol 2 9)" "row 2: partial, not timed out, not capped"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands: real work is progress"
+}
+# #114: a new checkpoint is progress; the same one again is not.
+test_lanes_same_checkpoint_is_noprog() {
+  LANES_CONFIG='{"overnight": {"retries": 0}}'; LANES_TASKS=2; export LANES_CONFIG LANES_TASKS
+  lanes_fixture cksc integration A:-
+  printf 'auto\nckpt done A%% left B%% next C; noop\nckpt done A%% left B%% next C; noop\n' > "$SCEN/A"
+  cap_on 600; run_lanes start "$MFP"; cap_off
+  assert_eq "partial|noprog" "$(ucol 2 7)|$(ucol 3 7)" "a new checkpoint is partial; the same one again is noprog"
+  assert_eq 0 "$(ucol 2 9)" "the partial unit was not capped"
+  assert_eq "stopped no progress on T2 — checkpoint: done A; left B; next C" "$(rec A)" "retries 0: no progress, with the checkpoint"
+}
+# #114 (review fix 1): max_units_per_task units of one task, whatever their
+# outcome (a no-progress retry between partials counts too), hold the story
+# with its checkpoint; nothing more runs until a resume.
+test_lanes_max_units_per_task_holds() {
+  LANES_CONFIG='{"overnight": {"max_units_per_task": 3}}'; LANES_TASKS=2; export LANES_CONFIG LANES_TASKS
+  lanes_fixture ckmu integration A:-
+  lholds_on 120
+  printf 'auto\nckpt done A%% left B%% next C; noop\nnoop\nwtcommit f.gd; pushwt; ckpt done D%% left E%% next F; noop\nauto\n' > "$SCEN/A"
+  cap_on 600; lanes_bg; wait_for 'is_held A' 90; cap_off
+  W='no finish on T2 after 3 units — checkpoint: done D; left E; next F'
+  assert_contains "$(last_lanes_dir)/stories/A" "^held $W until " "the bound holds, the newest checkpoint in the why"
+  assert_contains "$TMP/lbg.err" "say A --task T2 -- '<done/left/next>' · resume A" "the hold hint names say --task"
+  assert_eq "partial|noprog|partial" "$(ucol 2 7)|$(ucol 3 7)|$(ucol 4 7)" "partial, a no-progress retry, partial: all three count"
+  sleep 2
+  assert_eq 4 "$(calls)" "no unit 5 before the resume"
+  lverb stop A
+  wait_pid_or_fail "$RPID" 60 "the run ends"
+  lholds_off
+}
+# #118 round 2, fix 1: a finish (or check) unit is never partial: one that
+# pushes a fix commit each time and ends early still spends its retries.
+test_lanes_finish_push_each_time_stops() {
+  LANES_CONFIG='{"overnight": {"retries": 1}}'; export LANES_CONFIG
+  lanes_fixture fpe integration A:-
+  printf 'auto\nauto\nwtcommit f1.gd; pushwt; noop\nwtcommit f2.gd; pushwt; noop\nwtcommit f3.gd; pushwt; noop\n' > "$SCEN/A"
+  cap_on 600; run_lanes start "$MFP"; cap_off
+  assert_eq "stopped no progress on finish" "$(rec A)" "the finish's retries run out"
+  assert_eq "noprog|noprog" "$(ucol 3 7)|$(ucol 4 7)" "each finish unit is no progress"
+}
+# #118 round 3, 3c: a final-review unit that pushes commits is partial, and
+# max_units_per_task of them end the story `no finish on final-review`.
+test_lanes_final_review_partial_bound() {
+  LANES_CONFIG='{"overnight": {"max_units_per_task": 2}}'; export LANES_CONFIG
+  lanes_fixture frpb integration A:-
+  printf 'auto\nwtcommit f1.gd; pushwt; noop\nwtcommit f2.gd; pushwt; noop\nauto\n' > "$SCEN/A"
+  cap_on 600; run_lanes start "$MFP"; cap_off
+  assert_eq "A-final-review|partial|A-final-review-retry|partial" "$(ucol 2 2)|$(ucol 2 7)|$(ucol 3 2)|$(ucol 3 7)" "two partial final-review units"
+  case "$(rec A)" in "stopped no finish on final-review after 2 units — checkpoint: "*) _frp=ok ;; *) _frp="$(rec A)" ;; esac
+  assert_eq ok "$_frp" "the bound ends the story"
+}
+# #114: a partial unit's successor gets the checkpoint in its runner note.
+test_lanes_partial_successor_gets_checkpoint() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture ckps integration A:-
+  printf 'auto\nwtcommit f.gd; pushwt; ckpt done A%% left B%% next C; noop\ninbox\n' > "$SCEN/A"
+  cap_on 600; run_lanes start "$MFP"; cap_off
+  assert_eq partial "$(ucol 2 7)" "unit 2 is partial"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands"
+  assert_contains "$CALLS/3.inbox" "RUNNER NOTE (previous attempt of T2)" "the next unit gets the runner note"
+  assert_contains "$CALLS/3.inbox" "checkpoint (done: …; left: … — continue from it, do not redo the done steps): done A; left B; next C; uncommitted: " "led by the checkpoint"
 }
 # Review Focus 1: a killed unit that wrote no checkpoint; the runner's note
 # (its uncommitted files and last words) reaches the next unit.
@@ -4351,10 +4908,10 @@ test_lanes_stop_capped_holds_with_note() {
   lanes_fixture cksn integration A:-
   lholds_on 120
   printf 'auto
-wtfile x.gd; lastwords next I will ask; stop need art; sleep 30
+wtfile x.gd; lastwords next I will ask; stop [human] need art; sleep 30
 ' > "$SCEN/A"
   cap_on; lanes_bg; wait_for 'is_held A' 60; cap_off
-  assert_contains "$(last_lanes_dir)/stories/A" "^held stop: need art until " "the feature Stop: holds"
+  assert_contains "$(last_lanes_dir)/stories/A" "^held stop: \[human\] need art until " "the feature Stop: holds"
   _nf="$(grep -l '^scope: note$' "$(last_lanes_dir)"/inbox/A/[0-9]*.msg 2>/dev/null | head -n 1)"
   assert_contains "${_nf:-/dev/null}" "^task: T2$" "a runner note for T2 is pending"
   assert_contains "${_nf:-/dev/null}" "uncommitted: .*x\.gd.*; last words: next I will ask" "with the uncommitted file and the last words"
@@ -4376,7 +4933,7 @@ mkwt; lastwords LW3; sleep 30
 inbox
 ' > "$SCEN/A"
   cap_on; run_lanes start "$MFP"; cap_off
-  assert_eq "noprog|timed out" "$(ucol 2 7)|$(ucol 3 7)" "unit 2 no progress, unit 3 killed"
+  assert_eq "partial|timed out" "$(ucol 2 7)|$(ucol 3 7)" "unit 2 partial (a new checkpoint, #114), unit 3 killed"
   assert_contains "$CALLS/4.inbox" "last words: LW3" "unit 3 wrote no checkpoint: its note has its last words"
 }
 
@@ -4527,7 +5084,7 @@ test_lanes_adopt_seeded_runs_rest() {
 test_lanes_adopt_round_trip() {
   adopt_lanes_fixture art
   lholds_on 120
-  printf 'auto\nstop broke\n' > "$SCEN/S1"
+  printf 'auto\nstop [human] broke\n' > "$SCEN/S1"
   lanes_bg
   wait_for 'is_held S1' 60
   lverb stop
@@ -4538,7 +5095,7 @@ test_lanes_adopt_round_trip() {
     *) _pass_msg="" ;;
   esac
   assert_eq ok "$_pass_msg" "the first run did T4 and started T5 ($(story_rows S1))"
-  assert_contains "$(last_lanes_dir)/stories/S1" "was held: stop: broke" "the held story's record"
+  assert_contains "$(last_lanes_dir)/stories/S1" "was held: stop: \[human\] broke" "the held story's record"
   # An operator resolves the Stop in the worktree, then syncs.
   ( cd "$AW" && git commit -qam "ledger: stop" ) >/dev/null 2>&1
   _art_s=0; ( cd "$AW" && STUDIO_STORY= sh "$ADOPT_BIN" sync S1 ) > "$TMP/art.out" 2> "$TMP/art.err" || _art_s=$?
@@ -4969,10 +5526,10 @@ test_lanes_status_run_not_live() {
 }
 test_lanes_manifest_refuses_live_single() {
   lanes_fixture msingle integration A:-
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T21:00:00Z\n' "$_d" "$P/.studio/reports/overnight-20261004-210000" > "$P/.studio/overnight.lock"
   run_lanes start "$MFP"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$LS_STATUS" "a manifest start refuses while a single-plan run is live (AC5)"
   assert_contains "$LS_ERR" "a run is live" "names it"
 }
@@ -4983,9 +5540,9 @@ test_lanes_lock_race_single_vs_manifest() {
   bg_lanes m "$P" start "$MFP"; unset STUDIO_OVERNIGHT_LOCK_HOOK
   sleep 0.5
   # The single-plan start passed its preflight before the manifest run locked; the re-check catches it.
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T21:00:00Z\n' "$_d" "$P/.studio/reports/overnight-20261004-210000" > "$P/.studio/overnight.lock"
-  bg_wait m; kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  bg_wait m; end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$BG_STATUS" "the manifest start that re-checks after a single-plan lock appears loses"
   assert_missing "$P/.studio/runs/demo/lock" "the loser leaves no lock"
   assert_eq "" "$(ls -d "$P"/.studio/reports/overnight-demo-* 2>/dev/null)" "and no run dir"
@@ -4993,20 +5550,23 @@ test_lanes_lock_race_single_vs_manifest() {
 test_lanes_reg_write_keeps_live_sibling() {
   lanes_fixture reg integration A:-
   mkdir -p "$HOME/.claude-gamedev/runs"
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'root=%s\nstart=%s\nrun=/x/overnight-sib\npid=%s\n' "$P" "$P" "$_d" > "$HOME/.claude-gamedev/runs/overnight-sib-$_d"
   printf 'root=%s\nstart=%s\nrun=/x/overnight-dead\npid=999999\n' "$P" "$P" > "$HOME/.claude-gamedev/runs/overnight-dead-999999"
   run_lanes start "$MFP"
   assert_file "$HOME/.claude-gamedev/runs/overnight-sib-$_d" "a live sibling's entry is kept (AC6)"
   assert_missing "$HOME/.claude-gamedev/runs/overnight-dead-999999" "a dead one is dropped"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$HOME"/.claude-gamedev/runs/overnight-sib-*
+  end_dummy "$_d"; rm -f "$HOME"/.claude-gamedev/runs/overnight-sib-*
 }
 test_lanes_detach_with_other_run_live() {
   lanes_fixture det integration A:-
   lanes_add_run alpha integration S1:-
   printf 'hang\n' > "$SCEN/S1"; bg_lanes alpha "$RW" start "$RMF"
-  _i=0; while [ ! -f "$P/.studio/runs/alpha/lock" ] && [ "$_i" -lt 600 ]; do sleep 0.1; _i=$((_i + 1)); done
+  # A hang guard, not a speed bound: under load alpha's lock (with its pid line) can take
+  # longer than a minute to appear, and an empty pid failed three later assertions.
+  wait_for "grep -q '^pid=[0-9]' '$P/.studio/runs/alpha/lock' 2>/dev/null" 180
   _ap="$(sed -n 's/^pid=//p' "$P/.studio/runs/alpha/lock")"
+  assert_eq 1 "$([ -n "$_ap" ] && echo 1 || echo 0)" "alpha's lock names its runner"
   printf 'hang\n' > "$SCEN/A"
   run_lanes start --detach "$MFP"
   assert_eq 0 "$LS_STATUS" "detach succeeds with another run live (waits on its own lock and status --run)"
@@ -5071,10 +5631,10 @@ test_lanes_reap_resume_line_run_worktree() {
 test_lanes_old_lock_counts_live() {
   lanes_fixture oldlive integration A:-
   _od="$P/.studio/reports/overnight-old-20261003-210000"; mkdir -p "$_od"; printf '# Run: old\n' > "$_od/manifest.md"
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-03T21:00:00Z\n' "$_d" "$_od" > "$P/.studio/overnight.lock"
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/out" 2>&1; _st=$?
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 0 "$_st" "an old-style manifest run on overnight.lock is live (AC31)"
 }
 test_lanes_old_lock_reaped_by_start() {
@@ -5122,14 +5682,14 @@ test_lanes_preflight_refuses_live_old_style_run() {
   _od="$P/.studio/reports/overnight-old-20261003-210000"; mkdir -p "$_od"
   printf '# Run: old\n\nMode: integration\nTarget: integration/old\n' > "$_od/manifest.md"
   printf 'A\tA-b\tA\t-\t-\t\n' > "$_od/rows.tsv"
-  sh -c 'sleep 60; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-03T21:00:00Z\nstart=%s\n' "$_d" "$_od" "$P" > "$P/.studio/overnight.lock"
   run_lanes start --dry-run "$MFP"
   _st="$LS_STATUS"; _er="$TMP/pfold1.err"; cp "$LS_ERR" "$_er"
   sed 's/^# Run: demo/# Run: old/' "$P/$MFP" > "$P/docs/runs/os.md"
   run_lanes start --dry-run docs/runs/os.md
   _st2="$LS_STATUS"; _er2="$LS_ERR"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$_st" "a story shared with a live old-style run refuses (AC8, AC31)"
   assert_contains "$_er" "story A is used by live run old ($_od, pid $_d)" "names the old-style run"
   assert_eq 2 "$_st2" "a slug shared with a live old-style run refuses"
@@ -5140,7 +5700,7 @@ test_lanes_preflight_refuses_live_old_style_run() {
 # in the re-check, and still name the other run (#39 final review, known #2).
 test_lanes_conflicts_lock_without_start() {
   _cs_p="$TMP/cs"; mkdir -p "$_cs_p/.studio/runs/demo" "$_cs_p/.studio/runs/alpha"
-  sh -c 'sleep 60; :' studio-overnight >/dev/null 2>&1 & _cs_d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _cs_d=$!
   for _cs_s in demo alpha; do
     _cs_r="$_cs_p/.studio/reports/overnight-$_cs_s-20261004-210000"; mkdir -p "$_cs_r"
     printf '# Run: %s\n\nMode: integration\nTarget: integration/%s\n' "$_cs_s" "$_cs_s" > "$_cs_r/manifest.md"
@@ -5156,7 +5716,7 @@ test_lanes_conflicts_lock_without_start() {
     printf 'recheck:\n'; mf_conflicts 1
     printf 'S9\tS9-b\tS9\t-\t-\t\n' >> "$MF_ROWS"; printf 'other:\n'; mf_conflicts 1
   ) 2>&1)"
-  kill "$_cs_d"; wait "$_cs_d" 2>/dev/null
+  end_dummy "$_cs_d"
   assert_eq "recheck:
 other:
 story S9 is used by live run alpha ($_cs_p/.studio/reports/overnight-alpha-20261004-210000, pid $_cs_d) — stop it ('$BIN/studio-overnight' stop --run alpha) or pick another id
@@ -5628,7 +6188,7 @@ test_lanes_slot_wait_not_in_session_minutes() {
   STUDIO_OVERNIGHT_SESSION_SECONDS=5; export STUDIO_OVERNIGHT_SESSION_SECONDS
   run_lanes start "$MFP"
   unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_SLOT_POLL_SECONDS
-  kill "$_hold" 2>/dev/null; wait "$_hold" 2>/dev/null
+  end_dummy "$_hold"
   R="$(last_lanes_dir)"
   assert_eq 0 "$LS_STATUS" "B lands after its wait"
   assert_contains "$R/events.jsonl" '"event":"session_wait".*"story":"B"' "B waited for the slot"
@@ -5927,11 +6487,16 @@ test_stub_waitexist_and_run_token() {
   assert_eq 1 "$([ $(( $(date +%s) - _sw_t0 )) -lt 5 ] && echo 1 || echo 0)" "waitexist on an existing empty file returns at once"
   assert_missing "$_sw/calls/wait.timeout" "an existing empty file is no timeout"
   printf 'waitexist @RUN@/gone; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/gone" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "a missing path hits its ceiling and is recorded, @RUN@ expanded"
+  # STUB_WAIT_TICKS stays an alias (ticks / 10, rounded up, in seconds) while no STUB_WAIT_SECONDS is set.
+  printf 'waitexist @RUN@/gone2; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
+  ( cd "$_sw" && STUB_WAIT_TICKS=5 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+      sh "$FAKE/claude" -p go ) > /dev/null 2>&1
+  assert_eq "$_sw/run/gone2" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "the STUB_WAIT_TICKS alias still sets the ceiling"
   printf 'waitfor @RUN@/x; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/x" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "waitfor still needs a non-empty file; an empty one is recorded at its ceiling"
   printf 'noop; waitafter @RUN@/y\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"; echo done > "$_sw/run/y"
@@ -5939,7 +6504,7 @@ test_stub_waitexist_and_run_token() {
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_missing "$_sw/calls/wait.timeout" "waitafter on a non-empty file (@RUN@ expanded) is no timeout"
   rm -f "$_sw/run/y"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/y" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "waitafter on a missing file hits its ceiling and is recorded, @RUN@ expanded"
 }
@@ -5998,6 +6563,48 @@ test_lanes_fixture_copy_equals_build() {
   assert_eq '{"b":2}' "$(cat "$TMP/eqX/.studio/config.json")" "a second fixture of the same name carries the new config"
   assert_missing "$TMP/eqX/eqX" "and does not nest the copy inside the old project"
 }
+# #64 item 9: lf_key is the key lanes_fixture builds its template under (anti-vacuous: the
+# template it names is the one the fixture built).
+test_lanes_fixture_lf_key_names_template() {
+  _lk_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=1
+  LANES_CONFIG='{"lk": 1}'; export LANES_CONFIG; _lk="$(lf_key integration A:-)"
+  lanes_fixture lk1 integration A:-
+  LANES_FIXTURE_TEMPLATES="$_lk_save"
+  assert_file "$TMP/tpl/l-$_lk/ok" "lf_key names the template lanes_fixture built"
+  assert_eq 1 "$(ls -d "$TMP"/tpl/l-* | xargs -n1 basename | grep -cx "l-$_lk")" "one template dir for the key"
+}
+# #64 item 8: the same name and tuple twice (templates on) is a fresh copy: nothing left
+# by the first one's run survives, in the project or in its bare origin.
+test_lanes_fixture_same_name_twice() {
+  _sn_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=1
+  LANES_CONFIG='{"sn": 1}'; export LANES_CONFIG; lanes_fixture sn integration A:-
+  _sn_tip="$(git -C "$P" rev-parse origin/run/demo)"
+  : > "$P/stray.txt"
+  ( cd "$P" && git switch -q run/demo && git commit -q --allow-empty -m moved && git push -q origin run/demo \
+      && git push -q origin HEAD:refs/heads/x ) >/dev/null 2>&1
+  assert_eq 1 "$(git -C "$TMP/sn.git" for-each-ref refs/heads/x | grep -c .)" "the branch reached origin (the check below is not vacuous)"
+  LANES_CONFIG='{"sn": 1}'; export LANES_CONFIG; lanes_fixture sn integration A:-
+  LANES_FIXTURE_TEMPLATES="$_sn_save"
+  assert_missing "$P/stray.txt" "the first copy's stray file is gone"
+  assert_missing "$P/sn" "the copy is not nested in the old project"
+  assert_eq "" "$(git -C "$TMP/sn.git" for-each-ref refs/heads/x)" "the first copy's pushed branch is gone from origin"
+  assert_eq "$_sn_tip" "$(git -C "$TMP/sn.git" rev-parse run/demo)" "origin's run/demo is the template's again"
+  assert_eq "" "$(git -C "$P" status --porcelain)" "a clean tree"
+  _sn_k="$(LANES_CONFIG='{"sn": 1}' lf_key integration A:-)"
+  assert_eq 1 "$(ls -d "$TMP"/tpl/l-* | xargs -n1 basename | grep -cx "l-$_sn_k")" "one template for the tuple"
+}
+# #64 item 8: with templates off, a reused name gets a fresh bare origin.
+test_lanes_fixture_bare_origin_fresh() {
+  _bo_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=0
+  lanes_fixture bo integration A:-
+  ( cd "$P" && git push -q origin HEAD:refs/heads/x ) >/dev/null 2>&1
+  assert_eq 1 "$(git -C "$TMP/bo.git" for-each-ref refs/heads/x | grep -c .)" "the branch reached origin (the check below is not vacuous)"
+  lanes_fixture bo integration A:-
+  LANES_FIXTURE_TEMPLATES="$_bo_save"
+  assert_eq "" "$(git -C "$TMP/bo.git" for-each-ref refs/heads/x)" "the second fixture's origin is fresh"
+  assert_eq "$TMP/bo.git" "$(git -C "$P" remote get-url origin)" "the project's origin is its own bare repo"
+  assert_eq "" "$(git -C "$P" status --porcelain)" "a clean tree"
+}
 test_fixture_template_failed_build_not_reused() {
   mkdir -p "$TMP/fbbin"; _fb_real="$(command -v git)"
   cat > "$TMP/fbbin/git" <<'FAKEGIT'
@@ -6012,10 +6619,9 @@ FAKEGIT
   FB_COUNT="$TMP/fb.count"; FB_REAL="$_fb_real"; export FB_COUNT FB_REAL
   PATH="$TMP/fbbin:$PATH"
   _fb_cfg='{"fb": 1}'   # a tuple no other test builds, so its template is built here
-  # lanes_fixture's key: date, mode, rows, CONFIG, CELLS, PROGRESS, MAIN_MOVES, TASKS, MAIN_PRE, its sum, stub path.
-  _fb_key="$(printf '%s|' "$(date +%Y-%m-%d)" integration A:- "$_fb_cfg" "" "" "" "" "" "" "$FAKE" | cksum | tr ' ' -)"
-  _fb_before="$TESTS_FAILED"
   LANES_CONFIG="$_fb_cfg"; export LANES_CONFIG
+  _fb_key="$(lf_key integration A:-)"
+  _fb_before="$TESTS_FAILED"
   lanes_fixture fb1 integration A:- > "$TMP/fb1.out"
   PATH="$_fb_path"; unset FB_COUNT FB_REAL
   assert_contains "$TMP/fb1.out" "lanes_fixture fb1: setup failed" "a failed build is reported"
@@ -6042,6 +6648,8 @@ FAKEGIT
 # exclusive-scan: test_lanes_land_lock_reclaim out (d) the second story finishes on a release file set once the dead holder's lock exists, an event; the one-second value is a poll interval
 # exclusive-scan: test_lanes_direct_merge_timeout_after_merge_lands in (d) a spec seed: the hung merge must outlast a session limit of a few seconds
 # exclusive-scan: test_lanes_direct_merge_timeout_term_ignored in (d) a spec seed: the TERM-ignoring merge must be cut by a session limit of a few seconds plus a short grace
+# exclusive-scan: test_lanes_merge_wait_watchdog_reparent out (d) the 1 s poll is a seam, not a window: event waits on the merge pid, the wpid and the watchdog exit, each with a minute ceiling
+# exclusive-scan: test_lanes_orphan_watchdog_kill_drops_pid_files out (d) the 2 s grace and 15 s cap only have to arrive; every wait is an event wait with a ceiling, and a late lane kill still ends with both files gone
 # exclusive-scan: test_lanes_report_on_lane_crash out (d) the grace value is no window: the test kills the lane and its session itself, then waits on the runner with a ceiling of a minute
 # exclusive-scan: test_lanes_detach_child_exit_fast_under_long_cap out (a) the 60 s bound only tells the child's exit from the 300 s cap: the child exits at once, the window ends on the next 0.2 s poll, and the foreground checks take seconds even under load
 # exclusive-scan: test_lanes_detach_poll_rejects_bad_value out (d) a false hit: the flagged value is the one the runner refuses at start, before any clock runs
@@ -6071,10 +6679,11 @@ FAKEGIT
 # exclusive-scan: test_lanes_end_sessions_spaced_path in (a) a spec seed: the ended sessions are awaited with a one-second ceiling
 # exclusive-scan: test_lanes_stalled_outcome in (d) each unit's stub must emit its open call inside the 3 s idle window, or the stall names -
 # exclusive-scan: test_lanes_sync_repair_stops in (d) its stall case's stub must emit inside a 3 s idle window; its hang case only has to outlast a 10 s session; it is also in the real-clock list
+# exclusive-scan: test_lanes_stop_repair_stalled_holds in (d) the debug-repair stub must emit its open call inside the 3 s idle window, and the task units before it must not stall
 # exclusive-scan: test_lanes_unit_caps out (static) reads the caps each unit's stub recorded from its environment; no clock
 # exclusive-scan: test_lanes_runner_gates_uncapped out (static) reads the final gate's environment; no clock
 # exclusive-scan: test_lanes_gate_cap_warning out (static) dry runs against canned gate.times; no clock
-TESTS_EXCLUSIVE="test_lanes_slot_wait_not_in_session_minutes test_lanes_direct_merge_timeout \
+TESTS_EXCLUSIVE="test_lanes_stop_repair_stalled_holds test_lanes_slot_wait_not_in_session_minutes test_lanes_direct_merge_timeout \
   test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored \
   test_lanes_sigint test_lanes_end_sessions_spaced_path test_lanes_lock_race_single_vs_manifest \
   test_lanes_recheck_race_one_wins test_lanes_heartbeat test_lanes_setup_preflight_refuses_linked_only \
@@ -6085,7 +6694,7 @@ TESTS_EXCLUSIVE="test_lanes_slot_wait_not_in_session_minutes test_lanes_direct_m
   test_lanes_stalled_outcome test_lanes_sync_repair_stops"
 TESTS_FINAL="test_lanes_no_orphans"
 # Real-clock: timing-behaviour tests (rule 2) and the carriers of each production-value knob (R7).
-TESTS_REAL_CLOCK="test_lanes_sync_repair_stops test_lanes_timed_out_outcome \
+TESTS_REAL_CLOCK="test_lanes_stop_repair_timed_out_holds test_lanes_sync_repair_stops test_lanes_timed_out_outcome \
   test_lanes_slot_cap_two_across_runs test_lanes_gate_never_overlaps \
   test_lanes_left_gate_reaped test_lanes_land_conflict_one_repair \
   test_lanes_detach_timeout_lock_held_points_at_status test_lanes_wait_deps_default_poll \
@@ -6103,7 +6712,7 @@ before_each() {
          STUDIO_OVERNIGHT_DETACH_POLL_SECONDS STUDIO_OVERNIGHT_POLL_SECONDS
 }
 
-run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_linked_only test_lanes_setup_preflight_pass_launches \
+run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_template test_lanes_fixture_same_name_twice test_lanes_fixture_bare_origin_fresh test_lanes_setup_preflight_refuses_linked_only test_lanes_setup_preflight_pass_launches \
   test_lanes_setup_preflight_unset_silent test_lanes_setup_preflight_dry_run_skips \
   test_lanes_setup_preflight_interrupt_cleans test_lanes_setup_preflight_sweeps_stale \
   test_lanes_setup_preflight_bad_config test_lanes_setup_preflight_timeout \
@@ -6119,7 +6728,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_two_independent_to_landed test_lanes_max_lanes_one_serializes test_lanes_models_and_env \
   test_lanes_story_stop_isolated test_lanes_budget test_lanes_budget_sums_all_lanes test_lanes_overhead \
   test_lanes_docs_revision test_lanes_waiting_chain_starts_after_deps test_lanes_skip_on_stopped_dep \
-  test_lanes_lane_kill9 test_lanes_end_sessions_spaced_path test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
+  test_lanes_lane_kill9 test_lanes_watchdog_writes_own_wpid test_lanes_end_sessions_spaced_path test_lanes_end_sessions_reused_wpid test_lanes_end_sessions_stale_pids test_lanes_orphan_watchdog_kill_drops_pid_files test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
   test_lanes_land_clean_integration test_lanes_land_clean_direct test_lanes_land_conflict_one_repair \
   test_lanes_land_second_conflict_stops test_lanes_land_repair_no_progress test_lanes_direct_refused_then_repaired test_lanes_direct_merged_never_repairs test_lanes_direct_merge_timeout test_lanes_direct_merge_runs_in_story_checkout test_lanes_direct_merge_program_changed_by_story test_lanes_land_program_resolution \
   test_lanes_land_once_explicit_branch test_lanes_land_idempotent \
@@ -6137,7 +6746,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_final_base_resume_unchanged_is_done test_lanes_final_base_changed_on_resume_refused test_lanes_final_base_changed_after_close_proceeds \
   test_lanes_final_skipped_on_stop_or_nothing_landed test_lanes_final_stop_before_setup test_lanes_final_gate_default test_lanes_direct_progress_landing \
   test_lanes_final_dirty_unit_is_red test_lanes_final_unit_stop_pointer_invisible test_lanes_final_budget test_lanes_final_conflict_then_red test_lanes_final_gate_interrupted_not_recorded \
-  test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored \
+  test_lanes_direct_merge_timeout_after_merge_lands test_lanes_direct_merge_timeout_term_ignored test_lanes_merge_wait_watchdog_reparent \
   test_lanes_status_dead_old_lock_not_masking test_lanes_status_per_story test_lanes_report_every_ending test_lanes_report_cost_estimate test_lanes_report_on_lane_crash \
   test_lanes_done_marker test_lanes_settle_keeps_open test_lanes_settle_start_and_check test_lanes_status_reaps_dead_runner test_lanes_reap_names_final_pr \
   test_lanes_detach_strips_env test_lanes_detach_shows_push_warning test_lanes_push_check_target_workflows test_lanes_detach_refusal_in_foreground test_lanes_detach_child_refusal_surfaces \
@@ -6152,7 +6761,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_preflight_direct_gate_warn test_lanes_direct_gate_red_repairs \
   test_lanes_gate_room_warning test_lanes_gate_times_non_integer test_lanes_check_truth_region test_lanes_gate_log_from_stop test_lanes_story_listed_events test_lanes_unit_env_run_dir \
   test_lanes_held_dependents_wait test_lanes_resume_after_gate_red_runs_gate_repair test_lanes_resume_gate_repairs_counted \
-  test_lanes_resume_not_gate_red_no_repair_unit test_lanes_gate_repair_noprog_holds test_lanes_resume_after_gate_repair_out_of_time test_lanes_permission_route_note test_lanes_landing_never_holds \
+  test_lanes_resume_not_gate_red_no_repair_unit test_lanes_gate_repair_noprog_holds test_lanes_gate_repair_orphan_holds test_lanes_resume_after_gate_repair_out_of_time test_lanes_permission_route_note test_lanes_landing_never_holds \
   test_lanes_stop_queued_story test_lanes_stop_running_story test_lanes_stop_waiting_story \
   test_lanes_hold_waiting_story_holds_at_start test_lanes_hold_running_then_resume test_lanes_run_stop_held_was_held \
   test_lanes_push_rejected_first_unit_holds test_lanes_origin_check_localcommit_holds \
@@ -6161,7 +6770,16 @@ run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_l
   test_lanes_stop_at_done_never_lands test_lanes_stop_held_by_operator test_lanes_stop_pending_never_holds \
   test_lanes_gate_repair_own_stop_holds test_lanes_directive_cap_holds test_lanes_hold_during_last_unit_lands_and_clears \
   test_lanes_checkpoint_reaches_retry test_lanes_commit_then_killed_is_partial test_lanes_bound_holds_with_checkpoint \
-  test_lanes_bound_resume_one_more test_lanes_partial_counts_toward_bound test_lanes_partly_pushed_is_partial test_lanes_uncapped_early_end_is_noprog \
+  test_lanes_bound_resume_one_more test_lanes_partial_counts_toward_bound test_lanes_partly_pushed_is_partial test_lanes_uncapped_commit_is_partial \
+  test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_partial_successor_gets_checkpoint \
+  test_lanes_stop_repairs_zero_today test_lanes_stop_repairable_table \
+  test_lanes_stop_repair_then_lands test_lanes_stop_repair_rerun_gets_note test_lanes_stop_repair_direct_mode \
+  test_lanes_stop_repair_denied_still_holds test_lanes_stop_repair_failed_keeps_note test_lanes_stop_repair_failed_one_note test_lanes_stop_repair_after_task_done_holds test_lanes_stop_repair_two_stops_human_decides test_lanes_stop_repair_human_category_holds \
+  test_lanes_stop_repair_fixed_text_holds test_lanes_stop_repair_never_chains test_lanes_stop_repair_non_task_unit \
+  test_lanes_stop_repair_skips_denied_unit test_lanes_stop_repair_plan_stage_holds test_lanes_stop_repair_then_gate_red \
+  test_lanes_stop_repair_gate_repair_stop_holds test_lanes_stop_repair_no_progress_holds test_lanes_stop_repair_timed_out_holds \
+  test_lanes_stop_repair_stalled_holds test_lanes_stop_repair_cap_across_resume test_lanes_stop_repair_budget \
+  test_lanes_finish_push_each_time_stops test_lanes_final_review_partial_bound \
   test_lanes_fallback_note_without_checkpoint test_lanes_stop_capped_holds_with_note test_lanes_checkpoint_judged_in_own_checkout \
   test_lanes_next_adopted_planned test_lanes_context_preflight test_lanes_check_unit_first test_lanes_adopt_sync_fail_holds test_lanes_setup_fail_holds test_lanes_setup_fail_final_red test_lanes_setup_silent_fail_final_red test_lanes_setup_fail_path_specials test_lanes_direct_setup_fail_note test_lanes_setup_gets_start_dir test_lanes_run_config_reaches_every_worktree test_lanes_final_repair_sees_run_config test_lanes_setup_preflight_requires_a_run test_lanes_gate_command_final test_lanes_gate_command_finish_red_repair test_lanes_report_adopted_lines test_lanes_adopt_seeded_runs_rest test_lanes_adopt_round_trip \
   test_lanes_per_run_lock_paths test_lanes_excludes_before_lock test_lanes_two_runs_each_own_lock \

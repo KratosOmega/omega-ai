@@ -374,6 +374,8 @@ test_install_selftest_sees_the_project_root() {
   reset
   mkdir -p "$TMP/accproj/.studio"
   chmod 000 "$TMP/accproj/.studio"
+  # A wait no load outruns (#32): the self-test, not the clock, ends each install.
+  OMEGA_MULTICA_SELFTEST_WAIT=30; export OMEGA_MULTICA_SELFTEST_WAIT
   inst --agent gd --project "$TMP/accproj"
   chmod 755 "$TMP/accproj/.studio"
   assert_eq 1 "$RC" "a project whose run state cannot be read fails the install (roots empty)"
@@ -381,7 +383,8 @@ test_install_selftest_sees_the_project_root() {
   assert_contains "$TMP/err" 'Files and Folders' "stderr has the System Settings pane"
   assert_contains "$BASE/config" "^selftest_roots=$TMP/accproj\$" "the project is in the config as a self-test root"
   inst
-  assert_eq 0 "$RC" "a re-run without --project keeps the root and now passes"
+  OMEGA_MULTICA_SELFTEST_WAIT=10; export OMEGA_MULTICA_SELFTEST_WAIT
+  assert_eq 0 "$RC" "a re-run without --project keeps the root and now passes (stderr: $(cat "$TMP/err"))"
   assert_contains "$BASE/config" "^selftest_roots=$TMP/accproj\$" "the root is carried over"
   assert_contains "$BASE/selftest.json" "accproj" "the self-test checked it"
 }

@@ -724,6 +724,18 @@ test_adopt_incident_seed_tier1() {
   assert_not_contains "$TMP/ad.err" "note:" "and prints no note"
 }
 
+# #64 item 4: the temp dir is made under TMPDIR, and a failed mktemp stops before any write.
+test_adopt_mktemp_fails_closed() {
+  incident_repo mtf
+  _h0="$(git -C "$W" rev-parse HEAD)"; _s0="$(git -C "$W" status --porcelain)"
+  _st=0; ( cd "$W" && TMPDIR="$TMP/no-such-dir" sh "$ADOPT" seed S1 ) > "$TMP/mtf.out" 2> "$TMP/mtf.err" || _st=$?
+  assert_eq 2 "$_st" "a TMPDIR that does not exist: exit 2"
+  assert_contains "$TMP/mtf.err" "studio-adopt: cannot create a temp dir under $TMP/no-such-dir" "names the dir"
+  assert_missing "$TMP/no-such-dir" "creates nothing there"
+  assert_eq "$_h0" "$(git -C "$W" rev-parse HEAD)" "no commit"
+  assert_eq "$_s0" "$(git -C "$W" status --porcelain)" "no write in the worktree"
+}
+
 test_adopt_incident_tier2_two_refuse() {
   incident_repo it22 noptr
   _r2="$TMP/it22-run-kan2"
@@ -856,6 +868,15 @@ test_adopt_live_run_check_per_run_lock() {
   live_done
 }
 
+# #69 S5: a story in its debug-repair unit is live too.
+test_adopt_refuses_story_in_debug_repair() {
+  sync_repo dr
+  per_run_lock debug-repair; adopt "$W" sync S1
+  assert_eq 1 "$AD_STATUS" "debug-repair: exit 1"
+  assert_eq "story S1 is in a live run — /hold it or wait for it to end" "$(cat "$TMP/ad.err")" "message"
+  live_done
+}
+
 test_adopt_part_done_ignores_sync() {
   adopt_repo ps 6 3
   wt_commit "wip a" wa.txt; _wa="$(git -C "$W" rev-parse HEAD)"
@@ -875,7 +896,7 @@ live_lock() {
   DUMMY=$!
   printf 'pid=%s\nrun=%s\nstarted=x\n' "$DUMMY" "$TMP/run1" > "$P/.studio/overnight.lock"
 }
-live_done() { pkill -P "$DUMMY" 2>/dev/null; kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null; return 0; }
+live_done() { end_dummy "$DUMMY"; }
 
 test_sync_live_run_refusal() {
   sync_repo lr
@@ -1082,7 +1103,7 @@ test_sync_no_adopted_line_names_ledger() {
   assert_not_contains "$TMP/ad.err" "an adopted line for S1 is in" "no hint when only the start checkout has the line"
 }
 
-run_tests test_adopt_incident_main_on_main_refuses test_adopt_incident_main_own_run_not_another test_adopt_incident_tier2_no_tmpd test_adopt_inspect_reads_plan_from_run_worktree test_adopt_incident_adopted_line_in_main_ledger test_sync_no_adopted_line_names_ledger test_adopt_start_checkout_spaced_path test_adopt_seed_reads_ledger_from_run_worktree test_adopt_seed_start_dir_wins test_adopt_incident_seed_tier2 test_adopt_incident_seed_tier1 test_adopt_incident_tier2_two_refuse test_adopt_incident_no_run_worktree_refuses test_adopt_run_target_from_start_checkout test_adopt_start_checkout_from_run_worktree test_adopt_start_checkout_two_listings_refuse test_adopt_start_checkout_none_falls_back test_adopt_live_run_check_per_run_lock test_adopt_part_done_ignores_sync test_adopt_seed_short_sha_line_same_range test_sync_short_sha_truth_line test_sync_view_collision_counter test_sync_view_write_failure_commits_nothing test_sync_failed_commit_restores test_sync_bad_new_claim_is_plain_mismatch test_adopt_from_subdirectory test_sync_already_in_sync test_sync_accepts_claims test_sync_all_or_nothing test_sync_claim_end_differs \
+run_tests test_adopt_mktemp_fails_closed test_adopt_incident_main_on_main_refuses test_adopt_incident_main_own_run_not_another test_adopt_incident_tier2_no_tmpd test_adopt_inspect_reads_plan_from_run_worktree test_adopt_incident_adopted_line_in_main_ledger test_sync_no_adopted_line_names_ledger test_adopt_start_checkout_spaced_path test_adopt_seed_reads_ledger_from_run_worktree test_adopt_seed_start_dir_wins test_adopt_incident_seed_tier2 test_adopt_incident_seed_tier1 test_adopt_incident_tier2_two_refuse test_adopt_incident_no_run_worktree_refuses test_adopt_run_target_from_start_checkout test_adopt_start_checkout_from_run_worktree test_adopt_start_checkout_two_listings_refuse test_adopt_start_checkout_none_falls_back test_adopt_live_run_check_per_run_lock test_adopt_part_done_ignores_sync test_adopt_seed_short_sha_line_same_range test_sync_short_sha_truth_line test_sync_view_collision_counter test_sync_view_write_failure_commits_nothing test_sync_failed_commit_restores test_sync_bad_new_claim_is_plain_mismatch test_adopt_from_subdirectory test_sync_already_in_sync test_sync_accepts_claims test_sync_all_or_nothing test_sync_claim_end_differs test_adopt_refuses_story_in_debug_repair \
   test_sync_truth_mismatches test_sync_ambiguous_short_sha test_sync_rewrite_message test_sync_views_keep_other_lines \
   test_sync_carries_rulings_once test_sync_landed_note test_sync_live_run_refusal test_sync_own_unit_exempt \
   test_sync_diverged_and_behind test_sync_preconditions test_adopt_workspace_lookup_two_trees test_sync_push_failure_warns \

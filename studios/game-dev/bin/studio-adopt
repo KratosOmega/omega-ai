@@ -11,14 +11,14 @@
 #   studio-adopt --help
 #
 # Exit: 0 clean / in sync · 1 a mismatch or a refused precondition (one stderr
-# line naming it) · 2 usage
+# line naming it) · 2 usage, or no temp dir under TMPDIR
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
 unset LC_ALL; LC_COLLATE=C
 set -u
 
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SELF_DIR/overnight-runs.sh"
-TMPD="$(mktemp -d)"
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/studio-adopt.XXXXXX")" || { echo "studio-adopt: cannot create a temp dir under ${TMPDIR:-/tmp}" >&2; exit 2; }
 trap 'rm -rf "$TMPD"' EXIT
 TAB="$(printf '\t')"
 BRANCH=""; DEFAULT=""; TARGET=""; ID=""
@@ -43,7 +43,7 @@ Written against superpowers 6.4.1's SDD workspace format
       Example: studio-adopt sync S1
 
 Exit: 0 clean / in sync · 1 a mismatch or a refused precondition (one stderr
-line naming it) · 2 usage
+line naming it) · 2 usage, or no temp dir under TMPDIR
 EOF
 }
 
@@ -696,7 +696,7 @@ live_run_check() {
       awk -F'\t' -v id="$ID" '$1 == id { f = 1 } END { exit !f }' "$_lr_d/rows.tsv" || continue
     fi
     _lr_s="$(cat "$_lr_d/stories/$ID" 2>/dev/null || true)"
-    case "${_lr_s%% *}" in running|held|repair|gate-repair|sync-repair|landing) ;; *) continue ;; esac
+    case "${_lr_s%% *}" in running|held|repair|gate-repair|sync-repair|debug-repair|landing) ;; *) continue ;; esac
     if [ -n "$IN_RUN" ] && [ "$IN_STORY" = "$ID" ] && [ "$IN_RUN_DIR" = "$_lr_d" ]; then continue; fi
     echo "story $ID is in a live run — /hold it or wait for it to end" >&2
     return 1

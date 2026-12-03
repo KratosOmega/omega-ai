@@ -117,6 +117,9 @@ for act in "$@"; do
                   mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$!" ;;
     stalegate)    ( : ) & _sg=$!; wait "$_sg"
                   mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$_sg" ;;
+    # reusedgate: an entry whose pid is live but is no studio-gate (a reused pid).
+    reusedgate)   sleep 300 & echo "$!" > "$CALLS/reused.pid"
+                  mkdir -p "$root/.studio/gate.units/$STUDIO_UNIT_TAG" && : > "$root/.studio/gate.units/$STUDIO_UNIT_TAG/$!" ;;
     ignoreterm)   trap '' TERM ;;
     hang)         while :; do sleep 1; done ;;
     orphan)       printf '%s\n' 'Background tasks still running after 600s; terminating. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.' >&2 ;;
@@ -126,6 +129,9 @@ for act in "$@"; do
     "exit "*)     code="${act#exit }" ;;
     inbox)        printf '{"session_id":"s","hook_event_name":"SessionStart","source":"startup"}' \
                     | sh "$STUB_PLUGIN/hooks/operator-inbox.sh" > "$CALLS/$n.inbox" ;;
+    # subinbox: the operator-inbox hook as a subagent's tool call (#116).
+    subinbox)     printf '{"session_id":"s","agent_id":"a1","hook_event_name":"PostToolUse","tool_name":"Bash"}' \
+                    | sh "$STUB_PLUGIN/hooks/operator-inbox.sh" > "$CALLS/$n.subinbox" ;;
     "say "*)      sh "$STUB_RUNNER" say - -- "${act#say }" > /dev/null 2>&1 ;;
     # saytask T<n> TEXT: a task-scoped directive (say --task T<n>).
     "saytask "*)  _stk="${act#saytask }"; sh "$STUB_RUNNER" say - --task "${_stk%% *}" -- "${_stk#* }" > /dev/null 2>&1 ;;
@@ -344,7 +350,8 @@ test_overnight_help() {
            "STUDIO_OVERNIGHT_INBOX_WAIT — test hook" "events.jsonl" "next tool call" \
            "deny-rules \[--dir" "STUDIO_RUN_ORIGIN" \
            "STUDIO_GATE_MINUTES" "min(45, session_minutes/3)" "min(60, session_minutes/2)" \
-           "gate_cap_factor .*0-10" "STUDIO_GATE_CAP_FACTOR" "idle_minutes .*0-120" "STUDIO_OVERNIGHT_IDLE_SECONDS — test hook" "STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook"; do
+           "gate_cap_factor .*0-10" "STUDIO_GATE_CAP_FACTOR" "idle_minutes .*0-120" "STUDIO_OVERNIGHT_IDLE_SECONDS — test hook" "STUDIO_OVERNIGHT_IDLE_POLL_SECONDS — test hook" \
+           "STUDIO_OVERNIGHT_WD_HOOK — test hook" "STUDIO_OVERNIGHT_WPID_HOOK — test hook" "STUDIO_OVERNIGHT_WD_POLL_SECONDS — test hook"; do
     assert_contains "$TMP/help.txt" "$w" "help names $w"
   done
   assert_contains "$REPO_ROOT/docs/game-dev/overnight-events.md" "deny-rules" "the contract doc lists deny-rules"
@@ -726,12 +733,13 @@ test_single_plan_unit_lacks_suite_every() {
 }
 test_help_lists_new_keys() {
   sh "$RUNNER" --help > "$TMP/help2.txt" 2>&1
-  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "gate_covers_tests  *false  *true|false" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
+  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "max_units_per_task  *6  *1-20" "gate_covers_tests  *false  *true|false" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
     assert_contains "$TMP/help2.txt" "$w" "help lists $w"
   done
   # node_workers and node_dir are top-level keys (AC15): under the top-level note, not the overnight block.
   sed -n '/^Config: /,/^A value present but out of range/p' "$TMP/help2.txt" > "$TMP/help-ov.txt"
-  sed -n '/^Top level of config.json/,/^Deny rules/p' "$TMP/help2.txt" > "$TMP/help-top.txt"
+  # #109: the range's end line, `Deny rules: <absolute path>`, is not config help; its width is the checkout's path.
+  sed -n '/^Top level of config.json/,/^Deny rules/p' "$TMP/help2.txt" | grep -v '^Deny rules:' > "$TMP/help-top.txt"
   assert_not_contains "$TMP/help-ov.txt" "node_workers" "node_workers is not in the overnight block"
   assert_not_contains "$TMP/help-ov.txt" "node_dir" "node_dir is not in the overnight block"
   assert_contains "$TMP/help-top.txt" "node_workers  *auto  *auto|1-32" "node_workers is in the top-level block"
@@ -1000,7 +1008,8 @@ test_overnight_preflight_all_failures() {
 
 test_overnight_config_refusals() {
   for bad in '"session_usd": 0' '"session_usd": 201' '"run_usd": 5001' '"session_minutes": 9' \
-             '"session_minutes": 1.5' '"run_usd": 0.5' '"retries": 4' '"retries": "two"' '"kill_grace_seconds": 4' '"gate_repairs": 4'; do
+             '"session_minutes": 1.5' '"run_usd": 0.5' '"retries": 4' '"retries": "two"' '"kill_grace_seconds": 4' '"gate_repairs": 4' \
+             '"max_units_per_task": 0' '"max_units_per_task": 21'; do
     key="$(printf '%s' "$bad" | sed 's/^"\([a-z_]*\)".*/\1/')"
     fixture cfg "{ \"overnight\": { $bad } }"
     refuse_case "config $bad" "$key"
@@ -1009,6 +1018,22 @@ test_overnight_config_refusals() {
   run_start --dry-run
   assert_eq 0 "$RS_STATUS" "in-range config passes, decimals allowed for USD"
   assert_contains "$RS_OUT" "'--max-budget-usd' '2.5'" "session_usd is read from config"
+}
+
+# #69 S5: stop_repairs, default 1, range 0-3, and its help line.
+test_overnight_stop_repairs_config() {
+  for bad in '"stop_repairs": 4' '"stop_repairs": "x"'; do
+    fixture srcfg "{ \"overnight\": { $bad } }"
+    refuse_case "config $bad" "stop_repairs"
+  done
+  for ok in 0 3; do
+    fixture srok "{ \"overnight\": { \"stop_repairs\": $ok } }"
+    run_start --dry-run
+    assert_eq 0 "$RS_STATUS" "stop_repairs $ok passes"
+  done
+  sh "$RUNNER" --help > "$TMP/help-sr.txt" 2>&1
+  assert_contains "$TMP/help-sr.txt" "stop_repairs  *1  *0-3" "help lists stop_repairs"
+  assert_contains "$TMP/help-sr.txt" "names no human-owned category" "and says which stops it repairs"
 }
 
 test_overnight_deny_file_required() {
@@ -1034,7 +1059,7 @@ test_overnight_lock() {
   assert_eq 1 "$(grep -c . "$RS_ERR")" "live lock: one line"
   assert_eq 0 "$(calls)" "live lock: no session"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY\$" "live lock: the lock still holds the live pid"
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   # A stale lock: the pid is dead. The run proceeds with a warning
   # (one no-progress-free session: it ships).
   scenario "stage execute; ledger shipped https://x/pull/1; stage idle; task -"
@@ -1060,7 +1085,7 @@ test_overnight_reclaim_race() {
   export STUDIO_OVERNIGHT_RACE_HOOK
   run_start
   unset STUDIO_OVERNIGHT_RACE_HOOK
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   assert_eq 2 "$RS_STATUS" "a lock retaken mid-reclaim exits 2"
   assert_contains "$RS_ERR" "lock taken by another start" "the loser says so"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY$" "the other start's lock is not removed"
@@ -1075,7 +1100,7 @@ test_overnight_reclaim_finds_live_lock() {
   export STUDIO_OVERNIGHT_RACE_HOOK
   run_start
   unset STUDIO_OVERNIGHT_RACE_HOOK
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   assert_eq 2 "$RS_STATUS" "a live lock found mid-reclaim exits 2"
   assert_contains "$RS_ERR" "a run is live: single-plan (z, pid $DUMMY)" "the refusal names the live run and its pid"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY$" "the live lock is put back unchanged"
@@ -1126,7 +1151,7 @@ test_overnight_launch_argv() {
   assert_contains "$a" "^Bash(git push --force:\*)\$" "a deny rule with spaces is one element"
   assert_eq "--model" "$(sed -n 3p "$a")" "--model is element 3 (D6)"
   assert_eq "sonnet" "$(sed -n 4p "$a")" "task units default to model_task"
-  grep -v '^#' "$deny" | grep . | grep -v '{merge_basename}' | sed 's/{default_branch}/main/g' > "$TMP/rules.txt"
+  grep -v '^#' "$deny" | grep . | sed 's/{default_branch}/main/g' > "$TMP/rules.txt"
   R="$(grep -c . "$TMP/rules.txt")"
   assert_eq "$(printf -- '--disallowedTools\n'; cat "$TMP/rules.txt")" \
     "$(tail -n "$((R + 1))" "$a")" "--disallowedTools is the last option, followed by every rule in file order"
@@ -1168,10 +1193,12 @@ test_overnight_launch_allow_rules() {
   run_start --dry-run
   assert_contains "$RS_OUT" "'--max-budget-usd' '25' '--allowedTools' 'Bash(studio-test:\*)' 'Bash(studio-run:\*)'" "the dry-run line shows the allow rules after the budget"
   assert_contains "$RS_OUT" "'Bash(studio-gate godot -- godot \*)' '--disallowedTools'" "single-quoted, then the deny rules"
+  assert_not_contains "$RS_ERR" 'allow file' "#67: no allow-file warning when the file exists"
   # A copy of bin/ without the allow file, then with a comments-only one: no flag.
   cp -R "$REPO_ROOT/studios/game-dev/bin" "$TMP/allowbin"; rm -f "$TMP/allowbin/overnight-allow.txt"
   ( cd "$P" && sh "$TMP/allowbin/studio-overnight" start --dry-run ) > "$TMP/na.out" 2> "$TMP/na.err"; st=$?
   assert_eq 0 "$st" "the dry run works with no allow file $(cat "$TMP/na.err")"
+  assert_contains "$TMP/na.err" '^studio-overnight: allow file .*/allowbin/overnight-allow\.txt missing — units get no allow rules$' "#67: a missing allow file is warned about on stderr"
   assert_not_contains "$TMP/na.out" "'--allowedTools'" "no allow file: no --allowedTools"
   assert_contains "$TMP/na.out" "'--disallowedTools' 'Bash(" "the deny rules are still passed"
   printf '# only a comment\n\n' > "$TMP/allowbin/overnight-allow.txt"
@@ -1571,6 +1598,52 @@ test_overnight_partial_resets_noprog() {
   assert_eq "progress|noprog|partial|noprog|progress" \
     "$(awk -F'\t' 'NR <= 5 { printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "the noprog after the partial is retried"
 }
+# #114 review fix 2: an uncapped orphaned unit that pushed a commit is never
+# partial: it keeps its orphaned outcome, spends a retry and names the cause.
+test_overnight_orphan_with_push_not_partial() {
+  fixture opn '{ "overnight": { "retries": 0 } }'
+  scenario "stage execute; branch fo; task 1/2" "wtcommit fix.gd fix: part; pushwt; orphan"
+  run_start
+  assert_eq orphaned "$(awk -F'\t' 'NR == 2 { print $7 }' "$(last_run_dir)/units.tsv")" "the orphaned unit is not partial"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no progress on T2 (orphaned: the session ended its turn with background work running)" "and its cause ends the run"
+}
+# #114 review fix 3: checkpoints that differ only past byte 600 (where the
+# display cut falls) are different checkpoints: progress.
+test_overnight_long_checkpoint_tail_moves() {
+  fixture lct '{ "overnight": { "retries": 0 } }'
+  _lct="$(awk 'BEGIN { for (i = 0; i < 70; i++) printf "done step %02d, ", i }')"
+  scenario "stage execute; branch fl; task 1/2" "wtledger T2 checkpoint: ${_lct}left tail one" "wtledger T2 checkpoint: ${_lct}left tail two"
+  run_start
+  assert_eq "partial|partial" "$(awk -F'\t' 'NR == 2 || NR == 3 { printf "%s%s", (NR > 2 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "a tail past byte 600 that changed is progress"
+}
+# #118 round 2, fix 5: a capped unit (past its wrap time) that was orphaned
+# is never partial either, even with a pushed commit. A 20 s session wraps
+# at 10 s; the unit ends at 12 s.
+test_overnight_capped_orphan_not_partial() {
+  fixture cop
+  scenario "stage execute; branch fco; task 1/2" "wtcommit fix.gd fix: part; pushwt; sleep 12; orphan" "task 2/2"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=20; export STUDIO_OVERNIGHT_SESSION_SECONDS
+  run_start; unset STUDIO_OVERNIGHT_SESSION_SECONDS
+  assert_eq "orphaned 0 1" "$(awk -F'\t' 'NR == 2 { print $7, $6, $9 }' "$(last_run_dir)/units.tsv")" "the capped orphaned unit keeps its outcome"
+}
+# #118 round 2, fix 6a: units at stage plan (labelled T1 by label_for) never
+# count toward T1's max_units_per_task.
+test_overnight_plan_units_not_counted() {
+  fixture puc '{ "overnight": { "max_units_per_task": 2 } }'
+  scenario "cost 1" "stage execute; branch fpu; task 0/2" "wtledger T1 checkpoint: done a, left b" ""
+  run_start
+  assert_eq "noprog|progress|partial|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan units, then two T1 units"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no finish on T1 after 2 units — checkpoint: done a, left b$" "only the two execute-stage units count"
+}
+# #118 round 3, fix 1: a unit at stage plan is never partial, even when it
+# pushes a commit each time: it stays under the retry limit.
+test_overnight_plan_unit_push_not_partial() {
+  fixture ppn
+  scenario "branch fpp; wtcommit a.gd a; pushwt" "wtcommit b.gd b; pushwt" "wtcommit c.gd c; pushwt" "wtcommit d.gd d; pushwt"
+  run_start
+  assert_eq "noprog|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan-stage units, both no progress"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no progress on T1" "the retry limit ends it"
+}
 # Spec §4, single-plan: task_timeouts (2) capped units of one task end the
 # run (holds off) with the newest checkpoint in the ending.
 test_overnight_bound_single_plan() {
@@ -1935,14 +2008,26 @@ test_overnight_default_branch_required() {
   assert_eq 2 "$RS_STATUS" "no origin/HEAD is a refusal"
   assert_contains "$RS_ERR" "origin/HEAD is not set" "the refusal says how to fix it"
 }
+# #113: running the merge script is refused (the godot-guard hook's verdict m,
+# in a unit); naming it never is: no deny rule matches a mention.
 test_overnight_deny_merge_basename() {
   fixture denymb '{"merge_command": "scripts/merge.sh <pr>"}'
   mkdir -p "$P/scripts"; printf '#!/bin/sh\n' > "$P/scripts/merge.sh"; chmod +x "$P/scripts/merge.sh"
   ( cd "$P" && git add -A && git -c user.name=t -c user.email=t@t commit -q -m m ) >/dev/null 2>&1
   run_start --dry-run
   assert_eq 0 "$RS_STATUS" "a valid merge_command passes"
-  assert_contains "$RS_OUT" "'Bash(\*merge.sh\*)'" "the merge program is denied by basename"
+  assert_not_contains "$RS_OUT" "merge\.sh\*)'" "no deny rule names the merge script"
+  assert_not_contains "$RS_OUT" "'Bash(\*" "no deny rule starts with * (a ledger line is never refused by a rule)"
   assert_contains "$RS_OUT" "'Bash(gh api \*pulls/\*/merge\*)'" "the merge endpoint is denied"
+  for c in 'scripts/merge.sh 2189' 'git add scripts/merge.sh' 'git commit -m \"fix merge.sh\"' 'bash -n scripts/merge.sh' \
+           'studio-state ledger \"Stop: merge.sh x\"'; do
+    printf '{"tool_name":"Bash","tool_input":{"command":"%s"}}' "$c" > "$TMP/mb.in"
+    ( cd "$P" && STUDIO_UNIT_TAG=t sh "$REPO_ROOT/studios/game-dev/hooks/godot-guard.sh" ) < "$TMP/mb.in" > "$TMP/mb.out" 2>&1
+    case "$c" in
+      'scripts/merge.sh 2189') assert_contains "$TMP/mb.out" '"permissionDecision":"deny"' "a unit running the merge script is refused" ;;
+      *) assert_eq "" "$(cat "$TMP/mb.out")" "a unit may name it: $c" ;;
+    esac
+  done
 }
 # dr DIR [ARGS] — deny-rules from DIR; stdout dr.out, stderr dr.err, exit DR_STATUS.
 dr() {
@@ -1956,7 +2041,7 @@ test_overnight_deny_rules_basic() {
   assert_eq 0 "$DR_STATUS" "deny-rules exits 0 in a project"
   assert_eq "$(grep -Evc '^[[:space:]]*(#|$)' "$DENY_SRC")" "$(grep -c . "$TMP/dr.out")" "every rule printed once"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "{default_branch} expanded from origin/HEAD"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "{merge_basename} is the first word's basename"
+  assert_not_contains "$TMP/dr.out" 'merge\.sh' "no rule names the merge script (#113: the guard hook refuses a run)"
   assert_not_contains "$TMP/dr.out" '{' "no placeholder left"
   assert_eq "" "$(cat "$TMP/dr.err")" "no notes when both values exist"
 }
@@ -1966,36 +2051,31 @@ test_overnight_deny_rules_no_origin_head() {
   assert_eq 0 "$DR_STATUS" "no origin/HEAD still exits 0"
   assert_not_contains "$TMP/dr.out" 'git push \* {default_branch}' "no raw placeholder"
   assert_not_contains "$TMP/dr.out" '^Bash(git push \* )$' "no rule with an empty branch"
-  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -v '{default_branch}' | grep -vc '{merge_basename}')" \
+  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -vc '{default_branch}')" \
     "$(grep -c . "$TMP/dr.out")" "only placeholder-free rules remain"
   assert_contains "$TMP/dr.err" 'deny-rules: no origin/HEAD in .* rules using {default_branch} dropped' "one note for {default_branch}"
-  assert_contains "$TMP/dr.err" 'rules using {merge_basename} dropped' "one note for {merge_basename}"
-  assert_eq 2 "$(grep -c . "$TMP/dr.err")" "exactly one note per dropped placeholder"
+  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "exactly one note"
 }
-test_overnight_deny_rules_merge_basename() {
+test_overnight_deny_rules_no_merge_command() {
   fixture drm
   dr "$P"
   assert_eq 0 "$DR_STATUS" "no merge_command still exits 0"
-  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -vc '{merge_basename}')" \
-    "$(grep -c . "$TMP/dr.out")" "only the {merge_basename} rule is dropped"
-  assert_contains "$TMP/dr.err" 'no merge_command in .*config.json .* rules using {merge_basename} dropped' "one note naming the config"
-  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "no {default_branch} note when origin/HEAD is set"
+  assert_eq "$(grep -Evc '^[[:space:]]*(#|$)' "$DENY_SRC")" "$(grep -c . "$TMP/dr.out")" "every rule printed: none depends on merge_command"
+  assert_eq "" "$(cat "$TMP/dr.err")" "no note"
 }
 test_overnight_deny_rules_dir() {
   fixture drd '{"merge_command": "scripts/merge.sh <pr>"}'; mkdir -p "$TMP/elsewhere"
   dr "$TMP/elsewhere" --dir "$P"
   assert_eq 0 "$DR_STATUS" "--dir works from another directory"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "values come from --dir, not the cwd"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "merge_command read from the work root's config"
   dr "$TMP/elsewhere" --dir="$P/docs"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "--dir=PATH form, a subdirectory resolves to the work root"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "merge_command read from the work root's config"
 }
 test_overnight_deny_rules_outside_git() {
   mkdir -p "$TMP/plain"
   dr "$TMP/plain"
   assert_eq 0 "$DR_STATUS" "outside git and outside a studio project: exit 0"
-  assert_eq 2 "$(grep -c . "$TMP/dr.err")" "two notes"
+  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "one note ({default_branch}; no rule depends on merge_command since #113)"
   TESTS_RUN=$((TESTS_RUN + 1))
   if [ -e "$TMP/plain/.studio" ]; then _fail "deny-rules writes nothing"; else _pass "deny-rules writes nothing"; fi
 }
@@ -3135,6 +3215,21 @@ test_overnight_requeue_minimal_path() {
   assert_contains "$(last_run_dir)/events.jsonl" '"event":"message_requeued"' "and the requeue check"
   assert_contains "$(last_run_dir)/report.md" "^- 1 (story, requeues 1): use the bus$" "and the report"
 }
+# #116 review fix: a message a subagent claimed but the main session never saw (the
+# unit ended first) goes back to pending as it was: the relay does not count as a
+# requeue, and its marker goes.
+test_overnight_subagent_claim_not_a_requeue() {
+  fixture sanr
+  scenario "stage execute; branch feat; task 1/2; wtledger T1 complete a..b; say use the bus; subinbox" \
+           "inbox; task 2/2; wtledger T2 complete b..c" "wtledger final review done" \
+           "wtledger shipped https://x/pull/2; stage idle; task -"
+  run_start; R="$(last_run_dir)"
+  assert_contains "$CALLS/1.subinbox" 'delivered to you as a subagent' "the subagent claimed the message"
+  assert_contains "$CALLS/2.inbox" '^\[1, story\] use the bus$' "it went back to pending and reached the next unit's main session"
+  assert_eq '"requeues":0' "$(grep '"event":"message_requeued"' "$R/events.jsonl" | head -n 1 | grep -o '"requeues":[0-9]*')" "the first return to pending kept requeues 0"
+  assert_contains "$R/report.md" "^- 1 (story, requeues 1): use the bus$" "only the main session's miss counts"
+  assert_eq 0 "$(find "$R/inbox" -path '*/relay/*' -type f 2>/dev/null | wc -l | tr -d ' ')" "no relay marker is left"
+}
 test_overnight_orphaned_holds_after_isolation() {
   fixture oho; holds_on 2
   scenario "$ISO1" "cost 1" "cost 1; orphan"
@@ -3663,6 +3758,22 @@ test_overnight_open_calls() {
   assert_eq "Bash: sleep 999" "$(sh "$RUNNER" activity --open "$TMP/ocphantom.jsonl")" "an answered subagent's inner calls are not open"
   assert_eq "" "$(sh "$RUNNER" activity --open-gate "$TMP/ocphantom.jsonl")" "nor gate calls: the hung sleep can stall"
 }
+# #63 item 2: the idle check spares only a command that RUNS a gate verb (an anchored
+# command word), never one that only mentions it. One fixture row per verdict:
+# toolu_E<n> exempt, toolu_N<n> not.
+test_overnight_idle_exemption_anchored() {
+  F="$REPO_ROOT/tests/fixtures/overnight-open-gate.jsonl"; _n=0
+  while IFS= read -r _row; do
+    _n=$((_n + 1))
+    { printf '%s\n' '{"type":"system","subtype":"init"}'; printf '%s\n' "$_row"; } > "$TMP/og.jsonl"
+    _want=""; case "$_row" in *'"id":"toolu_E'*) _want=gate ;; esac
+    _id="$(printf '%s' "$_row" | sed 's/.*"id":"toolu_\([EN][0-9]*\)".*/\1/')"
+    assert_eq "$_want" "$(sh "$RUNNER" activity --open-gate "$TMP/og.jsonl")" "row $_id: $( [ -n "$_want" ] && echo exempt || echo 'not exempt')"
+  done < "$F"
+  assert_eq 27 "$_n" "every fixture row ran"
+  grep '"toolu_E6"' "$F" | { printf '%s\n' '{"type":"system","subtype":"init"}'; cat; } > "$TMP/og-nl.jsonl"
+  assert_eq 1 "$(sh "$RUNNER" activity --open "$TMP/og-nl.jsonl" | grep -c .)" "a multi-line command still lists as one flattened line"
+}
 PRD_FIX="$REPO_ROOT/tests/fixtures/overnight-permission-denied.jsonl"
 PRD_CMD='/Applications/Godot_mono.app/Contents/MacOS/Godot --headless --path . --script res://tools/web_tools_importer.gd 2>&1 | tail -5'
 # #66 R5 + Review Focus 5: the note activity --denied prints is the one run_unit appends.
@@ -3708,6 +3819,57 @@ test_overnight_permission_route_ending() {
   assert_contains "$(last_run_dir)/report.md" "^Ending: done$" "a done unit with denials gets no suffix"
   assert_not_contains "$(last_run_dir)/report.md" "permission-route" "nowhere in the report"
 }
+# #67: an empty denied command prints -, as a missing one does.
+test_overnight_denied_note_empty_command() {
+  { printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E","name":"Bash","input":{"command":""}}]}}'
+    printf '%s\n' '{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_E","decision_reason_type":"classifier"}'; } > "$TMP/dnempty.jsonl"
+  assert_eq " [permission-route — denied: -]" "$(sh "$RUNNER" activity --denied "$TMP/dnempty.jsonl")" "an empty denied command prints -"
+}
+RD_FIX="$REPO_ROOT/tests/fixtures/overnight-rule-denied.jsonl"
+RD_LEAD='stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: I'"'"'ve stopped task 1 of KAN-1961.'
+# #113 item 3: the lead activity --denials prints is the one run_unit keeps.
+test_overnight_denials_scan() {
+  assert_eq "$RD_LEAD" "$(sh "$RUNNER" activity --denials "$RD_FIX")" \
+    "rule denials (subcommandResults, rule): the first's command, the count, the result's first line; quoted event text not counted"
+  assert_eq "" "$(sh "$RUNNER" activity --denials "$PRD_FIX")" "classifier and asyncAgent denials are not counted (the permission-route note has them)"
+  grep -v '"type":"result"' "$RD_FIX" > "$TMP/rdnr.jsonl"
+  assert_eq "stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: -" \
+    "$(sh "$RUNNER" activity --denials "$TMP/rdnr.jsonl")" "no result event (a killed unit): unit result -"
+  : > "$TMP/rde.jsonl"
+  assert_eq "" "$(sh "$RUNNER" activity --denials "$TMP/rde.jsonl")" "an empty log: no lead"
+  # Review fix: a guard hook's refusal writes no permission_denied event, only an
+  # is_error tool_result (phoenix KAN-1917 T7's shape); it counts too.
+  { printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_H","name":"Bash","input":{"command":".github/scripts/merge.sh 2189"}}]}}'
+    printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"PreToolUse:Bash hook error: game-dev: refused running the project'"'"'s merge script","is_error":true,"tool_use_id":"toolu_H"}]}}'
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_K","name":"Bash","input":{"command":"ls"}}]}}'
+    printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"echo game-dev: refused","tool_use_id":"toolu_K"}]}}'; } > "$TMP/rdh.jsonl"
+  assert_eq "stop: permission denied — .github/scripts/merge.sh 2189 (×1); unit result: -" "$(sh "$RUNNER" activity --denials "$TMP/rdh.jsonl")" \
+    "a guard hook refusal counts (an is_error result with the guard's text); a plain result naming it does not"
+}
+# Review fix: hold_hint reads the ending under the deny lead, so a capped task keeps its say --task hint.
+test_overnight_hold_hint_strips_lead() {
+  eval "$(sed -n '/^hold_hint() {/,/^}/p' "$RUNNER")"
+  assert_eq "say A --task T2 -- '<done/left/next>' · resume A" "$(hold_hint "timed out on T2 (session_minutes 90; 2 capped units) — checkpoint: x" A)" "the plain ending"
+  assert_eq "say A --task T2 -- '<done/left/next>' · resume A" \
+    "$(hold_hint "stop: permission denied — git add x (×2); unit result: y; ending: timed out on T2 (session_minutes 90; 2 capped units) — checkpoint: x" A)" "under the lead"
+}
+# #113 item 3: a unit with no new Stop line and rule denials leads its
+# ending with them; the ending it leads (origin's, no progress) follows, and
+# the lead never decides a hold. A Stop line keeps its own ending.
+test_overnight_denials_lead_ending() {
+  _rl="$(printf '%s' "$RD_LEAD" | sed 's/[.[*^$\\]/\\&/g')"
+  fixture rdo; holds_on 60
+  scenario "$ISO1; unpushed; emit $RD_FIX"
+  start_bg
+  wait_held 60; assert_file "$R/control/-.held" "the isolated story still holds (holdable strips the lead)"
+  assert_contains "$R/control/-.held" "^held $_rl; ending: stop: $PUSH_WHY until " "the lead, then the origin check's stop"
+  verb stop -; bg_end 20 "the run ends within a poll"
+  holds_off
+  fixture rdn; scenario "emit $RD_FIX; cost 1" "emit $RD_FIX; cost 1"; run_start
+  assert_contains "$(last_run_dir)/report.md" "^Ending: $_rl; ending: no progress on T1\$" "a no-progress ending is led by the last unit's denials"
+  fixture rds; scenario "emit $RD_FIX; ledger Stop: tests blocked"; run_start
+  assert_contains "$(last_run_dir)/report.md" "^Ending: stop: tests blocked\$" "a unit that wrote a Stop line keeps it, unled"
+}
 # stall_log FILE CMD — a session log: init, then one open Bash call running CMD.
 stall_log() {
   printf '%s\n' '{"type":"system","subtype":"init"}' \
@@ -3752,11 +3914,20 @@ test_overnight_idle_spares_gate_call() {
   scenario "emit $TMP/plain.jsonl; gatereg; hang"
   idle_on 3 1 10; run_start; idle_off
   assert_eq "timed out" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a gate registered under the unit's tag exempts it"
-  # A2 minor 2: an entry whose gate is dead exempts nothing.
+}
+# #63 item 4 (A2 minor 2): a gate registration whose pid is dead, or now runs
+# something other than studio-gate, exempts nothing (live_gates).
+test_overnight_idle_dead_gate_registration() {
+  stall_log "$TMP/plain.jsonl" "sleep 999"
   fixture spare3 '{ "overnight": { "retries": 0 } }'
   scenario "emit $TMP/plain.jsonl; stalegate; hang"
   idle_on 3 1 12; run_start; idle_off
   assert_eq "stalled" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a stale registration (dead gate) does not exempt it"
+  fixture spare4 '{ "overnight": { "retries": 0 } }'
+  scenario "emit $TMP/plain.jsonl; reusedgate; hang"
+  idle_on 3 1 12; run_start; idle_off
+  assert_eq "stalled" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "a registration whose pid now runs something other than studio-gate does not exempt it"
+  kill -9 "$(cat "$CALLS/reused.pid" 2>/dev/null)" 2>/dev/null
 }
 # AC5: 0 turns it off; bad values are refused.
 test_overnight_idle_off_and_refusals() {
@@ -3771,6 +3942,8 @@ test_overnight_idle_off_and_refusals() {
   refuse_case "bad idle seam" "STUDIO_OVERNIGHT_IDLE_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_IDLE_SECONDS
   fixture pollseam; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=0; export STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
   refuse_case "zero poll seam" "STUDIO_OVERNIGHT_IDLE_POLL_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  fixture wdpoll; STUDIO_OVERNIGHT_WD_POLL_SECONDS=0; export STUDIO_OVERNIGHT_WD_POLL_SECONDS
+  refuse_case "zero merge poll seam" "STUDIO_OVERNIGHT_WD_POLL_SECONDS must be a whole number"; unset STUDIO_OVERNIGHT_WD_POLL_SECONDS
 }
 # Both idle seams at their production defaults (idle_minutes 20, a 30 s poll):
 # a unit silent for about 5 s with an open plain call ends on its own, never stalled.
@@ -3783,6 +3956,102 @@ test_overnight_idle_default_seams() {
   assert_eq 1 "$(awk -F'\t' 'END { print NR }' "$R/units.tsv")" "the unit ran"
   assert_eq ended "$(awk -F'\t' 'NR == 1 { print ($7 == "stalled" || $7 == "timed out") ? $7 : "ended" }' "$R/units.tsv")" "it ends on its own, neither stalled nor timed out"
   assert_not_contains "$R/events.jsonl" '"unit_stalled"' "no stall event"
+}
+# ---- #63 item 1: the unit watchdog tracks itself and dies with its parent ----
+# wd_hook_on [KILL] — the watchdogs' STUDIO_OVERNIGHT_WD_HOOK for the next run: each
+# logs "<at> <its pid> <its birth parent>" to $CALLS/wd.log; with KILL=1 it SIGKILLs
+# its parent at its deadline and waits (10 s ceiling) to be reparented. wd_hook_off
+# unsets it.
+wd_hook_on() {
+  cat > "$TMP/wd-hook.sh" <<'EOF'
+printf '%s %s %s\n' "$_wd_at" "$WD_ME" "$WD_PP0" >> "$WD_TEST_LOG"
+if [ "$_wd_at" = deadline ] && [ "${WD_TEST_KILL:-0}" = 1 ]; then
+  kill -9 "$WD_PP0"; _h=0
+  while [ "$(ps -o ppid= -p "$WD_ME" | tr -d ' ')" = "$WD_PP0" ] && [ "$_h" -lt 100 ]; do sleep 0.1; _h=$((_h + 1)); done
+fi
+EOF
+  STUDIO_OVERNIGHT_WD_HOOK=". '$TMP/wd-hook.sh'"; WD_TEST_LOG="$CALLS/wd.log"; WD_TEST_KILL="${1:-0}"
+  export STUDIO_OVERNIGHT_WD_HOOK WD_TEST_LOG WD_TEST_KILL
+}
+wd_hook_off() { unset STUDIO_OVERNIGHT_WD_HOOK WD_TEST_LOG WD_TEST_KILL; }
+# wd_pid_gone PID — waits (60 s hang guard) until PID is gone; status 0 when it is.
+wd_pid_gone() {
+  _wg_i=0; while kill -0 "${1:-999999}" 2>/dev/null && [ "$_wg_i" -lt 300 ]; do sleep 0.2; _wg_i=$((_wg_i + 1)); done
+  ! kill -0 "${1:-999999}" 2>/dev/null
+}
+# wd_reparent_case NAME CONFIG — a hung unit with a 30 s cap and a 1 s poll; the runner
+# (the watchdog's parent) is SIGKILLed and not reaped yet (a zombie parent). While the
+# session's process group lives the orphaned watchdog stays (its cap must still hold);
+# once the group is gone it leaves on its next poll, never reaching its deadline.
+wd_reparent_case() {
+  fixture "$1" "$2"; scenario "hang"; wd_hook_on 0
+  STUDIO_OVERNIGHT_SESSION_SECONDS=30; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS; wd_hook_off
+  wait_for "$CALLS/wd.log"; wait_for "$CALLS/1.pid"
+  _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"
+  assert_eq "$RPID" "$(awk '$1 == "start" { print $3; exit }' "$CALLS/wd.log" 2>/dev/null)" "$1: the watchdog's birth parent is the runner"
+  kill -9 "$RPID"
+  sleep 3   # three polls: a watchdog that left on parent loss alone is gone by now
+  assert_status 0 "$1: with its session group alive, the orphaned watchdog stays" -- kill -0 "${_w:-999999}"
+  _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
+  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null
+  assert_status 0 "$1: once the group is gone it exits on its next poll" -- wd_pid_gone "$_w"
+  assert_not_contains "$CALLS/wd.log" "^deadline" "$1: it never reached its deadline"
+  bg_status
+}
+test_overnight_watchdog_exits_when_reparented() {
+  wd_reparent_case wdrep '{ "overnight": { "retries": 0 } }'
+}
+# With the idle check off the watchdog still naps at most one poll, so it still sees its group go.
+test_overnight_watchdog_idle_off_still_polls() {
+  wd_reparent_case wdoff '{ "overnight": { "retries": 0, "idle_minutes": 0 } }'
+}
+# Review fix: a runner SIGKILLed mid-unit leaves its session capped. The orphaned
+# watchdog still ends the live group at the deadline, then exits.
+test_overnight_watchdog_orphan_keeps_cap() {
+  fixture wdcap '{ "overnight": { "retries": 0 } }'; scenario "hang"; wd_hook_on 0
+  STUDIO_OVERNIGHT_SESSION_SECONDS=6; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS; wd_hook_off
+  wait_for "$CALLS/wd.log"; wait_for "$CALLS/1.pid"
+  _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"; _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
+  kill -9 "$RPID"
+  assert_status 0 "the orphaned watchdog still ends the session at its cap" -- wd_pid_gone "$_s"
+  assert_contains "$CALLS/wd.log" "^deadline " "it reached its deadline"
+  assert_status 0 "then it exits" -- wd_pid_gone "$_w"
+  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null; bg_status
+}
+# The parent dies at the deadline itself: the group still lives, so the cap still ends it.
+test_overnight_watchdog_rechecks_before_kill() {
+  fixture wdrck '{ "overnight": { "retries": 0 } }'; scenario "hang"; wd_hook_on 1
+  STUDIO_OVERNIGHT_SESSION_SECONDS=3; STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1
+  export STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS; wd_hook_off
+  _i=0; while ! grep -q '^deadline' "$CALLS/wd.log" 2>/dev/null && [ "$_i" -lt 300 ]; do sleep 0.2; _i=$((_i + 1)); done
+  assert_contains "$CALLS/wd.log" "^deadline " "the watchdog reached its deadline"
+  _w="$(awk '$1 == "start" { print $2; exit }' "$CALLS/wd.log" 2>/dev/null)"
+  _s="$(cat "$CALLS/1.pid" 2>/dev/null)"
+  assert_status 0 "the parent died at the deadline, but its session group lived: the cap still ends it" -- wd_pid_gone "$_s"
+  assert_status 0 "and the watchdog exits" -- wd_pid_gone "$_w"
+  kill -9 -"${_s:-999999}" "${_s:-999999}" 2>/dev/null; bg_status
+}
+# A regression pin: the teardown ends the watchdog's pending nap (its sleep child too).
+test_overnight_teardown_ends_nap() {
+  fixture wdnap '{ "overnight": { "retries": 0 } }'; scenario "cost 1"
+  STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=600; export STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  start_bg; unset STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
+  bg_end 120 "a unit that ends with a 600 s watchdog nap pending: the teardown never waits it out"
+  assert_eq 1 "$(calls)" "one unit ran"
+}
+# Review Focus 3: ps failing its ppid reads keeps the watchdog (the cap must not fail open).
+test_overnight_watchdog_ps_failure_keeps_cap() {
+  mkdir -p "$TMP/psfail"
+  printf '#!/bin/sh\ncase "$*" in *ppid=*) exit 1 ;; esac\nexec /bin/ps "$@"\n' > "$TMP/psfail/ps"; chmod +x "$TMP/psfail/ps"
+  fixture wdps '{ "overnight": { "retries": 0 } }'; scenario "hang"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=3; export STUDIO_OVERNIGHT_SESSION_SECONDS
+  _op="$PATH"; PATH="$TMP/psfail:$PATH"; run_start; PATH="$_op"; unset STUDIO_OVERNIGHT_SESSION_SECONDS
+  assert_eq "timed out" "$(awk -F'\t' 'NR == 1 { print $7 }' "$(last_run_dir)/units.tsv")" "ps failing: the watchdog stays, the cap still ends it"
 }
 # Review Focus 2: a stalled command containing " until " holds, shows and ends intact.
 # The first (isolating) unit emits an open studio-test call first, so a slow
@@ -3888,8 +4157,12 @@ FAKE
 # exclusive-scan: test_overnight_idle_default_seams out (d) the 5 s session must outlast nothing: at the 20 min default no idle check can fire, and load only lengthens the run
 # exclusive-scan: test_overnight_unit_caps out (static) reads the caps the stub recorded from its environment; no clock
 # exclusive-scan: test_overnight_open_calls out (d) a false hit: "--seconds 5" is text in a fixture log line; activity only parses the log
+# exclusive-scan: test_overnight_watchdog_rechecks_before_kill out (d) the 3 s cap only has to arrive: the hook kills the parent at the deadline however late, and each wait after it is an event wait with a 60 s guard
+# exclusive-scan: test_overnight_watchdog_orphan_keeps_cap out (d) the 6 s cap only has to arrive after the runner is killed; every wait is an event wait with a 60 s guard
+# exclusive-scan: test_overnight_watchdog_ps_failure_keeps_cap out (d) the 3 s cap only has to fire on a hung session; a late cap gives the same timed out
+# exclusive-scan: test_overnight_idle_dead_gate_registration in (d) the same idle 3 s / poll 1 s window as test_overnight_idle_spares_gate_call: the stub must emit and register before it closes
 TESTS_EXCLUSIVE="test_overnight_hold_on_feature_stop test_overnight_stop_held_by_operator test_overnight_overhead test_overnight_timeout test_overnight_inhibitor test_overnight_claim_without_run_dir test_inbox_lock_busy test_overnight_sighup_while_held test_overnight_sigterm test_overnight_sigint test_overnight_stop_beats_resume test_overnight_resume_wins_at_deadline \
-  test_overnight_idle_stall test_overnight_idle_spares_gate_call test_overnight_stall_holds_with_until_command \
+  test_overnight_idle_stall test_overnight_idle_spares_gate_call test_overnight_idle_dead_gate_registration test_overnight_stall_holds_with_until_command \
   test_overnight_deadline_small_session"
 TESTS_REAL_CLOCK="test_overnight_kill_after_grace test_overnight_sighup test_inbox_lock_released_on_signal test_overnight_hold_default_poll"
 # The knobs run at their production value in the real-clock and exclusive tests; every
@@ -3915,8 +4188,11 @@ test_help_final_base_and_direct_detach() {
 }
 run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_detach test_overnight_tools_after_setup test_overnight_help_setup_preflight \
   test_overnight_fixture_copy_equals_build test_overnight_fixture_failed_build_not_reused \
-  test_overnight_open_calls test_overnight_denied_scan test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_open_calls test_overnight_idle_exemption_anchored test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_hold_hint_strips_lead test_overnight_denied_note_empty_command test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_idle_dead_gate_registration \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \
+  test_overnight_watchdog_exits_when_reparented test_overnight_watchdog_idle_off_still_polls test_overnight_watchdog_orphan_keeps_cap test_overnight_watchdog_rechecks_before_kill \
+  test_overnight_teardown_ends_nap test_overnight_watchdog_ps_failure_keeps_cap \
   test_overnight_report_done test_overnight_report_not_done test_overnight_preflight_env_warns_not_blocks test_preflight_runner_behind_warns \
   test_overnight_report_anchors test_overnight_report_blocks test_overnight_report_gate_block test_overnight_resume_quote test_overnight_label_t1 \
   test_overnight_session_seconds_refused test_overnight_claim_without_run_dir \
@@ -3934,7 +4210,9 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_tools_version_unreadable_warns test_overnight_tools_version_args test_overnight_tools_capped \
   test_overnight_tools_malformed test_overnight_tools_multiline_config test_overnight_tools_absent_unchanged \
   test_overnight_tools_check_modes test_overnight_help_required_tools test_overnight_tools_dotdot_refused \
-  test_overnight_config_refusals test_overnight_deny_file_required \
+  test_overnight_config_refusals test_overnight_stop_repairs_config test_overnight_deny_file_required \
+  test_overnight_orphan_with_push_not_partial test_overnight_long_checkpoint_tail_moves \
+  test_overnight_capped_orphan_not_partial test_overnight_plan_units_not_counted test_overnight_plan_unit_push_not_partial \
   test_overnight_lock test_overnight_first_use_ignores \
   test_overnight_start_args test_overnight_reclaim_race test_overnight_reclaim_finds_live_lock \
   test_overnight_sequence_to_done test_overnight_launch_argv test_overnight_launch_allow_rules test_overnight_ignores_inherited_lane_vars \
@@ -3947,7 +4225,7 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_models_by_unit test_overnight_check_unit test_overnight_adopt_config_refusals test_overnight_config_refusals_v2 \
   test_overnight_default_branch_required test_overnight_deny_merge_basename \
   test_overnight_run_usd_default_uncapped \
-  test_overnight_deny_rules_basic test_overnight_deny_rules_no_origin_head test_overnight_deny_rules_merge_basename \
+  test_overnight_deny_rules_basic test_overnight_deny_rules_no_origin_head test_overnight_deny_rules_no_merge_command \
   test_overnight_deny_rules_dir test_overnight_deny_rules_outside_git test_overnight_deny_rules_empty_file \
   test_overnight_deny_rules_usage test_overnight_deny_rules_match_launch \
   test_overnight_origin_written test_overnight_origin_absent_without_variable test_overnight_origin_refused \
@@ -3996,7 +4274,7 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_hold_last_unit_done_finishes \
   test_overnight_run_stop_while_held \
   test_overnight_hold_minutes_zero_ends_at_once \
-  test_overnight_requeue_minimal_path \
+  test_overnight_requeue_minimal_path test_overnight_subagent_claim_not_a_requeue \
   test_overnight_orphaned_holds_after_isolation \
   test_overnight_stop_held_by_operator \
   test_overnight_stop_pending_never_holds \

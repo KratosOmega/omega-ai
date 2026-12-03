@@ -23,4 +23,14 @@ test_skill_plan_fits_the_session() {
   sec6_has 'a Block or a Stop' "then a Block or a Stop"
 }
 
-run_tests test_skill_plan_fits_the_session
+# #114: review rounds and repeated windowed series count toward a task's size;
+# an oversized task is split before the approval stop.
+test_skill_plan_sizes_review_rounds() {
+  sec6_has 'each expected review pass' "review passes count toward the estimate"
+  sec6_has 'repeated windowed series' "repeated windowed series are named"
+  sec6_has 'split before the approval stop' "the split happens before approval"
+  sec6_has 'renumber into consecutive tasks' "a split renumbers (task numbers are digits)"
+  sec6_has 'T1: series A–C' "the series split example"
+}
+
+run_tests test_skill_plan_fits_the_session test_skill_plan_sizes_review_rounds

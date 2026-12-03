@@ -18,7 +18,7 @@
 #   TEST_TIMING_LOG   append an L row per run_tests call and a T row per test
 # Suite declarations before run_tests: TESTS_EXCLUSIVE, TESTS_REAL_CLOCK, TESTS_FINAL
 # (space-separated test names) and an optional before_each function (TEST_NAME is set).
-# Helpers: is_real_clock, own_group CMD..., mk_msleep, next_second, mk_tmp NAME, rm_tmp DIR.
+# Helpers: is_real_clock, own_group CMD..., mk_msleep, end_dummy PID, next_second, mk_tmp NAME, rm_tmp DIR.
 for __rt_v in $(env | sed -nE 's/^(CLAUDECODE|AI_AGENT|CLAUDE_[A-Za-z0-9_]*|OMEGA_[A-Za-z0-9_]*|STUDIO_[A-Za-z0-9_]*|GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_COMMON_DIR|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_NAMESPACE)=.*/\1/p'); do
   unset "$__rt_v"
 done
@@ -92,6 +92,9 @@ assert_not_contains() {
 # defaults (what `set -m` gives a background job, but also under dash with no tty). The last
 # command of a background subshell: `( cd "$P" && own_group sh "$RUNNER" start ) & PID=$!`.
 own_group() { exec perl -e '$SIG{INT}=$SIG{QUIT}="DEFAULT"; setpgrp(0,0); exec @ARGV or die "exec: $!\n"' "$@"; }
+# end_dummy PID — end a `sh -c 'sleep N; :' <name>` stand-in and its sleep child. Killing the sh
+# alone orphans the sleep, which outlives the test (run_all's "left processes" note).
+end_dummy() { pkill -P "$1" 2>/dev/null; kill "$1" 2>/dev/null; wait "$1" 2>/dev/null; return 0; }
 # mk_msleep — $TMP/bin/msleep: a sleep whose argv carries $TMP (pgrep -f "$TMP/bin/msleep N$").
 # A symlink to sleep, or, where sleep dispatches on argv[0] (busybox), a perl sleeper.
 mk_msleep() {

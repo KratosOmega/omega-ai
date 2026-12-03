@@ -158,7 +158,9 @@ stories as parallel lanes of dependency chains:
   story's worktree, where the PR branch is checked out, so a merge script that
   checks `HEAD` sees the PR head; the script is that worktree's copy only when
   it matches the start checkout's, and a story that changed it stops at
-  landing. Sessions never merge in either mode.
+  landing. Sessions never merge in either mode: inside a unit the
+  `godot-guard.sh` hook refuses a run of the merge script (naming it in
+  `git add`, a commit message or a ledger line is fine).
 - A story's finish runs its full gate once per session. A red gate is not the
   end: the runner launches a gate-repair session, which fixes the failure and
   re-runs only the failing tests, then a fresh finish, which runs the full gate
@@ -167,6 +169,19 @@ stories as parallel lanes of dependency chains:
   timed-out gate) are never repaired. A gate repair that runs out of time
   writes `Stop: gate repair out of time — done …; left …`; the story holds,
   and `resume` goes back to the gate repair, not to a fresh finish.
+- Every `Stop:` a unit writes names a human-owned category:
+  `Stop: [taste|scope|perm|env|human] <reason>` (the fixed-text stops such as
+  `gate red — …` keep their text). "Flaky", "nondeterminism" and "can't find
+  the cause" are not stop reasons, and relaxing a check is never the fix.
+  Under a lane, a task unit's Stop that names no category gets a
+  debug-repair session first (`/game-dev:execute --debug-repair`,
+  `model_repair`, `superpowers:systematic-debugging`): it finds the root
+  cause, commits `fix(stop): …`, verifies the failing tests and ledgers
+  `Repair: stop — <cause>; <fix>`, and the task runs again. Up to
+  `overnight.stop_repairs` per story (default 1, range 0-3; 0 holds at once).
+  A repair that stops itself, makes no progress, times out or stalls holds the
+  story (`debug repair made no progress — after <reason>`, …); a repair's own
+  Stop is never repaired.
 - One gate lock per project (`.studio/gate.lock`): `studio-test`, `studio-run`,
   the merge command and the final gate take it, so only one test or gate run
   happens at a time across all lanes. With no config keys that is the whole
@@ -187,6 +202,10 @@ stories as parallel lanes of dependency chains:
   (`"per-worktree"`). The autopilot merges all three into the run branch's
   config at run setup, so a run started after install gets them; live runs keep
   today's behaviour.
+  The `godot-guard.sh` hook also denies a bare run of the script named by the
+  project's `gate_command` (directly, as `sh|bash <it>` or `. <it>`, or inside
+  `sh -c`, `"$(…)"` or backticks), since it would skip the lock; run it
+  through `studio-test`, `studio-setup gate` or `studio-gate <who> -- …`.
 - Per-worktree `user://` (`user_dir`): in an opted-in linked worktree
   `engines/godot/isolate.sh` writes an untracked, excluded `override.cfg`
   pointing Godot's `user://` at its own folder, so lanes in different worktrees
@@ -285,6 +304,9 @@ stories as parallel lanes of dependency chains:
   neither runs nor waits on a gate (`studio-test`, `studio-run`, `studio-setup`,
   `studio-gate`) is ended and recorded `stalled`, its ending naming the newest
   open command (`stalled on T3 (no output for 20 min: Bash: …)`;
+  a command counts as a gate only when it runs one of those names — `cd d &&
+  studio-test`, `"$S/studio-test"`, `x="$(studio-test …)"`, `bash -c '…'` —
+  not when it only mentions one, as `grep studio-test x` does;
   `studio-overnight activity --open <unit.jsonl>` lists a log's open calls).
   An API outage or retry storm longer than `idle_minutes` is silence too: it
   ends running units as `stalled`, and they retry, then hold. Set a higher
@@ -351,7 +373,16 @@ stories as parallel lanes of dependency chains:
   1-5), never toward retries. A task capped that many times holds the story
   with its checkpoint in the hold message (`timed out on T<n> (session_minutes
   N; <k> capped units) — checkpoint: …`) instead of retrying blind; `resume`
-  runs one more capped unit. A killed unit's cost is estimated from its
+  runs one more capped unit. An uncapped unit (one that ended before its wrap
+  time) is `partial` too when it pushed commits of its own or wrote a
+  checkpoint that differs from the one it started with (the same checkpoint
+  again is no progress). The next unit's runner note leads with that
+  checkpoint (`continue from it, do not redo the done steps`), so no
+  operator relay is needed. A stalled or orphaned unit is never `partial`.
+  `overnight.max_units_per_task` (default 6, range 1-20) bounds the units of
+  one task, whatever their outcome (retries, capped, partial): the story then
+  holds with `no finish on T<n> after <k> units — checkpoint: …`, and
+  `resume` runs one more. A killed unit's cost is estimated from its
   transcript (`usd_est`, units.tsv `cost_src` `estimate`), never null. An
   estimate shows as `≈`: the report's unit row, its `Spent: ≈$X` total when
   any unit in it is one, and the Multica unit comment (`≈$x.xx`). The
@@ -363,8 +394,10 @@ stories as parallel lanes of dependency chains:
   verbatim; `said`, `unsay <story> <id>`), and
   `hold`, `resume` and `stop <story>` steer one story (`-` in a single-plan
   run; `--run <run>` names the run from anywhere). A message reaches the
-  story's session at its start or its next tool call, so a session waiting
-  on a subagent or a long gate reads it when that returns. With
+  story's session at its start or its next tool call, or the next tool call
+  of a subagent it is waiting on, which applies it; the session is shown it
+  when the subagent returns, and records it. A session waiting on a long
+  gate reads it when that returns. With
   `overnight.hold_minutes` above 0 (default 480), a story that hits a stop
   rule after isolation holds instead of ending: reply with `say` then
   `resume`, or `stop` it; with no reply it ends at the deadline. A hold fixes
@@ -519,7 +552,7 @@ studios/<name>/
 ├── skills/ agents/ hooks/       plugin content, loaded live via --plugin-dir
 ├── bin/                         toolkit, linked into the config root and put on PATH
 │   ├── studio-overnight         overnight runner: one fresh session per unit to a draft PR
-│   ├── godot-cmd.awk            the Godot command detector, shared by godot-guard and studio-brief
+│   ├── godot-cmd.awk            the Godot, gate-script and merge-script command detector, shared by godot-guard and studio-brief
 │   ├── checkpoint.awk           a task's newest checkpoint ledger line, shared by studio-overnight and studio-brief
 │   ├── overnight-allow.txt      the runner's allow list: gate verbs, gated Godot (data)
 │   ├── model-prices.tsv         per-model USD prices for a killed unit's cost estimate (data)
@@ -561,7 +594,14 @@ floor. The summary lists the slowest tests; `TEST_SLOWEST` sets how many.
   `TESTS_ONLY` skips the completeness checks; `TEST_SUITES` runs them on the selected
   suites only. Neither is the merge gate.
 - `TEST_SH=dash` runs every suite under dash (the portability check).
-- Two gates on one machine slow each other's exclusive phase; lower `TEST_JOBS`.
+- Full runs on one machine take turns. A full run takes `<git common dir>/heavy-suite.lock`
+  itself; while another full run holds it, the run waits and names the holder (label, pid,
+  start, host). A holder on this host whose pid is gone, or was reused by a process that
+  started after the lock, is taken over; a lock with no owner file, a hand-made one, another
+  host's, or a live holder that cannot be dated is waited on. Never `mkdir` it by
+  hand. A session that still holds a hand-made lock runs `TEST_NO_LOCK=1 sh tests/run_all.sh`.
+  Partial runs (`TEST_SUITES`) and `run_affected.sh` never take it; `TEST_LOCK_LABEL` names
+  the holder.
 
 While you work, `sh tests/run_affected.sh [--base REF] [--list]` runs only the suites
 your change can reach (default base `origin/main`, never fetched). It is a quick check,
