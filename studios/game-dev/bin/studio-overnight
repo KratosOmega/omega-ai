@@ -1032,7 +1032,7 @@ caps_readout() {
     done
     if [ "$_cr_n" -eq 1 ]; then _cr_l="${_cr_l:+$_cr_l, }$_cr_w $_cr_lo min (×${GATE_CAP_FACTOR:-4} median)"
     elif [ "$_cr_n" -gt 1 ]; then
-      _cr_r="$_cr_lo"; [ "$_cr_lo" = "$_cr_hi" ] || _cr_r="$_cr_lo–$_cr_hi"
+      _cr_r="$_cr_lo"; [ "$_cr_lo" = "$_cr_hi" ] || _cr_r="${_cr_lo}–${_cr_hi}"
       _cr_l="${_cr_l:+$_cr_l, }$_cr_w $_cr_r min (×${GATE_CAP_FACTOR:-4} median, $_cr_n commands)"
     elif [ "$_cr_cl" = 1 ]; then _cr_k="${_cr_k:+$_cr_k, }$_cr_w"
     else _cr_d="${_cr_d:+$_cr_d, }$_cr_w"; fi
