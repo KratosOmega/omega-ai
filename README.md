@@ -319,6 +319,33 @@ stories as parallel lanes of dependency chains:
   `.studio/gate.times`; preflight warns when the slowest recent `studio-test`
   leaves too little room under `session_minutes`, and when a gate run would
   not fit the gate cap.
+- **One budget for heavy gate work across the machine** (#115). Every
+  main-lane gate run (a whole suite, vitest, a Godot run; not the short lane,
+  not `worktree_setup`, not `studio-run`) takes a machine slot after its
+  project's gate lock: `machine.heavy_slots` in `.studio/config.json`
+  (default 2, 1-8) slots under `~/.claude-gamedev/state/machine/heavy/`, shared
+  by every project and run on the machine. One project has one main lane, so
+  the slots bound gate work across projects; two runs of one project are
+  already serialised by its own gate lock. A waiting run prints `gate: waiting
+  for a machine slot — <who> in <project> (pid <p>)`. A windowed timing or
+  pixel series runs as `studio-gate --windowed <who> -- <cmd>`: it waits until
+  no gate run of any kind is running anywhere on the machine, then holds the
+  machine (`heavy.windowed`): every other gate run, short lane, `setup` and
+  `studio-run` included, waits until it ends. While it waits, no gate run that
+  arrives after it starts (first come, first served), for at most
+  `STUDIO_GATE_WANTW_MAX_SECONDS` (default 900). A run waiting for the machine
+  never holds its project's gate lock meanwhile; an exclusive one keeps its
+  reservation, so a later shareable run of its project does not overtake it,
+  but shareable runs waiting for the machine are not first in, first out.
+  `status` shows each gate waiting for a machine slot. A gate
+  nested inside another project's gate run never waits on its parent. So the
+  skills never wait for a low load.
+  `start` and `--dry-run` warn when other runs are live on the machine, with
+  each run's lanes and `session_minutes`; `start --lanes N <manifest>` caps
+  this run's lanes. `status` adds ` · gate wait <d>` to a running unit (its
+  `gate.times` waits plus a slot wait now), and an ended unit with no progress
+  that spent half its time or more waiting reads `mostly waiting for the gate
+  (<w> of <m> min)`.
 - `studio-overnight status` works from any directory: inside a project it shows
   that project's run (each running unit's elapsed time and last tool call or
   subagent, and the gate holder); elsewhere it lists the live runs registered

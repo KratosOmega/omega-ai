@@ -46,7 +46,7 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   $CALLS/<n>.argv (one element per line), .story, .prompt, .pid, .pwd,
 #   .peers (the peer-runs hook's output; only with STUDIO_UNIT_TAG set),
 #   .env (OMEGA_AUTOPILOT, STUDIO_RUN, STUDIO_DOCS_REV, STUDIO_REPAIR,
-#   STUDIO_GATE_HELD, STUDIO_SUITE_EVERY as KEY=value lines), .deadline
+#   STUDIO_GATE_HELD, STUDIO_SUITE_EVERY, STUDIO_GATE_MACH_HELD as KEY=value lines), .deadline
 #   (STUDIO_UNIT_DEADLINE and STUDIO_UNIT_WRAP_AT, `unset` when absent), .t0
 #   and .t1 (epoch seconds).
 # - Live count (#39): $CALLS/live/<pid> while a call runs; $CALLS/max holds
@@ -232,8 +232,8 @@ for a in "$@"; do printf '%s\n' "$a"; done > "$CALLS/$n.argv"
 printf '%s\n' "$id" > "$CALLS/$n.story"
 printf '%s\n' "$prompt" > "$CALLS/$n.prompt"
 pwd -P > "$CALLS/$n.pwd"
-printf 'OMEGA_AUTOPILOT=%s\nSTUDIO_RUN=%s\nSTUDIO_DOCS_REV=%s\nSTUDIO_REPAIR=%s\nSTUDIO_GATE_HELD=%s\nSTUDIO_SUITE_EVERY=%s\n' \
-  "${OMEGA_AUTOPILOT:-}" "${STUDIO_RUN:-}" "${STUDIO_DOCS_REV:-}" "${STUDIO_REPAIR:-}" "${STUDIO_GATE_HELD:-}" "${STUDIO_SUITE_EVERY:-}" > "$CALLS/$n.env"
+printf 'OMEGA_AUTOPILOT=%s\nSTUDIO_RUN=%s\nSTUDIO_DOCS_REV=%s\nSTUDIO_REPAIR=%s\nSTUDIO_GATE_HELD=%s\nSTUDIO_SUITE_EVERY=%s\nSTUDIO_GATE_MACH_HELD=%s\n' \
+  "${OMEGA_AUTOPILOT:-}" "${STUDIO_RUN:-}" "${STUDIO_DOCS_REV:-}" "${STUDIO_REPAIR:-}" "${STUDIO_GATE_HELD:-}" "${STUDIO_SUITE_EVERY:-}" "${STUDIO_GATE_MACH_HELD:-}" > "$CALLS/$n.env"
 env > "$CALLS/$n.fullenv"
 printf '%s %s\n' "${STUDIO_UNIT_DEADLINE:-unset}" "${STUDIO_UNIT_WRAP_AT:-unset}" > "$CALLS/$n.deadline"
 # #39: a unit session starts under the peers hook, as SessionStart runs it.
@@ -1254,9 +1254,9 @@ test_lanes_models_and_env() {
   LANES_CONFIG='{"overnight": {"model_task": "t-m", "model_final": "f-m", "model_finish": "x-m"}}'; export LANES_CONFIG
   lanes_fixture models integration A:-
   # A runner started under a gate holder must still not pass it on (D17).
-  STUDIO_GATE_HELD=12345; export STUDIO_GATE_HELD
+  STUDIO_GATE_HELD=12345; STUDIO_GATE_MACH_HELD=12345; export STUDIO_GATE_HELD STUDIO_GATE_MACH_HELD
   run_lanes start "$MFP"
-  unset STUDIO_GATE_HELD
+  unset STUDIO_GATE_HELD STUDIO_GATE_MACH_HELD
   for pair in "1 t-m" "2 f-m" "3 x-m"; do set -- $pair
     assert_eq "$2" "$(sed -n 4p "$CALLS/$1.argv" 2>/dev/null)" "call $1 runs with --model $2"
   done
@@ -1264,6 +1264,7 @@ test_lanes_models_and_env() {
   assert_contains "$CALLS/1.env" "^STUDIO_DOCS_REV=[0-9a-f]\{40\}$" "the docs revision"
   assert_contains "$CALLS/1.env" "^OMEGA_AUTOPILOT=1$" "autopilot is on"
   assert_contains "$CALLS/1.env" "^STUDIO_GATE_HELD=$" "STUDIO_GATE_HELD never reaches a session"
+  assert_contains "$CALLS/1.env" "^STUDIO_GATE_MACH_HELD=$" "nor STUDIO_GATE_MACH_HELD (#115 review 7)"
   assert_eq "$P" "$(cat "$CALLS/1.pwd" 2>/dev/null)" "a unit starts in START_DIR"
   assert_eq "/game-dev:execute --one" "$(cat "$CALLS/1.prompt" 2>/dev/null)" "the unit prompt"
 }
@@ -3963,6 +3964,82 @@ test_lanes_runner_gates_uncapped() {
   run_lanes start "$MFP"; unset STUDIO_GATE_MINUTES LANES_PROGRESS; use_gate true
   assert_eq 1 "$(final_gates)" "the final gate ran"
   assert_eq "" "$(cat "$CALLS/gate-env" 2>/dev/null)" "with no STUDIO_GATE_MINUTES"
+}
+# #115: start and --dry-run name the other live runs on the machine; --lanes N caps this run.
+test_lanes_machine_runs_warning() {
+  lanes_fixture mrw integration A:- C:-
+  run_lanes start --dry-run "$MFP"
+  assert_not_contains "$LS_ERR" "other runs live on this machine" "no other live run: no warning"
+  mkdir -p "$HOME/.claude-gamedev/runs"
+  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  printf 'root=/x/phoenix\nstart=/x/phoenix\nrun=/x/overnight-vfx-parity-20261130-095140\npid=%s\nstarted=2026-11-30T15:51:00Z\nsession_minutes=180\nlanes=2\n' "$_d" > "$HOME/.claude-gamedev/runs/overnight-vfx-$_d"
+  printf 'root=/x/old\nstart=/x/old\nrun=/x/overnight-old\npid=%s\n' "$_d" > "$HOME/.claude-gamedev/runs/overnight-old-$_d"
+  printf 'root=/x/dead\nstart=/x/dead\nrun=/x/overnight-dead\npid=999999\nlanes=4\n' > "$HOME/.claude-gamedev/runs/overnight-dead-999999"
+  run_lanes start --dry-run "$MFP"
+  assert_eq 0 "$LS_STATUS" "a warning, not a refusal"
+  assert_contains "$LS_ERR" "warning: other runs live on this machine: .*overnight-vfx-parity-20261130-095140 (phoenix, lanes 2, session_minutes 180)" "a live run with its lanes and session_minutes"
+  assert_contains "$LS_ERR" "warning: other runs live on this machine: .*overnight-old (old, lanes ?, session_minutes ?)" "an entry from before #115: ?"
+  assert_not_contains "$LS_ERR" "overnight-dead" "a dead run is not named"
+  assert_contains "$LS_ERR" " — 2+ lanes live, and this run adds one per chain; they share the machine's heavy gate slots (machine.heavy_slots) — cap this run with --lanes N$" "the lanes together and the fix"
+  run_lanes start --dry-run --lanes 1 "$MFP"
+  assert_eq 0 "$LS_STATUS" "--lanes 1 passes"
+  assert_contains "$LS_ERR" "this run adds up to 1;" "--lanes caps what this run adds"
+  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$HOME"/.claude-gamedev/runs/overnight-*
+}
+test_lanes_lanes_cap() {
+  lanes_fixture lcap integration A:- C:-
+  for _bad in 0 9 x; do
+    run_lanes start --dry-run --lanes "$_bad" "$MFP"
+    assert_eq 2 "$LS_STATUS" "--lanes $_bad is refused"
+    assert_contains "$LS_ERR" "--lanes takes a lane count from 1 to 8" "it says the range"
+  done
+  run_lanes start --lanes 1
+  assert_eq 2 "$LS_STATUS" "--lanes without a manifest is refused"
+  assert_contains "$LS_ERR" "--lanes needs a manifest" "it says why"
+  rm -f "$HOME/.claude-gamedev/runs/last"
+  run_lanes start --lanes=1 "$MFP"
+  assert_eq 0 "$LS_STATUS" "the capped run lands both stories"
+  assert_contains "$(last_lanes_dir)/events.jsonl" '"event":"run_started",.*"max_lanes":1' "two chains, one lane"
+  assert_contains "$HOME/.claude-gamedev/runs/last" '^lanes=1$' "the registry entry names the lanes"
+  assert_contains "$HOME/.claude-gamedev/runs/last" '^session_minutes=90$' "and session_minutes"
+}
+test_lanes_heavy_slots_checked() {
+  LANES_CONFIG='{"machine": {"heavy_slots": 9}}'; export LANES_CONFIG
+  lanes_fixture hsc integration A:-
+  run_lanes start --dry-run "$MFP"
+  assert_eq 2 "$LS_STATUS" "heavy_slots 9 is refused"
+  assert_contains "$LS_ERR" "config machine.heavy_slots must be an integer 1-8, got 9" "named"
+  LANES_CONFIG='{"machine": {"heavy_slots": 3}}'; export LANES_CONFIG
+  lanes_fixture hsc2 integration A:-
+  run_lanes start --dry-run "$MFP"
+  assert_eq 0 "$LS_STATUS" "heavy_slots 3 passes"
+}
+# #115: status shows a live unit's gate wait; an ended unit that mostly waited says so.
+test_lanes_status_gate_wait() {
+  lanes_fixture gwait integration A:-
+  printf 'waitexist %s; noop\n' "$SCEN/release-gw" > "$SCEN/A"
+  ( cd "$P" && exec sh "$RUNNER" start "$MFP" ) > "$TMP/gw.out" 2>&1 & RPID=$!
+  wait_for '[ -s "$(last_lanes_dir)/lanes/1/unit.tag" ]' 60
+  _tag="$(cat "$(last_lanes_dir)/lanes/1/unit.tag")"
+  printf '%s studio-test 30 0 600 main shareable %s\n' "$(date +%s)" "$_tag" >> "$P/.studio/gate.times"
+  printf '%s studio-test 30 0 9000 main shareable other-unit\n' "$(date +%s)" >> "$P/.studio/gate.times"
+  sh -c 'sleep 30; :' studio-gate >/dev/null 2>&1 & _wpid=$!
+  mkdir -p "$P/.studio/gate.slotwait"; printf '%s studio-test %s\n' "$(( $(date +%s) - 60 ))" "$_tag" > "$P/.studio/gate.slotwait/$_wpid"
+  printf '%s studio-test %s\n' "$(( $(date +%s) - 6000 ))" "$_tag" > "$P/.studio/gate.slotwait/999999"
+  sleep 30 & _npid=$!   # a live pid that is no studio-gate (a reused pid): not a wait either
+  printf '%s studio-test %s\n' "$(( $(date +%s) - 6000 ))" "$_tag" > "$P/.studio/gate.slotwait/$_npid"
+  ( cd "$P" && sh "$RUNNER" status ) > "$TMP/st.out" 2>&1
+  assert_contains "$TMP/st.out" "^    1-A-T1 · [0-9]*[sm] · .* · gate wait 11m$" "the unit's rows (600 s) and its live gate's slot wait now (60 s); another unit's rows, a dead waiter's entry and a reused pid's are not counted"
+  # Round 3: the gate line shows the live waiter (the lock alone reads free).
+  assert_contains "$TMP/st.out" "^gate: studio-test waiting for a machine slot (pid $_wpid) for 1m, unit .*1-A-T1\$" "the gate line names the waiting gate"
+  assert_eq 1 "$(grep -c 'waiting for a machine slot' "$TMP/st.out")" "and only the live one"
+  kill "$_wpid" "$_npid" 2>/dev/null; wait "$_wpid" "$_npid" 2>/dev/null
+  rm -f "$P/.studio/gate.slotwait/$_wpid" "$P/.studio/gate.slotwait/999999" "$P/.studio/gate.slotwait/$_npid"
+  : > "$SCEN/release-gw"
+  wait_pid_or_fail "$RPID" 90 "the run ends"
+  assert_contains "$TMP/gw.out" "A T1 · ended: noprog · exit 0 · [0-9.]* min · mostly waiting for the gate (10 of [0-9.]* min)$" "a no-progress unit that mostly waited says so"
+  assert_contains "$(last_lanes_dir)/events.jsonl" '"event":"unit_ended","story":"A",.*"outcome":"noprog",.*"gate_wait_s":600' "its unit_ended carries gate_wait_s"
+  assert_missing "$(last_lanes_dir)/lanes/1/unit.tag" "unit.tag goes with the unit"
 }
 # #59 D9: the gate run cap warning (max x 1.2 against GATE_MIN).
 test_lanes_gate_cap_warning() {
@@ -6680,7 +6757,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_temp
   test_lanes_origin_attached test_lanes_origin_detach test_lanes_origin_detach_refused \
   test_lanes_help_modes test_lanes_left_gate_reaped test_lanes_timed_out_outcome test_lanes_heartbeat \
   test_lanes_activity_verb test_lanes_status_anywhere test_lanes_status_ended_partial test_lanes_watch \
-  test_lanes_unit_caps test_lanes_runner_gates_uncapped test_lanes_gate_cap_warning test_lanes_gate_covers_tests_checked \
+  test_lanes_unit_caps test_lanes_runner_gates_uncapped test_lanes_gate_cap_warning test_lanes_gate_covers_tests_checked test_lanes_machine_runs_warning test_lanes_lanes_cap test_lanes_heavy_slots_checked test_lanes_status_gate_wait \
   test_lanes_preflight_direct_gate_warn test_lanes_direct_gate_red_repairs \
   test_lanes_gate_room_warning test_lanes_gate_times_non_integer test_lanes_check_truth_region test_lanes_gate_log_from_stop test_lanes_story_listed_events test_lanes_unit_env_run_dir \
   test_lanes_held_dependents_wait test_lanes_resume_after_gate_red_runs_gate_repair test_lanes_resume_gate_repairs_counted \
