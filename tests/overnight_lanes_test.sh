@@ -375,6 +375,8 @@ for act in "$@"; do
     "stop "*)         terminal=1; w="$(story_wt)"
                       ( [ -z "$w" ] || cd "$w"; st ledger "Stop: ${act#stop }" ) ;;
     noop)             terminal=1 ;;
+    # orphan: print mode's line for background work it killed (unit_outcome's orphaned).
+    orphan)           printf '%s\n' 'Background tasks still running after 600s; terminating.' >&2 ;;
     hang)             terminal=1; while :; do sleep 1; done ;;
     "exit "*)         terminal=1; code="${act#exit }" ;;
     repair)           terminal=1; w="$(story_wt)"
@@ -3769,6 +3771,22 @@ test_lanes_gate_repair_noprog_holds() {
     "$(story_rows A)" "repair, hold, repair, fresh finish"
   lholds_off
 }
+# #105: an orphaned gate repair's ending carries the orphan note; it still holds.
+test_lanes_gate_repair_orphan_holds() {
+  LANES_CONFIG='{"overnight": {"gate_repairs": 1}}'; export LANES_CONFIG
+  lanes_fixture gro2 integration A:-
+  lholds_on 120
+  printf 'auto\nauto\nstop gate red — x\nauto\n' > "$SCEN/A"
+  printf 'orphan; noop\ngaterepair\n' > "$SCEN/A.gate"
+  lanes_bg
+  wait_for 'is_held A' 60
+  assert_contains "$(last_lanes_dir)/stories/A" "^held gate repair made no progress (orphaned: the session ended its turn with background work running) until " \
+    "an orphaned gate repair holds, the note kept"
+  lverb resume A
+  wait_pid_or_fail "$RPID" 120 "the run finishes"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands after the resume"
+  lholds_off; unset LANES_CONFIG
+}
 # Execute §8: a gate repair cut short at wrap-up writes `Stop: gate repair
 # out of time — …`; the hold's resume goes back to the gate repair, not to a
 # fresh finish (the gate is still red).
@@ -6140,7 +6158,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_temp
   test_lanes_preflight_direct_gate_warn test_lanes_direct_gate_red_repairs \
   test_lanes_gate_room_warning test_lanes_gate_times_non_integer test_lanes_check_truth_region test_lanes_gate_log_from_stop test_lanes_story_listed_events test_lanes_unit_env_run_dir \
   test_lanes_held_dependents_wait test_lanes_resume_after_gate_red_runs_gate_repair test_lanes_resume_gate_repairs_counted \
-  test_lanes_resume_not_gate_red_no_repair_unit test_lanes_gate_repair_noprog_holds test_lanes_resume_after_gate_repair_out_of_time test_lanes_permission_route_note test_lanes_landing_never_holds \
+  test_lanes_resume_not_gate_red_no_repair_unit test_lanes_gate_repair_noprog_holds test_lanes_gate_repair_orphan_holds test_lanes_resume_after_gate_repair_out_of_time test_lanes_permission_route_note test_lanes_landing_never_holds \
   test_lanes_stop_queued_story test_lanes_stop_running_story test_lanes_stop_waiting_story \
   test_lanes_hold_waiting_story_holds_at_start test_lanes_hold_running_then_resume test_lanes_run_stop_held_was_held \
   test_lanes_push_rejected_first_unit_holds test_lanes_origin_check_localcommit_holds \

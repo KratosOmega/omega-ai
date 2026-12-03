@@ -158,7 +158,9 @@ stories as parallel lanes of dependency chains:
   story's worktree, where the PR branch is checked out, so a merge script that
   checks `HEAD` sees the PR head; the script is that worktree's copy only when
   it matches the start checkout's, and a story that changed it stops at
-  landing. Sessions never merge in either mode.
+  landing. Sessions never merge in either mode: inside a unit the
+  `godot-guard.sh` hook refuses a run of the merge script (naming it in
+  `git add`, a commit message or a ledger line is fine).
 - A story's finish runs its full gate once per session. A red gate is not the
   end: the runner launches a gate-repair session, which fixes the failure and
   re-runs only the failing tests, then a fresh finish, which runs the full gate
@@ -492,7 +494,7 @@ studios/<name>/
 ├── skills/ agents/ hooks/       plugin content, loaded live via --plugin-dir
 ├── bin/                         toolkit, linked into the config root and put on PATH
 │   ├── studio-overnight         overnight runner: one fresh session per unit to a draft PR
-│   ├── godot-cmd.awk            the Godot command detector, shared by godot-guard and studio-brief
+│   ├── godot-cmd.awk            the Godot and merge-script command detector, shared by godot-guard and studio-brief
 │   ├── checkpoint.awk           a task's newest checkpoint ledger line, shared by studio-overnight and studio-brief
 │   ├── overnight-allow.txt      the runner's allow list: gate verbs, gated Godot (data)
 │   ├── model-prices.tsv         per-model USD prices for a killed unit's cost estimate (data)

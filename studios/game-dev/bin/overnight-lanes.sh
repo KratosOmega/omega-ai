@@ -801,9 +801,9 @@ land_repair() {
   fi
   _lr_o="$(unit_outcome)"
   case "$_lr_o" in
-    "timed out") row "$n" repair "timed out"; story_write "$1" "stopped repair timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
-    stalled) row "$n" repair stalled; story_write "$1" "stopped repair stalled$(stall_note)$UNIT_DENY_NOTE" ;;
-    *) row "$n" repair "$_lr_o"; story_write "$1" "stopped repair made no progress$(orphan_note "$_lr_o")$UNIT_DENY_NOTE" ;;
+    "timed out") row "$n" repair "timed out"; story_write "$1" "stopped $(dl)repair timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
+    stalled) row "$n" repair stalled; story_write "$1" "stopped $(dl)repair stalled$(stall_note)$UNIT_DENY_NOTE" ;;
+    *) row "$n" repair "$_lr_o"; story_write "$1" "stopped $(dl)repair made no progress$(orphan_note "$_lr_o")$UNIT_DENY_NOTE" ;;
   esac
   return 1
 }
@@ -853,9 +853,9 @@ gate_repair() {
   if [ "$_gr_a" -gt "$_gr_b" ]; then row "$n" gate-repair progress; story_write "$1" running; return 0; fi
   _gr_o="$(unit_outcome)"
   case "$_gr_o" in
-    "timed out") row "$n" gate-repair "timed out"; ENDING="gate repair timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
-    stalled) row "$n" gate-repair stalled; ENDING="gate repair stalled$(stall_note)$UNIT_DENY_NOTE" ;;
-    *) row "$n" gate-repair "$_gr_o"; ENDING="gate repair made no progress$(orphan_note "$_gr_o")$UNIT_DENY_NOTE" ;;
+    "timed out") row "$n" gate-repair "timed out"; ENDING="$(dl)gate repair timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
+    stalled) row "$n" gate-repair stalled; ENDING="$(dl)gate repair stalled$(stall_note)$UNIT_DENY_NOTE" ;;
+    *) row "$n" gate-repair "$_gr_o"; ENDING="$(dl)gate repair made no progress$(orphan_note "$_gr_o")$UNIT_DENY_NOTE" ;;
   esac
   # A halt that ended the unit (or arrived while it ran) names the story's end.
   ! lane_halt || ENDING="$(lane_halt_reason)"
@@ -959,9 +959,9 @@ sync_repair() {
   fi
   _sr_o="$(unit_outcome)"
   case "$_sr_o" in
-    "timed out") row "$n" sync-repair "timed out"; ENDING="sync repair: timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
-    stalled) row "$n" sync-repair stalled; ENDING="sync repair: stalled$(stall_note)$UNIT_DENY_NOTE" ;;
-    *) row "$n" sync-repair "$_sr_o"; ENDING="sync repair: no progress$(orphan_note "$_sr_o")$UNIT_DENY_NOTE" ;;
+    "timed out") row "$n" sync-repair "timed out"; ENDING="$(dl)sync repair: timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
+    stalled) row "$n" sync-repair stalled; ENDING="$(dl)sync repair: stalled$(stall_note)$UNIT_DENY_NOTE" ;;
+    *) row "$n" sync-repair "$_sr_o"; ENDING="$(dl)sync repair: no progress$(orphan_note "$_sr_o")$UNIT_DENY_NOTE" ;;
   esac
   # A halt that ended the unit (or arrived while it ran) names the story's end.
   ! lane_halt || ENDING="$(lane_halt_reason)"

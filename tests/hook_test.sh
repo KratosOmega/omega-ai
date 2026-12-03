@@ -1011,7 +1011,7 @@ test_skill_bootstrap_stage_line() {
 # godot_guard INPUT_JSON — run the Godot guard on a Bash call; asserts exit 0; stdout in $TMP/ap.out.
 godot_guard() {
   ptu_in Bash "$1" > "$TMP/gg.in"; _gst=0
-  sh "$GODOT_GUARD" < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
+  ( unset STUDIO_UNIT_TAG; sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
   assert_eq 0 "$_gst" "the Godot guard exits 0"
 }
 # gg_c JSON_CMD SEGMENT — JSON_CMD is refused (c); its retry is SEGMENT and
@@ -1206,6 +1206,287 @@ test_godot_guard_never_blocks_on_bad_input() {
     assert_allowed "and no decision ($raw)"
   done
 }
+# ---- #113: verdict m — a unit running the merge script (never naming it) ----
+# mg_proj NAME VALUE — a git repo "$TMP/mg NAME" whose .studio/config.json sets
+# merge_command to VALUE (JSON text); sets MQ (physical path).
+mg_proj() {
+  MQ="$TMP/mg $1"; mkdir -p "$MQ/.studio" "$MQ/.github/scripts"; ( cd "$MQ" && git init -q ) >/dev/null 2>&1
+  printf '{\n  "engine": "godot4",\n  "merge_command": "%s"\n}\n' "$2" > "$MQ/.studio/config.json"
+  MQ="$(cd "$MQ" && pwd -P)"
+}
+# mg_guard DIR JSON_CMD [TAG [START_DIR]] — the guard with cwd DIR, STUDIO_UNIT_TAG=TAG
+# when given and not -, STUDIO_START_DIR when given; exit 0 asserted; stdout
+# $TMP/ap.out, stderr $TMP/ap.err.
+mg_guard() {
+  # The payload's cwd is DIR, as Claude Code sends the session's cwd.
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$(cd "$1" && pwd -P)" "$2" > "$TMP/gg.in"; _gst=0
+  ( cd "$1" || exit 9; unset STUDIO_UNIT_TAG STUDIO_START_DIR
+    [ "${3:--}" = - ] || { STUDIO_UNIT_TAG="$3"; export STUDIO_UNIT_TAG; }
+    [ -z "${4:-}" ] || { STUDIO_START_DIR="$4"; export STUDIO_START_DIR; }
+    sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err" || _gst=$?
+  assert_eq 0 "$_gst" "the Godot guard exits 0"
+}
+# assert_m_denied MSG [SCRIPT] — an m deny naming SCRIPT (default
+# .github/scripts/merge.sh), valid JSON, quiet stderr, no Godot use line.
+assert_m_denied() {
+  assert_denied "$1"
+  assert_contains "$TMP/ap.out" "refused running the project's merge script \`${2:-.github/scripts/merge.sh}\` (merge_command) inside an overnight unit" "$1: the m sentence"
+  assert_contains "$TMP/ap.out" 'naming the script in a command, a commit message or a ledger line is allowed' "$1: says naming it is fine"
+  assert_not_contains "$TMP/ap.out" 'Run a test file' "$1: no Godot use line"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "$1: valid JSON"; else _fail "$1: valid JSON"; fi
+  assert_eq "" "$(cat "$TMP/ap.err")" "$1: nothing on stderr"
+}
+MG_VAL='.github/scripts/merge.sh <pr>'
+test_guard_merge_denied() {
+  mg_proj d "$MG_VAL"
+  for c in '.github/scripts/merge.sh 2189' 'bash .github/scripts/merge.sh 2189' 'sh -x .github/scripts/merge.sh 1' \
+           'env A=1 .github/scripts/merge.sh 1 | tail -3' '. .github/scripts/merge.sh' 'timeout 60 .github/scripts/merge.sh 1' \
+           'cd /x && \"$PWD/.github/scripts/merge.sh\" 7'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "denied in a unit: $c"
+  done
+  # Review fix 2: a relative path resolves against the call's cwd, so the script's own dir is no bypass.
+  mg_guard "$MQ/.github/scripts" './merge.sh 2189' u1; assert_m_denied "cwd .github/scripts: ./merge.sh is the script"
+}
+test_guard_merge_allowed() {
+  mg_proj a "$MG_VAL"
+  for c in 'git add .github/scripts/merge.sh' 'git -C /w add .github/scripts/merge.sh tools/x.py' \
+           'git commit -m \"KAN-1961: merge.sh tsc step runs at the build heap\"' 'bash -n .github/scripts/merge.sh' \
+           'cat .github/scripts/merge.sh' 'grep -n x .github/scripts/merge.sh' 'sed -n 855,872p .github/scripts/merge.sh' \
+           'studio-state ledger \"Repair: land — merge.sh refused #2189 at tsc\"' \
+           'studio-state ledger \"Stop: T1 commit refused — git add .github/scripts/merge.sh\"' 'echo merge.sh' 'vim .github/scripts/merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "allowed in a unit: $c"
+  done
+}
+test_guard_merge_shell_forms() {
+  mg_proj s "$MG_VAL"
+  mg_guard "$MQ" 'bash -o pipefail .github/scripts/merge.sh 1' u1; assert_m_denied "-o takes its word"
+  mg_guard "$MQ" 'bash -- .github/scripts/merge.sh 1' u1; assert_m_denied "-- ends the options"
+  for c in "sh -c '.github/scripts/merge.sh 1'" "bash -lc 'echo x'" 'bash -n -x .github/scripts/merge.sh' 'bash -xn .github/scripts/merge.sh' \
+           'source ./other.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "not m: $c"
+  done
+  mg_guard "$MQ" 'Godot --import . ; .github/scripts/merge.sh 1' u1
+  assert_denied "Godot c and m in one call"
+  assert_contains "$TMP/ap.out" 'Run it as: studio-gate godot -- Godot --import \.\\ngame-dev: refused running the project' "c first, then m"
+  assert_contains "$TMP/ap.out" 'Run a test file' "the use line follows when a Godot verdict is there"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "c+m: valid JSON"; else _fail "c+m: valid JSON"; fi
+}
+test_guard_merge_scope_and_fail_open() {
+  mg_proj f "$MG_VAL"
+  mg_guard "$MQ" '.github/scripts/merge.sh 1'; assert_allowed "outside a unit (no STUDIO_UNIT_TAG) a person may run it"
+  assert_eq "" "$(cat "$TMP/ap.err")" "and nothing on stderr"
+  mkdir -p "$TMP/mg plain"; ( cd "$TMP/mg plain" && git init -q ) >/dev/null 2>&1
+  mg_guard "$TMP/mg plain" '.github/scripts/merge.sh 1' u1 "$MQ"; assert_m_denied "a configless tree reads STUDIO_START_DIR's"
+  ( cd "$MQ" && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m i && git worktree add -q --detach "$TMP/mg wt" ) >/dev/null 2>&1
+  mg_guard "$TMP/mg wt" '.github/scripts/merge.sh 1' u1; assert_m_denied "a linked worktree without one reads the main worktree's"
+  mkdir -p "$TMP/mg nogit/.studio"; cp "$MQ/.studio/config.json" "$TMP/mg nogit/.studio/"
+  mg_guard "$TMP/mg nogit" '.github/scripts/merge.sh 1' u1; assert_allowed "outside git with no START: nothing read"
+  mg_proj none x; printf '{"engine":"godot4"}\n' > "$MQ/.studio/config.json"
+  mg_guard "$MQ" '.github/scripts/merge.sh 1' u1; assert_allowed "no merge_command: nothing guarded"
+  mg_proj ro "$MG_VAL"; chmod 000 "$MQ/.studio/config.json"
+  mg_guard "$MQ" '.github/scripts/merge.sh 1' u1; assert_allowed "an unreadable config: allowed"
+  assert_eq "" "$(cat "$TMP/ap.err")" "quietly"
+  chmod 644 "$MQ/.studio/config.json"
+  mg_guard "$MQ" 'Godot --headless --path .' u1; assert_denied "the Godot verdicts still work in a unit"
+}
+test_guard_merge_unsafe_value() {
+  mg_proj u1 './x$y.sh <pr>'
+  mg_guard "$MQ" './x$y.sh 1' u1; assert_allowed "a \$ in the script: unguarded (fail open)"
+  mg_guard "$MQ" 'Godot --import . ; ./x$y.sh 1' u1; assert_denied "a Godot call beside it is still refused"
+  TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "valid JSON beside an unsafe value"; else _fail "valid JSON beside an unsafe value"; fi
+  mg_proj u2 "'./q.sh' <pr>"
+  mg_guard "$MQ" './q.sh 1' u1; assert_m_denied "single quotes around the word are removed (and the leading ./)" q.sh
+  mg_proj u3 'sh -e scripts/m.sh <pr>'
+  mg_guard "$MQ" 'scripts/m.sh 1' u1; assert_m_denied "a sh-wrapped value guards its script" scripts/m.sh
+}
+# ---- Review fixes (#119): heredoc bodies are opaque, path-tail matching, interpreters, command -v ----
+# A "$(cat <<'EOF' … EOF)" body is never read as commands, whatever quotes it holds.
+test_guard_merge_heredoc_body() {
+  mg_proj h "$MG_VAL"
+  for c in 'git commit -m \"$(cat <<'"'"'EOF'"'"'\nfix: say \"hi\n.github/scripts/merge.sh is the runner job.\nEOF\n)\"' \
+           'git commit -m \"$(cat <<EOF\nfix: it'"'"'s quick\n.github/scripts/merge.sh 2189\nEOF\n)\"' \
+           'git commit -m \"$(cat <<-\"EOF\"\n\tsay \"x\n\t.github/scripts/merge.sh 1\n\tEOF\n)\"' \
+           'gh pr create --title x --body \"$(cat <<'"'"'EOF'"'"'\n## Summary\n- it'"'"'s faster: `.github/scripts/merge.sh 1` no longer used\nEOF\n)\"' \
+           'echo \"$(cat <<'"'"'EOF'"'"'\nsay \"x\n.github/scripts/merge.sh 1' \
+           'echo \"$(unclosed \"x\n.github/scripts/merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "a heredoc body or an unclosed \$( is opaque: $c"
+  done
+  mg_guard "$MQ" 'x=\"$(date)\"; .github/scripts/merge.sh 1' u1; assert_m_denied "after a closed \"\$(…)\" parsing goes on"
+  mg_guard "$MQ" 'git commit -m \"$(cat <<'"'"'EOF'"'"'\nbody \"x\nEOF\n)\" && .github/scripts/merge.sh 1' u1; assert_m_denied "and after a heredoc \"\$(…)\" too"
+  godot_guard '{"command":"Godot --import . ; echo \"$(cat <<'"'"'EOF'"'"'\nit'"'"'s \"x\nEOF\n)\""}'; assert_denied "a Godot call beside a heredoc body is still refused"
+  _many="$(awk 'BEGIN { for (i = 0; i < 3000; i++) printf "$( "; }')"
+  mg_guard "$MQ" "echo \\\"$_many\\\"" u1; assert_allowed "3000 unclosed \$( fail open"
+}
+# Review fix 2: relative paths resolve against the call's cwd, and cd segments
+# move it; an unresolvable cd fails closed for the script's basename only.
+test_guard_merge_cwd_and_cd() {
+  mg_proj cd "$MG_VAL"; mkdir -p "$MQ/other" "$MQ/web-tools"; : > "$MQ/other/merge.sh"
+  for c in 'cd .github/scripts && ./merge.sh 1' 'cd .github/scripts; ./merge.sh 1' '(cd .github/scripts; sh merge.sh 1)' \
+           '(cd .github/scripts && ./merge.sh 1)' 'cd .github && cd scripts && ./merge.sh 1' 'cd web-tools && ../.github/scripts/merge.sh 1' \
+           'cd \"$D\" && ./merge.sh 1' 'cd $(git rev-parse --show-toplevel)/x && ./merge.sh 1' 'cd ~/x && sh merge.sh' 'pushd .github/scripts && ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "cd then the script: $c"
+  done
+  mg_guard "$MQ/web-tools" '../.github/scripts/merge.sh 1' u1; assert_m_denied "cwd web-tools: ../.github/scripts/merge.sh"
+  for c in 'cd other && ./merge.sh 1' 'cd other && sh merge.sh' '(cd .github/scripts); ./merge.sh 1' 'cd \"$D\" && ./build.sh' \
+           'cd .github/scripts && cat merge.sh' 'cd .github/scripts && git add merge.sh' 'cd .github/scripts && bash -n merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "not the script: $c"
+  done
+  mg_guard "$MQ/other" './merge.sh 1' u1; assert_allowed "cwd other: an unrelated merge.sh"
+  mg_guard "$MQ/.github/scripts" 'git commit -m \"$(cat <<'"'"'EOF'"'"'\n./merge.sh is fixed\nEOF\n)\"' u1; assert_allowed "commit text naming it from its dir"
+}
+# Review 2 (#119): a cd that may not have run widens the cwd set; spelling,
+# case, absolute wrappers and indirect shells never hide the merge script.
+_q="'"
+test_guard_merge_review2_cd() {
+  mg_proj r2 'merge.sh <pr>'; mkdir -p "$MQ/docs"; : > "$MQ/merge.sh"
+  for c in 'true || cd docs; ./merge.sh 1' 'cd nope; ./merge.sh 1' 'cd docs; ./merge.sh 1' 'cd docs | ./merge.sh 1' \
+           'f(){ cd docs; }; ./merge.sh 1' 'cd docs & ./merge.sh 1' 'if false; then cd docs; fi; ./merge.sh 1' \
+           'false && cd docs; ./merge.sh 1' 'cd docs && x || ./merge.sh 1' \
+           'pushd +1 && ./merge.sh 1' 'cd -L docs; ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "a cd that may not have run: $c" merge.sh
+  done
+  # Guards: denied before review 2 too, kept so they stay denied.
+  for c in 'cd docs && cd .. && ./merge.sh 1' 'cd - && ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "guard: $c" merge.sh
+  done
+  for c in 'cd docs && ./merge.sh 1' 'cd nope && ./merge.sh 1' '(cd docs; x); cd docs && ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "a cd that starts its list, && after it: $c"
+  done
+}
+test_guard_merge_review2_spelling() {
+  mg_proj r2s 'merge.sh <pr>'
+  for c in "./mer${_q}${_q}ge.sh 1" './merge\\.sh 1' './mer\"ge\".sh 1' './mer\\\nge.sh 1' './MERGE.sh 1' './Merge.SH 1' \
+           '/usr/bin/env ./merge.sh 1' '/usr/bin/nice ./merge.sh 1' '/usr/bin/time ./merge.sh 1' '/usr/bin/nohup ./merge.sh 1' \
+           'eval ./merge.sh 1' 'ksh ./merge.sh 1' 'mksh ./merge.sh' 'csh ./merge.sh' 'tcsh ./merge.sh' \
+           'sh < merge.sh' 'bash <merge.sh' 'exec -a x ./merge.sh 1' './merg*.sh 1' './m?rge.sh 1' \
+           'bash <<< ./merge.sh' 'bash <<<./merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "spelled, cased, wrapped or indirect: $c" merge.sh
+  done
+  for c in 'cat merge.sh' 'git add MERGE.sh' 'echo ./merg*.sh' 'ls ./m?rge.sh' 'sh -n merge.sh' 'cat <<< ./merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "a mention, not a run: $c"
+  done
+}
+# Review 2 (#119): invalid bytes in config.json under a UTF-8 locale do not empty the script (sed runs under LC_ALL=C).
+test_guard_merge_review2_locale() {
+  mg_proj r2l 'merge.sh <pr>'; printf '{\n  "engine": "g\377odot",\n  "merge_command": "merge.sh <pr>"\n}\n' > "$MQ/.studio/config.json"
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"./merge.sh 1"}}\n' "$MQ" > "$TMP/gg.in"
+  ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_m_denied "an invalid byte in config.json under a UTF-8 locale" merge.sh
+}
+# Review 3 (#119): [ and [[ run words, ! before a cd, eval and builtin cd,
+# $'…' quoting, a shell fed by a pipe, sh - and 0<, options with an argument,
+# an awk error, and a long chain of cds.
+test_guard_merge_review3() {
+  mg_proj r3 'merge.sh <pr>'; mkdir -p "$MQ/docs"; : > "$MQ/merge.sh"
+  for c in 'if [[ -d docs ]]; then ./merge.sh 1; fi' '[ -x ./merge.sh ] && ./merge.sh 1' '! cd nope && ./merge.sh 1' \
+           'cd docs && eval cd .. && ./merge.sh 1' 'cd docs && builtin cd .. && ./merge.sh 1' \
+           "./merge.s\$${_q}h${_q} 1" './merge.s$\"h\" 1' "bash \$${_q}merge.sh${_q}" \
+           'echo ./merge.sh | sh' 'cat merge.sh | bash' 'sh - < merge.sh' 'sh 0<merge.sh' \
+           'bash -O extglob merge.sh' 'bash --rcfile x merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "review 3: $c" merge.sh
+  done
+  for c in '[ -f merge.sh ]' 'test -x ./merge.sh' '[[ -x merge.sh ]] && echo ok' 'cd docs &&\n./merge.sh 1' 'echo hi | sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "review 3, not a run: $c"
+  done
+  godot_guard '{"command":"[ -f x ] && godot --headless -s a.gd"}'; assert_denied "a [ test before a Godot run (the detector does not crash)"
+}
+# Review 3 (#119): an awk error never means allow.
+test_guard_merge_review3_awk_error() {
+  mkdir -p "$TMP/brk/hooks" "$TMP/brk/bin"; cp "$GODOT_GUARD" "$TMP/brk/hooks/godot-guard.sh"
+  printf 'BEGIN { exit 2 }\n' > "$TMP/brk/bin/godot-cmd.awk"
+  mg_proj r3e 'merge.sh <pr>'
+  for c in './merge.sh 1' 'Godot --headless --import .'; do
+    printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$MQ" "$c" > "$TMP/gg.in"
+    ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+    assert_denied "the detector failed: $c is refused"
+    assert_contains "$TMP/ap.out" 'could not parse' "and says the guard could not parse it ($c)"
+    TESTS_RUN=$((TESTS_RUN + 1)); if json_ok "$TMP/ap.out"; then _pass "valid JSON ($c)"; else _fail "valid JSON ($c)"; fi
+  done
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls -la"}}\n' "$MQ" > "$TMP/gg.in"
+  ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_allowed "the detector failed on a text naming neither script nor Godot: allowed"
+}
+# Review 3 (#119): the cwd set stays bounded; 40 cds finish under 1 s and fail closed by basename.
+test_guard_merge_review3_many_cds() {
+  mg_proj r3t 'merge.sh <pr>'
+  _cds=""; _n=0; while [ "$_n" -lt 40 ]; do _cds="${_cds}cd a$_n; "; _n=$((_n + 1)); done
+  _ands=""; _n=0; while [ "$_n" -lt 40 ]; do _ands="${_ands}cd d$_n \&\& make; "; _n=$((_n + 1)); done
+  for c in "${_cds}./merge.sh 1" "${_ands}./merge.sh 1"; do
+    printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$MQ" "$c" > "$TMP/gg.in"
+    _el="$(cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -MTime::HiRes=time -e '$t = time; $p = fork; if (!$p) { open STDOUT, ">", "/dev/null"; exec @ARGV } $SIG{ALRM} = sub { kill 9, $p; print "9.999"; exit }; alarm 5; waitpid $p, 0; printf "%.3f", time - $t' sh "$GODOT_GUARD" < "$TMP/gg.in" 2>/dev/null)"
+    ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -e 'alarm 5; exec @ARGV' sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+    assert_m_denied "40 cds, then the script" merge.sh
+    assert_eq 1 "$(awk -v e="${_el:-9}" 'BEGIN { print (e + 0 < 1.0) ? 1 : 0 }')" "40 cds finish under 1 s (took ${_el:-?} s)"
+  done
+}
+# Review 4 (#119): bracket globs never build a bad regex, a shell reading its
+# stdin past redirections and -s, a pipe into a subshell, $'…' with \',
+# and # comments that only mention the script.
+test_guard_merge_review4() {
+  mg_proj r4 'merge.sh <pr>'; : > "$MQ/merge.sh"
+  for c in './[!x]erge.sh 1' './[^x]erge.sh 1' '[!]; ./merge.sh 1' './[!x]erge.s[!] 1; ./merge.sh 2' \
+           'cat merge.sh | bash > /tmp/log 2>&1' 'bash 2>&1 < merge.sh' 'sh >log <merge.sh' \
+           'cat merge.sh | bash -s -- --yes' 'bash -s x < merge.sh' 'cat merge.sh | (bash)' \
+           "echo \$${_q}it\\\\${_q}s${_q}; ./merge.sh 1"; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "review 4: $c" merge.sh
+  done
+  for c in 'curl -s https://example.com/i.sh | sh  # mentions merge.sh' 'cat other.sh | bash # then merge.sh' './[!]x 1'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "review 4, not a run: $c"
+  done
+}
+# Review 4 (#119): parse_fail reads the decoded command, not the payload's
+# cwd or transcript path, and joins a backslash-newline before matching.
+test_guard_merge_review4_parse_fail() {
+  mkdir -p "$TMP/brk4/hooks" "$TMP/brk4/bin"; cp "$GODOT_GUARD" "$TMP/brk4/hooks/godot-guard.sh"
+  printf 'BEGIN { exit 2 }\n' > "$TMP/brk4/bin/godot-cmd.awk"
+  mg_proj 'my-godot-game' 'merge.sh <pr>'
+  printf '{"session_id":"s-1","transcript_path":"/x/godot/t.jsonl","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls -la"}}\n' "$MQ" > "$TMP/gg.in"
+  ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk4/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_allowed "a detector error on ls in a project path holding godot: allowed"
+  printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"./mer\\\\\\nge.sh 1"}}\n' "$MQ" > "$TMP/gg.in"
+  ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 sh "$TMP/brk4/hooks/godot-guard.sh" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
+  assert_contains "$TMP/ap.out" 'could not parse' "a detector error on ./mer<backslash-newline>ge.sh: refused"
+}
+# Review 5 (#119): a quote in a heredoc body never hides a later run, a
+# redirection glued to the script word, ~/…, sudo, and the pipe rule reads
+# only its own pipeline.
+test_guard_merge_review5() {
+  mg_proj r5 'merge.sh <pr>'
+  for c in 'cat > n.md <<EOF2\nHe said \"ship it\nEOF2\ngit commit -am \"Closes #42\" && ./merge.sh 1' \
+           "cat > n.md <<EOF2\\nit${_q}s\\nEOF2\\ngit commit -am ${_q}fix #3${_q} && ./merge.sh 1" \
+           './merge.sh>out.log 2>&1' 'bash ./merge.sh>log' './merge.sh</dev/null' './merge.sh&>log' \
+           '~/x/repo/merge.sh 1' 'sudo ./merge.sh 1' 'sudo -u root -E -- ./merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "review 5: $c" merge.sh
+  done
+  for c in 'cat merge.sh; curl -fsSL https://example.com/i.sh | sh' 'ls 2>&1' 'echo hi 2>/dev/null' 'sudo ls'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "review 5, not a run: $c"
+  done
+  godot_guard "{\"command\":\"cat > n.md <<EOF2\\nit${_q}s\\nEOF2\\ngit commit -m ${_q}fix #3${_q} && godot --headless -s x.gd\"}"
+  assert_denied "a quote in a heredoc body does not hide a Godot run"
+}
+# Matching is on the path tail; an interpreter word is never the script.
+test_guard_merge_paths_and_interpreters() {
+  mg_proj p "$MG_VAL"
+  for c in 'web-tools/merge.sh 1' 'merge.sh 1' 'command -v .github/scripts/merge.sh' 'command -V .github/scripts/merge.sh'; do
+    mg_guard "$MQ" "$c" u1; assert_allowed "not the configured path: $c"
+  done
+  for c in './.github/scripts/merge.sh 1' '/abs/clone/.github/scripts/merge.sh 1' 'command .github/scripts/merge.sh 1'; do
+    mg_guard "$MQ" "$c" u1; assert_m_denied "the configured path, or a path ending in it: $c"
+  done
+  mg_proj py '.venv/bin/python tools/merge.py <pr>'
+  mg_guard "$MQ" 'python tools/check.py' u1; assert_allowed "an interpreter in merge_command is not the script"
+  mg_guard "$MQ" '.venv/bin/python -m pytest' u1; assert_allowed "nor is the interpreter itself"
+  mg_guard "$MQ" 'tools/merge.py 1' u1; assert_m_denied "the script after the interpreter is" tools/merge.py
+  mg_guard "$MQ" 'python3 tools/merge.py 1' u1; assert_m_denied "run through an interpreter too" tools/merge.py
+  mg_proj root 'merge.sh <pr>'
+  mg_guard "$MQ" './merge.sh 1' u1; assert_m_denied "a root-level script matches its bare name" merge.sh
+  for v in 'script/test <pr>' '/usr/bin/make merge <pr>' 'npx merge-it <pr>' 'uv run merge <pr>'; do
+    mg_proj odd "$v"
+    for c in 'test -f foo' 'make build' 'npx tsc' 'uv run pytest' 'script/test 1'; do
+      mg_guard "$MQ" "$c" u1; assert_allowed "merge_command '$v' guards nothing: $c"
+    done
+  done
+}
 
 WT_GUARD="$STUDIO_DIR/hooks/worktree-guard.sh"
 STATE_BIN_H="$STUDIO_DIR/bin/studio-state"
@@ -1368,11 +1649,13 @@ test_lanes_guard_message_is_valid_json() {
 # exclusive-scan: test_worktree_guard_denies_bare_calls_in_story out (static) verdicts only; no clock
 # exclusive-scan: test_worktree_guard_names_the_story_worktree out (static) verdicts only; no clock
 # exclusive-scan: test_worktree_guard_off_outside_stories out (static) verdicts only; no clock
-TESTS_EXCLUSIVE="test_inbox_hook_silent_outside_units"
+# exclusive-scan: test_guard_merge_review3_many_cds in (a) asserts the hook returns under a 1 s ceiling for 40 cds (the cwd set once grew exponentially)
+TESTS_EXCLUSIVE="test_inbox_hook_silent_outside_units test_guard_merge_review3_many_cds"
 run_tests test_lanes_guard_registered test_lanes_guard_denies_commit_with_lanes_line test_lanes_guard_git_C_and_cd_forms test_lanes_guard_working_tree_am test_lanes_guard_allows_clean_and_head_keys test_lanes_guard_ignores_other_commands test_lanes_guard_malformed_input test_lanes_guard_message_is_valid_json \
   test_worktree_guard_registered test_worktree_guard_denies_bare_calls_in_story test_worktree_guard_names_the_story_worktree test_worktree_guard_off_outside_stories test_godot_guard_registered test_godot_guard_denies_headless_boot test_godot_guard_denies_hand_built_gut \
   test_godot_guard_allows test_godot_guard_skips_heredocs_and_comments test_godot_guard_single_quotes test_godot_guard_variables_wrappers_and_speed test_godot_guard_never_blocks_on_bad_input \
   test_godot_guard_refuses_script_import test_godot_guard_redirections test_godot_guard_message_is_valid_json test_godot_guard_missing_detector_allows \
+  test_guard_merge_denied test_guard_merge_allowed test_guard_merge_shell_forms test_guard_merge_scope_and_fail_open test_guard_merge_unsafe_value test_guard_merge_heredoc_body test_guard_merge_paths_and_interpreters test_guard_merge_cwd_and_cd test_guard_merge_review2_cd test_guard_merge_review2_spelling test_guard_merge_review2_locale test_guard_merge_review3 test_guard_merge_review3_awk_error test_guard_merge_review3_many_cds test_guard_merge_review4 test_guard_merge_review4_parse_fail test_guard_merge_review5 \
   test_session_start_stage_per_checkout test_session_start_take_hint \
   test_session_start_never_writes test_skill_bootstrap_stage_line test_hook_files test_hook_output_shape test_hook_defaults_from_studio_json \
   test_hook_reads_project_config test_hook_partial_config_falls_back test_hook_escapes_json \
