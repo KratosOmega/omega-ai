@@ -94,7 +94,10 @@ envelope, in this order:
   The `task_timeouts` bound's hold reads `timed out on T<n> (session_minutes N;
   <k> capped units) — checkpoint: <text>` (the label's checkpoint, else the head
   of the runner's fallback note); the `max_units_per_task` bound's hold reads
-  `no finish on T<n> after <k> units — checkpoint: <text>` (#114); a `no
+  `no finish on T<n> after <k> units — checkpoint: <text>` (#114); a failed
+  debug repair (#69) holds with `debug repair made no progress — after
+  <reason>`, `debug repair timed out (session_minutes N) — after <reason>` or
+  `debug repair stalled (…) — after <reason>`; a `no
   progress on <label>` hold may end with `— checkpoint: <text>` too. To detect an operator stop, read the
   `control` event (action `stop`) and the story's next terminal `story_state`.
 - A hold writes `story_state` held, then (unless resumed or ended first) one
@@ -106,7 +109,7 @@ envelope, in this order:
 |---|---|---|
 | `run_started` | `mode`, `max_lanes`, `hold_minutes` | `mode`: `single`, `integration`, `direct`; `max_lanes` and `hold_minutes` are numbers |
 | `story_listed` | `story`, `chain`, `depends` | `chain` is a number; `depends` is an array of story ids; one per story, right after `run_started`; together they are the queue |
-| `story_state` | `story`, `state`, `why`, `until` | `state`: `queued`, `waiting`, `running`, `repair`, `gate-repair`, `sync-repair`, `held`, `landing`, `landed`, `stopped`, `skipped`; `why` only for held, stopped, skipped; `until` only for held (ISO-8601 UTC) |
+| `story_state` | `story`, `state`, `why`, `until` | `state`: `queued`, `waiting`, `running`, `repair`, `gate-repair`, `sync-repair`, `debug-repair`, `held`, `landing`, `landed`, `stopped`, `skipped`; `why` only for held, stopped, skipped; `until` only for held (ISO-8601 UTC) |
 | `story_synced` | `story`, `refs`, `sha`, `skipped`, `failed` | merged: `refs` (array, in merge order) and `sha` (the new head); `skipped`: `no-worktree`, `dirty`, `ahead`; `failed`: `fetch`, `merge-tree`, `merge`, `push`; no event when every ref is already merged; a merged line comes before a later `failed` one |
 | `unit_started` | `story`, `unit`, `label`, `model` | `unit` is the unit tag; `label` is for example `repair`, without the story id |
 | `unit_ended` | `story`, `unit`, `label`, `outcome`, `usd`, `usd_est` | `outcome`: `progress`, `partial` (a capped unit with one or more of its own commits pushed; #114: an uncapped one, not stalled or orphaned, that pushed commits of its own or moved its task's checkpoint), `done`, `stop`, `noprog`, `timed out`, `stalled`, `orphaned`; `usd` is a number: the session's result cost, or, when it left no result event (killed at its cap), an estimate from its transcript, calibrated per model; `usd_est` is `true` on an estimate and absent otherwise (the Multica mirror shows it as `≈$x.xx`); logs written before estimates may hold `usd` `null` |

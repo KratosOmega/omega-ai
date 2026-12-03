@@ -395,6 +395,12 @@ and in the same session, before anything is printed:
    a substitute. Ask all of them, three or four per `AskUserQuestion`, each
    option with its Gains and Costs (CLAUDE.md's Decision Questions), until
    none is left, and write each answer into `## Decisions`.
+   A `## Decisions` clause of the form "stop (the run) if X", where X is a
+   defect (a failing test, a mismatch, nondeterminism) and not a decision, is
+   itself a finding. Rewrite it as "diagnose X; stop only if Y", where Y is a
+   human-owned decision. Example: "if twin cooks differ at --fixed-fps 60,
+   stop" becomes "find the leaked state; stop only if cook N also differs
+   between processes". The literal form is `diagnose X; stop only if Y`.
 3. Run `studio-state ledger "Decisions swept <id>"`, then commit the plan and
    `.studio/ledger`: `git add <plan path> .studio/ledger`, then, only when it succeeded, `git commit -m "docs(plans): sweep <id>"` (two calls).
 4. Print `/clear`, then the command `studio-overnight next` prints. The plan

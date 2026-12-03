@@ -787,7 +787,7 @@ test_inbox_session_start_plain() {
   assert_contains "$TMP/ib.out" "after §0 step (c), not merely after" "names the recording point"
   assert_contains "$TMP/ib.out" "^    studio-state ledger 'Directive 1: Use the EventBus autoload\.'$" "the command, single-quoted"
   assert_contains "$TMP/ib.out" "^If a message conflicts with the approved plan or spec, follow it for how you$" "the conflict rule"
-  assert_contains "$TMP/ib.out" "^work; for what you build, record a \`Stop:\` with the conflict instead\.$" "its second line"
+  assert_contains "$TMP/ib.out" "^work; for what you build, record a \`Stop: \[scope\] …\` with the conflict instead\.$" "its second line: a scope stop (#69: never debug-repaired)"
   assert_not_contains "$TMP/ib.out" "^{" "plain text, not JSON"
   assert_file "$IS/delivered/tagA/1.msg" "claimed into delivered/<tag>/"
   assert_contains "$IR/events.jsonl" '"event":"message_delivered","story":"-","id":1,"scope":"story","unit":"tagA","via":"session_start"}$' "a message_delivered event"
