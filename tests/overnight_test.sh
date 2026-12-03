@@ -665,8 +665,8 @@ test_overnight_cfg_quoted_values_opt_in() {
 }
 test_overnight_caps_readout() {
   push_fixture cr1
-  _cr_i=0; while [ "$_cr_i" -lt 5 ]; do printf '1000 studio-test 290 0 0 main exclusive -\n' >> "$P/.studio/gate.times"; _cr_i=$((_cr_i + 1)); done
-  printf '1000 vitest 5 0 0 short short -\n1000 vitest 5 0 0 main exclusive -\n' >> "$P/.studio/gate.times"
+  _cr_i=0; while [ "$_cr_i" -lt 5 ]; do printf '1000 studio-test 290 0 0 main exclusive - k1\n' >> "$P/.studio/gate.times"; _cr_i=$((_cr_i + 1)); done
+  printf '1000 vitest 5 0 0 short short - k2\n1000 vitest 5 0 0 main exclusive - k2\n' >> "$P/.studio/gate.times"
   run_start --dry-run
   assert_eq 0 "$RS_STATUS" "dry run exits 0"
   assert_contains "$RS_OUT" "^gate caps: studio-test 20 min (×4 median); default 45 min for vitest (fewer than 5 runs)$" "learned caps, then the defaults"
@@ -691,16 +691,30 @@ test_overnight_caps_readout() {
 }
 test_overnight_caps_readout_clamped_and_short() {
   push_fixture cr2
-  _cr_i=0; while [ "$_cr_i" -lt 5 ]; do printf '1000 slowwho 3000 0 0 main exclusive -\n' >> "$P/.studio/gate.times"; _cr_i=$((_cr_i + 1)); done
+  _cr_i=0; while [ "$_cr_i" -lt 5 ]; do printf '1000 slowwho 3000 0 0 main exclusive - k3\n' >> "$P/.studio/gate.times"; _cr_i=$((_cr_i + 1)); done
   _cr_i=0; while [ "$_cr_i" -lt 5 ]; do printf '1000 shortwho 5 0 0 short short -\n1000 failwho 5 1 0 main exclusive -\n' >> "$P/.studio/gate.times"; _cr_i=$((_cr_i + 1)); done
   printf '1000 studio-test 290 0 0 main exclusive -\n' >> "$P/.studio/gate.times"
   run_start --dry-run
   assert_eq 0 "$RS_STATUS" "dry run exits 0"
   assert_not_contains "$RS_OUT" "slowwho [0-9]* min (" "a learned value clamped to the run cap is not listed as learned"
-  assert_contains "$RS_OUT" "default 45 min for .*slowwho" "it keeps the default cap"
+  assert_contains "$RS_OUT" "default 45 min for slowwho (the learned cap reaches it)" "it keeps the default cap"
   assert_not_contains "$RS_OUT" "shortwho" "a who with only short rows is not listed"
   assert_not_contains "$RS_OUT" "failwho" "nor one with only rc != 0 rows"
   assert_contains "$RS_OUT" "default 45 min for .*studio-test" "a who with one good row is listed at the default"
+}
+# #130: the readout is per command. A who with several learned commands shows their range; old
+# who-only rows (no key) teach no command, so a who with only those is at the default.
+test_overnight_caps_readout_per_command() {
+  push_fixture cr3
+  _cr_i=0; while [ "$_cr_i" -lt 5 ]; do
+    printf '1000 godot 8 0 0 main exclusive - ka\n1000 godot 290 0 0 main exclusive - kb\n1000 godot 8 0 0 main exclusive -\n' >> "$P/.studio/gate.times"
+    printf '1000 oldonly 290 0 0 main exclusive -\n' >> "$P/.studio/gate.times"
+    _cr_i=$((_cr_i + 1)); done
+  printf '1000 godot 2100 0 0 main exclusive - kc\n' >> "$P/.studio/gate.times"
+  run_start --dry-run
+  assert_eq 0 "$RS_STATUS" "dry run exits 0"
+  assert_contains "$RS_OUT" "^gate caps: godot 15–20 min (×4 median, 2 commands); default 45 min for oldonly (fewer than 5 runs)$" \
+    "godot's two learned commands as a range; its unseen command and oldonly's old rows at the default"
 }
 test_overnight_node_workers_preflight() {
   for _nw in 33 '"x"' 0; do
@@ -4204,7 +4218,7 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_stop_no_run test_overnight_inhibitor test_overnight_no_inhibitor \
   test_overnight_help test_overnight_unit_caps test_events_contract_doc test_overnight_dry_run \
   test_overnight_preflight_refusals test_overnight_preflight_spikes test_overnight_preflight_all_failures \
-  test_overnight_push_check_refuses_without_workflow test_overnight_push_check_ok_line test_single_plan_one_lane_note test_overnight_caps_readout test_overnight_caps_readout_clamped_and_short test_overnight_node_workers_preflight test_suite_every_single_plan_off test_single_plan_unit_lacks_suite_every test_help_lists_new_keys test_overnight_cfg_quoted_values_opt_in test_overnight_push_check_no_workflows \
+  test_overnight_push_check_refuses_without_workflow test_overnight_push_check_ok_line test_single_plan_one_lane_note test_overnight_caps_readout test_overnight_caps_readout_clamped_and_short test_overnight_caps_readout_per_command test_overnight_node_workers_preflight test_suite_every_single_plan_off test_single_plan_unit_lacks_suite_every test_help_lists_new_keys test_overnight_cfg_quoted_values_opt_in test_overnight_push_check_no_workflows \
   test_overnight_push_check_ssh test_overnight_push_check_unknown_scopes test_overnight_push_check_other_helper \
   test_overnight_tools_missing_refuses test_overnight_tools_present_passes test_overnight_tools_venv_version \
   test_overnight_tools_version_unreadable_warns test_overnight_tools_version_args test_overnight_tools_capped \

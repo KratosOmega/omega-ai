@@ -2,6 +2,8 @@
 # studio-gate <who> -- <cmd> [args...] — run <cmd> holding the project's one
 # gate lock, so at most one test or gate run happens at a time.
 # studio-gate --classify -- <cmd…> — print the class the gate would give <cmd> (no lock).
+# studio-gate --key -- <cmd…> — print the key a run of <cmd> from here gets (gate-times.sh
+#   gate_cmd_key; its learned cap and gate.times rows are that key's, #130). Runs nothing.
 # studio-gate --windowed <who> -- <cmd> — a windowed timing or pixel series: exclusive in
 # the project and on the machine (every machine slot, below); its row's lane is `windowed`.
 #
@@ -138,9 +140,10 @@
 # when the unit ends, waiting or holding, in either lane.
 #
 # Gate times: every command that ran appends
-# `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|->` (rc 128+n
-# when a signal ended it) to STATE_ROOT/.studio/gate.times; gate-times.sh
-# keeps the newest 50 rows per who or any row younger than 14 days, at most
+# `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|-> <key>` (rc 128+n
+# when a signal ended it; <key> the command's, gate_cmd_key, #130) to
+# STATE_ROOT/.studio/gate.times; gate-times.sh keeps the newest 50 rows per
+# who and key or any row younger than 14 days, at most
 # 20000 lines, rewriting under the reclaim mutex when it can be had in ~5 s
 # (else unlocked). studio-overnight's preflight checks the slowest recent
 # studio-test against session_minutes.
@@ -150,10 +153,13 @@
 # the 10 s grace, `gate: <who> ran past <n> min — stopped` on stderr, rc 124
 # in gate.times. The timer starts once the lock is held (waiting does not
 # count). With STUDIO_GATE_SECONDS unset, the cap is learned (gate-times.sh
-# gate_learned_cap): clamp(ceil(F x median of WHO's last 50 main-lane passes / 60),
-# 15, STUDIO_GATE_MINUTES) min once there are 5 such rows, F = STUDIO_GATE_CAP_FACTOR
+# gate_learned_cap) from this command's own rows (WHO and its key, #130; a row
+# with no key, written before #130, teaches no command):
+# clamp(ceil(F x median of its last 50 main-lane passes / 60), 15,
+# STUDIO_GATE_MINUTES) min once there are 5 such rows, F = STUDIO_GATE_CAP_FACTOR
 # (0-10, default 4; 0 = off): `gate: <who> ran past its learned cap of <N> min
-# (<F> × median of the last <M> runs) — stopped`. Who `setup` is exempt
+# (<F> × median of the last <M> runs of this command) — stopped`. A command
+# with fewer runs of its own has the flat cap. Who `setup` is exempt
 # (worktree_setup has its own timer). A nested
 # gate execs before any timer, so re-entry adds no second one.
 # Every cap stop line ends with the load readings: `(load <L0>→<L1>, busy at
@@ -188,6 +194,15 @@ if [ "${1:-}" = --classify ]; then
   _ca="$(gate_classify "$@")"; _cl=0; [ "$(studio_cfg gate_short_lane)" = on ] && _cl=1
   printf '%s %s lane=%s wt=%s argv=%s\n' "$(gate_effective "${_ca% *}" "$_cl")" "${_ca#* }" \
     "$([ "$_cl" = 1 ] && echo on || echo off)" "$(gate_wt)" "${_ca% *}"
+  exit 0
+fi
+
+if [ "${1:-}" = --key ]; then
+  if [ "$#" -lt 3 ] || [ "$2" != "--" ]; then
+    printf 'usage: studio-gate --key -- <cmd> [args...]\n' >&2; exit 2
+  fi
+  shift 2
+  gate_cmd_key "$(gate_wt)" "$@"
   exit 0
 fi
 
@@ -286,6 +301,8 @@ RUN_NONCE="${STUDIO_GATE_RUN_NONCE:-}"; unset STUDIO_GATE_RUN_NONCE
 # Static facts (§7): computed once, never per poll.
 _gc="$(gate_classify "$@")"; ARGV_CLS="${_gc% *}"; KIND="${_gc#* }"
 WT="$(gate_wt)"
+# #130: the command's key — its learned cap and its gate.times rows are its own.
+CMD_KEY="$(gate_cmd_key "$WT" "$@")"
 LANE_ON=0; [ "$(studio_cfg gate_short_lane)" = on ] && LANE_ON=1
 CLS="$(gate_effective "$ARGV_CLS" "$LANE_ON")"
 [ "$WINDOWED" = 0 ] || CLS=exclusive
@@ -891,21 +908,22 @@ case "${STUDIO_GATE_MINUTES:-}" in
 esac
 # The flat cap in seconds (before any learned cap): the retry's budget.
 FLAT_SECS="$CAP_SECS"
-# The learned cap: once WHO has 5 main-lane passes in gate.times, a run is
-# stopped at the factor (STUDIO_GATE_CAP_FACTOR, default 4) x the median of them, at
-# least 15 min and never past STUDIO_GATE_MINUTES (gate_learned_cap). An
+# The learned cap: once this command (WHO and CMD_KEY, #130) has 5 main-lane
+# passes in gate.times, a run is stopped at the factor (STUDIO_GATE_CAP_FACTOR,
+# default 4) x the median of them, at least 15 min and never past
+# STUDIO_GATE_MINUTES (gate_learned_cap). No key, no learned cap. An
 # explicit STUDIO_GATE_SECONDS stays the cap. The floor's test seam
 # STUDIO_GATE_LEARNED_FLOOR_SECONDS (default 900) replaces the 15 min floor only
 # when the floor is what bound.
 LEARNED_MIN=""; LEARNED_F=4; LEARNED_M=0
-if [ -n "$CAP_SECS" ] && [ -z "${STUDIO_GATE_SECONDS:-}" ] && [ -n "$ROOT" ]; then
+if [ -n "$CAP_SECS" ] && [ -z "${STUDIO_GATE_SECONDS:-}" ] && [ -n "$ROOT" ] && [ -n "$CMD_KEY" ]; then
   case "${STUDIO_GATE_CAP_FACTOR:-}" in ''|*[!0-9]*) ;; *) LEARNED_F="$(decimal "$STUDIO_GATE_CAP_FACTOR")" ;; esac
   [ "$LEARNED_F" -le 10 ] || LEARNED_F=4
-  LEARNED_MIN="$(gate_learned_cap "$ROOT/.studio/gate.times" "$WHO" "$LEARNED_F" "$CAP_MIN")"
+  LEARNED_MIN="$(gate_learned_cap "$ROOT/.studio/gate.times" "$WHO" "$LEARNED_F" "$CAP_MIN" "$CMD_KEY")"
   # A learned value the run cap clamped (>= CAP_MIN) learned nothing: today's cap and message.
   [ -z "$LEARNED_MIN" ] || [ "$LEARNED_MIN" -lt "$CAP_MIN" ] || LEARNED_MIN=""
   if [ -n "$LEARNED_MIN" ]; then
-    LEARNED_M="$(gate_times_holds "$ROOT/.studio/gate.times" "$WHO" | tail -n 50 | wc -l | tr -d ' ')"
+    LEARNED_M="$(gate_times_holds "$ROOT/.studio/gate.times" "$WHO" "$CMD_KEY" | tail -n 50 | wc -l | tr -d ' ')"
     CAP_SECS=$((LEARNED_MIN * 60))
     case "${STUDIO_GATE_LEARNED_FLOOR_SECONDS:-900}" in
       ''|*[!0-9]*) ;;
@@ -1044,7 +1062,7 @@ run_once() {
 # cap_words — what stopped the run: `ran past <n> min` or the learned cap's words.
 cap_words() {
   if [ -n "$LEARNED_MIN" ]; then
-    printf 'ran past its learned cap of %s min (%s × median of the last %s runs)\n' "$LEARNED_MIN" "$LEARNED_F" "$LEARNED_M"
+    printf 'ran past its learned cap of %s min (%s × median of the last %s runs of this command)\n' "$LEARNED_MIN" "$LEARNED_F" "$LEARNED_M"
   else printf 'ran past %s min\n' "$CAP_MIN"; fi
 }
 # load_busy L — L is a reading at or above the load rule's threshold LOAD_T.
@@ -1193,7 +1211,7 @@ while :; do
   # seconds are a lower bound, and the overruns are what the preflight's
   # session_minutes check most needs to see.
   gate_times_append "$ROOT/.studio/gate.times" "$(date +%s)" "$WHO" "$HOLD_S" "$ROW_RC" "$WAIT_S" \
-    "$(row_lane)" "$([ "$LANE" = short ] && echo short || echo "$CLS")" "${TAG:--}"
+    "$(row_lane)" "$([ "$LANE" = short ] && echo short || echo "$CLS")" "${TAG:--}" ${CMD_KEY:+"$CMD_KEY"}
   if [ "$CAPPED" = 1 ] && cap_decide; then
     lane_release; RETRIED=1; CLS=exclusive; MODE=main; POST=0
     # A signal while the decision printed or the lane was released ends the gate here.

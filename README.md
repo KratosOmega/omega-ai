@@ -266,9 +266,17 @@ stories as parallel lanes of dependency chains:
   parsing them into outcomes. A missing tool or a failing unpinned check stays
   a Stop or ordinary work.
 - Each `.studio/gate.times` row is
-  `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|->`; `lane` is
-  `main`, `short` or `main:<reason>`. Rows are kept if among the newest 50 per
-  `who` or younger than 14 days, at most 20000 lines. Old 4-field rows still read.
+  `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|-> <key>`; `lane` is
+  `main`, `short`, `main:<reason>` or `windowed[:nested]` (#115); `key` (#130) names the command, its argv
+  normalised so a temp directory, a pid in a file name and the worktree path do not change it (a temp file's name and a number word still do)
+  (`studio-gate --key -- <cmd…>` prints it). Rows are kept if among the newest
+  50 per `who` and key or younger than 14 days, at most 20000 lines. Old 8- and
+  4-field rows still read.
+- The learned gate cap is per command (#130): a run is stopped at
+  `gate_cap_factor` × the median of the last 50 main-lane passes of the same
+  command (same `who` and key), at least 15 min and never past the run cap,
+  once it has 5. A command with fewer runs of its own, including every command
+  before its first keyed rows (old rows have no key), runs under the flat cap.
 - Known limits of the short lane:
   - The gate classifies the command line, not the environment or the test
     content. A vitest file that starts a server in-process, a GUT file that

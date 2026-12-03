@@ -491,7 +491,7 @@ test_lanes_signal_after_command_keeps_rc() {
 # markn TAG K N — field N of TAG's K-th start mark.
 markn() { awk -v t="$1" -v k="$2" -v n="$3" '$1 == "s" && $2 == t && ++c == k { print $n; exit }' "$LANES_MARKS"; }
 # rows WHO — rc, lane and class of each of WHO's rows, oldest first.
-rows() { awk -v w="$1" 'NF == 8 && $2 == w { print $4, $6, $7 }' "$(gtf)" 2>/dev/null; }
+rows() { awk -v w="$1" '(NF == 8 || NF == 9) && $2 == w { print $4, $6, $7 }' "$(gtf)" 2>/dev/null; }
 # capv TAG DIR [VAR=VAL…] — the O10 vitest form from DIR/web-tools, VAR=VAL… in its env.
 capv() {
   _cv_t="$1"; _cv_d="$2"; shift 2
@@ -555,22 +555,32 @@ test_lanes_short_cap_production_default() {
 }
 
 # ---- the learned cap (overnight throughput, Task 5) ----
-# seed_probe N SECS — N main-lane rc-0 rows of `probe` in the project's gate.times.
-seed_probe() { _sp_i=0; while [ "$_sp_i" -lt "$1" ]; do printf '1000 probe %s 0 0 main exclusive -\n' "$2" >> "$(gtf)"; _sp_i=$((_sp_i + 1)); done; }
+# cmdkey DIR CMD… — the command's key for a gate run from DIR (gate-times.sh gate_cmd_key, #130).
+cmdkey() {
+  _ck_w="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)"; _ck_w="$(cd "${_ck_w:-$1}" && pwd -P)"; shift
+  sh -c '. "$1/gate-times.sh"; shift; gate_cmd_key "$@"' sh "$BIN" "$_ck_w" "$@"
+}
+# seed_probe N SECS CMD… — N main-lane rc-0 rows of `probe` running CMD from $LR (its key) in
+# the project's gate.times: the learned cap is per command (#130).
+seed_probe() {
+  _sp_n="$1"; _sp_s="$2"; shift 2; _sp_k="$(cmdkey "$LR" "$@")"; _sp_i=0
+  while [ "$_sp_i" -lt "$_sp_n" ]; do printf '1000 probe %s 0 0 main exclusive - %s\n' "$_sp_s" "$_sp_k" >> "$(gtf)"; _sp_i=$((_sp_i + 1)); done
+}
 # exclusive-scan: test_gate_learned_cap_fires in (a) a 3 s test floor must stop a 20 s run (the learned value is 15 min)
 test_gate_learned_cap_fires() {
   lanes_repo lcap
-  seed_probe 5 1
+  seed_probe 5 1 sh -c 'sleep 20'
   lanes_bg p "$LR" -- env STUDIO_GATE_MINUTES=60 STUDIO_GATE_LEARNED_FLOOR_SECONDS=3 sh "$LANES_GATE" probe -- sh -c 'sleep 20'
   assert_eq 124 "$(lanes_done p)" "the learned cap stops the run"
-  assert_contains "$TMP/err.p" '^gate: probe ran past its learned cap of 15 min (4 × median of the last 5 runs) — stopped (load 0→0, busy at 8: not retried)$' "the learned-cap line"
+  assert_contains "$TMP/err.p" '^gate: probe ran past its learned cap of 15 min (4 × median of the last 5 runs of this command) — stopped (load 0→0, busy at 8: not retried)$' "the learned-cap line"
   assert_not_contains "$TMP/err.p" 'ran past [0-9]* min' "not the plain cap line"
   assert_eq "124 main exclusive" "$(rows probe | tail -n 1)" "a 124 row"
 }
 # exclusive-scan: test_gate_learned_cap_factor_and_setup out (d) every run is a 1 s run under a cap that cannot fire
 test_gate_learned_cap_factor_and_setup() {
   lanes_repo lcapf
-  seed_probe 5 1
+  seed_probe 5 1 sh -c 'sleep 6'
+  seed_probe 5 1 sh -c 'sleep 20'
   printf '1000 setup 1 0 0 main exclusive -\n1000 setup 1 0 0 main exclusive -\n1000 setup 1 0 0 main exclusive -\n1000 setup 1 0 0 main exclusive -\n1000 setup 1 0 0 main exclusive -\n' >> "$(gtf)"
   # Factor 0: no learned cap, so the 3 s floor seam never applies and the run passes.
   lanes_bg a "$LR" -- env STUDIO_GATE_MINUTES=60 STUDIO_GATE_LEARNED_FLOOR_SECONDS=3 STUDIO_GATE_CAP_FACTOR=0 sh "$LANES_GATE" probe -- sh -c 'sleep 6'
@@ -579,7 +589,7 @@ test_gate_learned_cap_factor_and_setup() {
   # Factor 11 reads as 4: the learned cap (15 min, 3 s seam) fires.
   lanes_bg b "$LR" -- env STUDIO_GATE_MINUTES=60 STUDIO_GATE_LEARNED_FLOOR_SECONDS=3 STUDIO_GATE_CAP_FACTOR=11 sh "$LANES_GATE" probe -- sh -c 'sleep 20'
   assert_eq 124 "$(lanes_done b)" "factor 11 falls back to 4"
-  assert_contains "$TMP/err.b" 'learned cap of 15 min (4 × median of the last [0-9]* runs)' "with factor 4 in the line"
+  assert_contains "$TMP/err.b" 'learned cap of 15 min (4 × median of the last [0-9]* runs of this command)' "with factor 4 in the line"
   # Who setup is exempt from any cap.
   lanes_bg c "$LR" -- env STUDIO_GATE_MINUTES=60 STUDIO_GATE_LEARNED_FLOOR_SECONDS=3 sh "$LANES_GATE" setup -- sh -c 'sleep 6'
   assert_eq 0 "$(lanes_done c)" "setup: no learned cap"
@@ -591,17 +601,30 @@ test_gate_learned_cap_factor_and_setup() {
 # exclusive-scan: test_gate_learned_cap_clamped_is_today out (d) every run is a 1 s run under a cap that cannot fire
 test_gate_learned_cap_clamped_is_today() {
   lanes_repo lcapc
-  seed_probe 5 1
+  seed_probe 5 1 sh -c 'sleep 6'
   lanes_bg k "$LR" -- env STUDIO_GATE_MINUTES=10 STUDIO_GATE_LEARNED_FLOOR_SECONDS=3 sh "$LANES_GATE" probe -- sh -c 'sleep 6'
   assert_eq 0 "$(lanes_done k)" "a clamped learned cap is no learned cap: the run passes under the plain cap"
   assert_not_contains "$TMP/err.k" 'ran past' "no cap line"
+}
+# #130's acceptance: 50 quick passes of one probe command, and 50 old who-only rows, leave
+# another command of the same who with no history of its own: it runs under the flat cap, where
+# the pooled median (1 s, so the 3 s floor seam) stopped it before.
+# exclusive-scan: test_gate_learned_cap_per_command out (d) a 6 s run under a 60 min flat cap that cannot fire
+test_gate_learned_cap_per_command() {
+  lanes_repo lcpc
+  seed_probe 50 1 sh -c 'true'
+  _i=0; while [ "$_i" -lt 50 ]; do printf '1000 probe 1 0 0 main exclusive -\n' >> "$(gtf)"; _i=$((_i + 1)); done
+  lanes_bg u "$LR" -- env STUDIO_GATE_MINUTES=60 STUDIO_GATE_LEARNED_FLOOR_SECONDS=3 sh "$LANES_GATE" probe -- sh -c 'sleep 6'
+  assert_eq 0 "$(lanes_done u)" "a command with no history of its own runs under the flat cap"
+  assert_not_contains "$TMP/err.u" 'ran past' "no cap line"
+  assert_eq "$(cmdkey "$LR" sh -c 'sleep 6')" "$(gt_row "$(gtf)" probe | awk '{ print $9 }')" "its row carries its own key"
 }
 # exclusive-scan: test_gate_learned_cap_production_default out (d) a 2 s run under a 15 min floor
 test_gate_learned_cap_production_default() {
   assert_contains "$BIN/studio-gate" 'STUDIO_GATE_LEARNED_FLOOR_SECONDS:-900' "the floor defaults to 900 s"
   assert_contains "$BIN/studio-gate" '^#.*STUDIO_GATE_LEARNED_FLOOR_SECONDS (default 900)' "the seam is named in the header"
   lanes_repo lcapd
-  seed_probe 5 1
+  seed_probe 5 1 sh -c 'sleep 2'
   lanes_bg q "$LR" -- env STUDIO_GATE_MINUTES=60 sh "$LANES_GATE" probe -- sh -c 'sleep 2'
   assert_eq 0 "$(lanes_done q)" "a 2 s run under the production 15 min floor exits 0"
   assert_not_contains "$TMP/err.q" 'ran past' "no cap line"
@@ -615,7 +638,11 @@ test_gate_learned_cap_production_default() {
 # seed_suite N — N main-lane rc-0 1 s rows of studio-test: a learned cap of 15 min
 # under STUDIO_GATE_MINUTES=60, which the 3 s floor seam replaces (a learned cap the
 # run cap clamps is dropped, so the run cap must sit above the 15 min floor).
-seed_suite() { _ss_i=0; while [ "$_ss_i" -lt "$1" ]; do printf '1000 studio-test 1 0 0 main shareable -\n' >> "$(gtf)"; _ss_i=$((_ss_i + 1)); done; }
+# The rows carry the key of studio-test's own command (sh …/studio-dispatch test, #130).
+seed_suite() {
+  _ss_k="$(cmdkey "$LR" sh "$BIN/studio-dispatch" test)"; _ss_i=0
+  while [ "$_ss_i" -lt "$1" ]; do printf '1000 studio-test 1 0 0 main shareable - %s\n' "$_ss_k" >> "$(gtf)"; _ss_i=$((_ss_i + 1)); done
+}
 # retry_suite TAG DIR [VAR=VAL…] — a shareable suite under a 3 s learned cap
 # inside a 3600 s flat cap (room for a retry), the load read from $TMP/load.TAG.
 retry_suite() {
@@ -630,7 +657,7 @@ test_gate_retry_under_load_passes() {
   echo 12 > "$TMP/load.r"
   retry_suite r "$A"
   lanes_wait_err r ' — running it again once, exclusive, when the load is below 8 \(waiting up to [0-9]+ s\)$'
-  assert_contains "$TMP/err.r" '^gate: studio-test ran past its learned cap of 15 min (4 × median of the last 5 runs) under load 12→12 (busy at 8) — running it again once, exclusive, when the load is below 8 (waiting up to 3594 s)$' "the retry line names the cap, both loads and the wait (3600 s - 2 x 3 s)"
+  assert_contains "$TMP/err.r" '^gate: studio-test ran past its learned cap of 15 min (4 × median of the last 5 runs of this command) under load 12→12 (busy at 8) — running it again once, exclusive, when the load is below 8 (waiting up to 3594 s)$' "the retry line names the cap, both loads and the wait (3600 s - 2 x 3 s)"
   assert_eq "124 main shareable" "$(rows studio-test | tail -n 1)" "the first attempt's row: 124, as before"
   sleep 1
   assert_eq 1 "$(starts r)" "no second run while the load is still busy"
@@ -670,7 +697,7 @@ test_gate_retry_not_when_idle_or_no_room() {
   echo 0.5 > "$TMP/load.i"
   retry_suite i "$A"
   assert_eq 124 "$(lanes_done i)" "idle: a cap stop is a stop"
-  assert_contains "$TMP/err.i" '^gate: studio-test ran past its learned cap of 15 min (4 × median of the last 5 runs) — stopped (load 0.5→0.5, busy at 8: not retried)$' "the stop line carries the readings"
+  assert_contains "$TMP/err.i" '^gate: studio-test ran past its learned cap of 15 min (4 × median of the last 5 runs of this command) — stopped (load 0.5→0.5, busy at 8: not retried)$' "the stop line carries the readings"
   assert_eq 1 "$(starts i)" "idle: no retry"
   echo 9 > "$TMP/load.n"
   lanes_bg n "$A" -- env STUDIO_GATE_MINUTES=1 STUDIO_GATE_SECONDS=3 STUDIO_GATE_LOADAVG_FILE="$TMP/load.n" sh "$BIN/studio-test"
@@ -1615,7 +1642,7 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_lanes_stale_own_demote_file_ignored test_lanes_late_signal_no_rerun_line test_lanes_leak_sticky_across_demote \
   test_lanes_phys_cores_read_once test_lanes_short_cap_equal_run_cap_is_124 \
   test_gate_learned_cap_fires test_gate_learned_cap_production_default test_gate_learned_cap_factor_and_setup \
-  test_gate_learned_cap_clamped_is_today \
+  test_gate_learned_cap_clamped_is_today test_gate_learned_cap_per_command \
   test_gate_retry_under_load_passes test_gate_retry_times_out_twice test_gate_retry_not_when_idle_or_no_room \
   test_gate_retry_not_after_a_signal \
   test_machine_two_projects_share_one_slot test_machine_two_heavy_slots_run_together test_machine_windowed_takes_every_slot \
