@@ -78,6 +78,12 @@ class NoticeTextTest(unittest.TestCase):
         self.assertEqual(b[3], "Terminal: studio-overnight say B --task T12 --run %s -- <text> · studio-overnight resume B --run %s"
                          " · studio-overnight stop B --run %s" % (RUN, RUN, RUN))
 
+    def test_hold_body_no_finish_task(self):
+        why = "no finish on T5 after 4 units — checkpoint: done a; left b; next c"
+        b = notice.hold_body("B", why, U, "OMEG-117", RUN).split("\n")
+        self.assertEqual(b[2], "Multica: on OMEG-117 post /say --task T5 <done/left/next>, then /resume — or /stop.")
+        self.assertIn("say B --task T5 --run %s -- <text>" % RUN, b[3])
+
     def test_hold_body_timed_out_lookalikes_unchanged(self):
         for why in ("timed out on the build", "timed out on T12", "stop: timed out on T3 x", "timed out on Tx "):
             b = notice.hold_body("B", why, U, "OMEG-117", RUN).split("\n")

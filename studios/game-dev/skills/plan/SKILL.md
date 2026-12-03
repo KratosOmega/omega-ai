@@ -227,13 +227,21 @@ killed at `session_minutes` (`overnight.session_minutes`, default 90). For
 each task, estimate its verify time from `Verify:` and its steps: each
 full-suite run × the `studio-test` median in the main checkout's
 `.studio/gate.times` (its `studio-test` rows with rc 0, field 3 in seconds; no rows: `session_minutes / 4`), plus each windowed
-or probe series × its count, plus each fix round × its re-run. A task over
+or probe series × its count (repeated windowed series add up: a parity
+series run per light, per remap and per repeat is one series each), plus
+each fix round × its re-run, plus each expected review pass (at most two,
+execute §4a: a reviewer dispatch, 20 min, then a fix round and its re-run). A task over
 `session_minutes / 2`, or with an unbounded loop ("until 0", "every
-difference", "fix and re-run"), is split; the task says so, and a loop task
+difference", "fix and re-run"), is split before the approval stop; the task says so, and a loop task
 names its max rounds, then a Block or a Stop. Example: a T12 that loops a
 probe until 0 differences, then checks a 30-log clean-exit series, is two
 tasks: the probe-to-zero loop (max rounds, then a Block per remaining
-difference) and the clean-exit series.
+difference) and the clean-exit series. A long series splits by series, and
+the split tasks renumber into consecutive tasks (task numbers are digits:
+`studio-brief` never briefs a `### Task 1a:`): `T1: series A–C`,
+`T2: series D–F and verdict`, the later tasks moving up by one. A task that ports code
+and compares it against goldens, then expects review → fix → re-review,
+splits the port from the comparison.
 
 Run the writing-plans self-review (spec coverage, placeholder scan, name
 consistency). Additionally check: every acceptance criterion in the spec maps

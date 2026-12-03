@@ -555,6 +555,13 @@ This overrides `superpowers:subagent-driven-development`'s fix loop (rounds 1–
    `studio-state ledger "T<n> Ruling: parked — <finding> — <why> — <cost if wrong>"`
    (or `Ruling: parked — …` for the final scope). The final review's
    verify-prior-fixes list re-checks every fix commit (§5).
+   Passes count across units: a unit continuing a task (a retry, or the
+   next unit after a `partial` one) counts the passes an earlier unit ran —
+   its `T<n> Review:` lines and its checkpoint's `review pass <k>`. After
+   pass 2 the unit starts no third review, whatever the earlier unit left:
+   it makes the one last fresh fix, parks what is still open (a `Ruling:
+   parked` line, or a Block (§6a) for a check it cannot run), and completes
+   the task (rule 6).
 5. Every finding that changed the code is still ledgered:
    `T<n> Review: <one line>` (§6).
 6. A task is complete — `set task n/N`, `T<n> complete` — when its review is
@@ -1048,7 +1055,8 @@ runs exactly one unit, writes its state, commits, pushes, and ends the turn.
   `studio-state ledger "T<n> checkpoint: done <steps/evidence paths>; left <steps>; next <first action>"`,
   one line of at most ~600 characters that names its evidence (logs, probe
   outputs) by path or sha, so the retry need not re-measure, and never the
-  words `in progress`; `git add .studio/ledger`;
+  words `in progress`; when a review ran on the task, it names `review pass <k>` in its done
+  (§4a rule 4 counts it); `git add .studio/ledger`;
   `git commit -m "chore(studio): checkpoint T<n>"`; push (`git push -u origin <branch>`, §8's push rule);
   end the turn. A final-review unit writes `final-review checkpoint: …` and
   commits `chore(studio): checkpoint final-review`. Repair units (§9, §11)

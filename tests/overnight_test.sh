@@ -730,7 +730,7 @@ test_single_plan_unit_lacks_suite_every() {
 }
 test_help_lists_new_keys() {
   sh "$RUNNER" --help > "$TMP/help2.txt" 2>&1
-  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "gate_covers_tests  *false  *true|false" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
+  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "max_units_per_task  *6  *1-20" "gate_covers_tests  *false  *true|false" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
     assert_contains "$TMP/help2.txt" "$w" "help lists $w"
   done
   # node_workers and node_dir are top-level keys (AC15): under the top-level note, not the overnight block.
@@ -1005,7 +1005,8 @@ test_overnight_preflight_all_failures() {
 
 test_overnight_config_refusals() {
   for bad in '"session_usd": 0' '"session_usd": 201' '"run_usd": 5001' '"session_minutes": 9' \
-             '"session_minutes": 1.5' '"run_usd": 0.5' '"retries": 4' '"retries": "two"' '"kill_grace_seconds": 4' '"gate_repairs": 4'; do
+             '"session_minutes": 1.5' '"run_usd": 0.5' '"retries": 4' '"retries": "two"' '"kill_grace_seconds": 4' '"gate_repairs": 4' \
+             '"max_units_per_task": 0' '"max_units_per_task": 21'; do
     key="$(printf '%s' "$bad" | sed 's/^"\([a-z_]*\)".*/\1/')"
     fixture cfg "{ \"overnight\": { $bad } }"
     refuse_case "config $bad" "$key"
@@ -1577,6 +1578,52 @@ test_overnight_partial_resets_noprog() {
   run_start; unset STUDIO_OVERNIGHT_SESSION_SECONDS
   assert_eq "progress|noprog|partial|noprog|progress" \
     "$(awk -F'\t' 'NR <= 5 { printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "the noprog after the partial is retried"
+}
+# #114 review fix 2: an uncapped orphaned unit that pushed a commit is never
+# partial: it keeps its orphaned outcome, spends a retry and names the cause.
+test_overnight_orphan_with_push_not_partial() {
+  fixture opn '{ "overnight": { "retries": 0 } }'
+  scenario "stage execute; branch fo; task 1/2" "wtcommit fix.gd fix: part; pushwt; orphan"
+  run_start
+  assert_eq orphaned "$(awk -F'\t' 'NR == 2 { print $7 }' "$(last_run_dir)/units.tsv")" "the orphaned unit is not partial"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no progress on T2 (orphaned: the session ended its turn with background work running)" "and its cause ends the run"
+}
+# #114 review fix 3: checkpoints that differ only past byte 600 (where the
+# display cut falls) are different checkpoints: progress.
+test_overnight_long_checkpoint_tail_moves() {
+  fixture lct '{ "overnight": { "retries": 0 } }'
+  _lct="$(awk 'BEGIN { for (i = 0; i < 70; i++) printf "done step %02d, ", i }')"
+  scenario "stage execute; branch fl; task 1/2" "wtledger T2 checkpoint: ${_lct}left tail one" "wtledger T2 checkpoint: ${_lct}left tail two"
+  run_start
+  assert_eq "partial|partial" "$(awk -F'\t' 'NR == 2 || NR == 3 { printf "%s%s", (NR > 2 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "a tail past byte 600 that changed is progress"
+}
+# #118 round 2, fix 5: a capped unit (past its wrap time) that was orphaned
+# is never partial either, even with a pushed commit. A 20 s session wraps
+# at 10 s; the unit ends at 12 s.
+test_overnight_capped_orphan_not_partial() {
+  fixture cop
+  scenario "stage execute; branch fco; task 1/2" "wtcommit fix.gd fix: part; pushwt; sleep 12; orphan" "task 2/2"
+  STUDIO_OVERNIGHT_SESSION_SECONDS=20; export STUDIO_OVERNIGHT_SESSION_SECONDS
+  run_start; unset STUDIO_OVERNIGHT_SESSION_SECONDS
+  assert_eq "orphaned 0 1" "$(awk -F'\t' 'NR == 2 { print $7, $6, $9 }' "$(last_run_dir)/units.tsv")" "the capped orphaned unit keeps its outcome"
+}
+# #118 round 2, fix 6a: units at stage plan (labelled T1 by label_for) never
+# count toward T1's max_units_per_task.
+test_overnight_plan_units_not_counted() {
+  fixture puc '{ "overnight": { "max_units_per_task": 2 } }'
+  scenario "cost 1" "stage execute; branch fpu; task 0/2" "wtledger T1 checkpoint: done a, left b" ""
+  run_start
+  assert_eq "noprog|progress|partial|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan units, then two T1 units"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no finish on T1 after 2 units — checkpoint: done a, left b$" "only the two execute-stage units count"
+}
+# #118 round 3, fix 1: a unit at stage plan is never partial, even when it
+# pushes a commit each time: it stays under the retry limit.
+test_overnight_plan_unit_push_not_partial() {
+  fixture ppn
+  scenario "branch fpp; wtcommit a.gd a; pushwt" "wtcommit b.gd b; pushwt" "wtcommit c.gd c; pushwt" "wtcommit d.gd d; pushwt"
+  run_start
+  assert_eq "noprog|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan-stage units, both no progress"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no progress on T1" "the retry limit ends it"
 }
 # Spec §4, single-plan: task_timeouts (2) capped units of one task end the
 # run (holds off) with the newest checkpoint in the ending.
@@ -4130,6 +4177,8 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_tools_malformed test_overnight_tools_multiline_config test_overnight_tools_absent_unchanged \
   test_overnight_tools_check_modes test_overnight_help_required_tools test_overnight_tools_dotdot_refused \
   test_overnight_config_refusals test_overnight_deny_file_required \
+  test_overnight_orphan_with_push_not_partial test_overnight_long_checkpoint_tail_moves \
+  test_overnight_capped_orphan_not_partial test_overnight_plan_units_not_counted test_overnight_plan_unit_push_not_partial \
   test_overnight_lock test_overnight_first_use_ignores \
   test_overnight_start_args test_overnight_reclaim_race test_overnight_reclaim_finds_live_lock \
   test_overnight_sequence_to_done test_overnight_launch_argv test_overnight_launch_allow_rules test_overnight_ignores_inherited_lane_vars \
