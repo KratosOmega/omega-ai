@@ -5,7 +5,8 @@
 # (msg_get, msg_body, inbox_lock, inbox_unlock). Sourced by studio-overnight
 # before its dispatch; never run on its own. The verbs write only
 # inbox/<story>/<id>.msg and control/<story>.<kind> in the live run's dir,
-# each by temp file then mv, and never a story record (R1, R27).
+# each by temp file then mv, and never a story record (R1, R27); `say --env`
+# also writes inbox/<story>/env/<id>.env (#131).
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
 unset LC_ALL; LC_COLLATE=C
 [ -n "${SELF_DIR:-}" ] || { echo "overnight-channel.sh: sourced by studio-overnight" >&2; exit 2; }
@@ -76,10 +77,11 @@ chan_lock() {
 }
 chan_usage() {
   {
-    echo "usage: studio-overnight say <story> [--unit | --task [T<n>]] [--run <run>] ('<text>' | -- <text> | --file <path> | -)"
+    echo "usage: studio-overnight say <story> [--unit | --task [T<n>] [--env KEY=VALUE]…] [--run <run>] ('<text>' | -- <text> | --file <path> | -)"
     echo "       studio-overnight said|hold|resume|stop <story> [--run <run>] | unsay <story> <id> [--run <run>] | stop [--run <run>]"
     echo "       (<story> is - in a single-plan run; <run> is the run dir's basename;"
-    echo "       --file and - keep the text verbatim except its trailing blank lines, which are dropped)"
+    echo "       --file and - keep the text verbatim except its trailing blank lines, which are dropped;"
+    echo "       --env: STUDIO_GATE_SECONDS=<n> or STUDIO_GATE_MINUTES=<n>, text optional)"
   } >&2
   exit 2
 }
@@ -87,10 +89,13 @@ chan_usage() {
 # T<n>, empty for a bare --task: a next word T<n> or t<n> is taken as its
 # value, as T<n>; T0 or a leading zero such as T05 returns 2),
 # A_FILE (--file), A_DASH, A_TEXT (every word after --, joined by spaces),
-# A_N positionals in A_P1..A_P3 (a lone - is one: say's stdin). Returns 2 on
-# an unknown option, --run or --file with no value, or a fourth positional.
+# A_N positionals in A_P1..A_P3 (a lone - is one: say's stdin), and (#131)
+# A_ENVN, how many --env were given, A_ENV the allowed KEY=VALUE words
+# (chan_env_ok) in order, A_ENVBAD the first word that is not one. Returns 2 on
+# an unknown option, --run, --file or --env with no value, or a fourth positional.
 chan_args() {
   A_RUN=""; A_UNIT=0; A_TASK=0; A_TASKN=""; A_FILE=""; A_DASH=0; A_TEXT=""; A_N=0; A_P1=""; A_P2=""; A_P3=""
+  A_ENVN=0; A_ENV=""; A_ENVBAD=""
   while [ "$#" -gt 0 ]; do
     if [ "$A_DASH" = 1 ]; then A_TEXT="${A_TEXT:+$A_TEXT }$1"; shift; continue; fi
     case "$1" in
@@ -107,11 +112,22 @@ chan_args() {
                             esac ;;
               esac ;;
       --file) [ "$#" -ge 2 ] || return 2; A_FILE="$2"; shift ;;
+      --env) [ "$#" -ge 2 ] || return 2; A_ENVN=$((A_ENVN + 1))
+             if chan_env_ok "$2"; then A_ENV="${A_ENV:+$A_ENV }$2"; else [ -n "$A_ENVBAD" ] || A_ENVBAD="$2"; fi
+             shift ;;
       -?*) return 2 ;;
       *) [ "$A_N" -lt 3 ] || return 2; A_N=$((A_N + 1)); eval "A_P$A_N=\$1" ;;
     esac
     shift
   done
+}
+# chan_env_ok WORD — #131's allowlist: STUDIO_GATE_SECONDS=<n> or
+# STUDIO_GATE_MINUTES=<n>, n a whole number 1-999999 with no leading zero. A
+# directive can set how studio-gate caps a run, nothing else.
+chan_env_ok() {
+  case "$1" in STUDIO_GATE_SECONDS=*|STUDIO_GATE_MINUTES=*) ;; *) return 1 ;; esac
+  case "${1#*=}" in ''|0*|*[!0-9]*|???????*) return 1 ;; esac
+  return 0
 }
 
 # chan_find_run — R2: CH_RUN, CH_ROOT, CH_START, CH_PID and CH_LOCK of the
@@ -314,12 +330,12 @@ chan_list() {
 }
 # chan_next_id DIR — one more than the highest id among CH_LEDGER's
 # Directive lines and DIR's message files, pending first, then delivered
-# (R10, R11).
+# (R10, R11), and its env sets (DIR/env/<id>.env, #131).
 chan_next_id() {
   _ni_d="$1"; set --
-  for _ni_f in "$_ni_d"/[0-9]*.msg "$_ni_d"/delivered/*/[0-9]*.msg; do [ -f "$_ni_f" ] && set -- "$@" "${_ni_f##*/}"; done
+  for _ni_f in "$_ni_d"/[0-9]*.msg "$_ni_d"/delivered/*/[0-9]*.msg "$_ni_d"/env/[0-9]*.env; do [ -f "$_ni_f" ] && set -- "$@" "${_ni_f##*/}"; done
   { printf '%s\n' "$CH_LEDGER" | sed -n 's/^- [0-9-]* Directive \([0-9][0-9]*\)[: ].*/\1/p'
-    for _ni_b in "$@"; do printf '%s\n' "${_ni_b%.msg}"; done
+    for _ni_b in "$@"; do _ni_b="${_ni_b%.msg}"; printf '%s\n' "${_ni_b%.env}"; done
   } | awk '$1 + 0 > m { m = $1 + 0 } END { print m + 1 }'
 }
 # chan_write_msg ID SCOPE TARGET TEXT [T<n> [FROM]] — CH_IB/ID.msg, by temp
@@ -375,7 +391,10 @@ chan_task_scope() {
 }
 # chan_say TEXT — AC1, AC5: the next id, the cap (story and task scope), the
 # message, a message_queued event (with task=T<n> for a task message);
-# prints the id. The cap counts active, pending and delivered directives,
+# prints the id. With --env (#131, task scope only), the env set
+# env/<id>.env (`task: T<n>`, then one KEY=VALUE line each) is written first,
+# and the message's text gains the runner's line (it is the whole text when
+# TEXT is blank); the runner exports the set into every unit of T<n>. The cap counts active, pending and delivered directives,
 # not retiring or retired ones (nor unit messages or the runner's notes): a
 # queued retire is irrevocable and is delivered before any later message
 # (lowest id first), so a held story can swap a stale directive for a new
@@ -384,6 +403,12 @@ chan_say() {
   _cs_sc=story; [ "$A_UNIT" = 0 ] || _cs_sc=unit; [ "$A_TASK" = 0 ] || _cs_sc=task
   chan_load
   CH_TASKN=""; [ "$_cs_sc" != task ] || chan_task_scope
+  # #131: an env directive's text is the operator's (when any) then the runner's line.
+  if [ -n "$A_ENV" ]; then
+    _cs_rl="[runner] Every unit of $CH_TASKN, retries included, runs with $A_ENV in its environment until $CH_TASKN is done; no command prefix is needed."
+    case "$1" in *[![:space:]]*) set -- "$1
+$_cs_rl" ;; *) set -- "$_cs_rl" ;; esac
+  fi
   chan_lock
   if [ "$_cs_sc" != unit ]; then
     _cs_l="$(chan_list "$CH_IB")"
@@ -397,7 +422,14 @@ chan_say() {
     fi
   fi
   _cs_id="$(chan_next_id "$CH_IB")"
-  chan_write_msg "$_cs_id" "$_cs_sc" - "$1" "$CH_TASKN" || { inbox_unlock "$CH_IB"; chan_fail 1 "cannot write $CH_IB/$_cs_id.msg"; }
+  _cs_ev=""
+  if [ -n "$A_ENV" ]; then
+    _cs_ev="$CH_IB/env/$_cs_id.env"; _cs_et="$CH_IB/env/.env.$$"
+    { mkdir -p "$CH_IB/env" && printf 'task: %s\n' "$CH_TASKN" > "$_cs_et" \
+        && for _cs_kv in $A_ENV; do printf '%s\n' "$_cs_kv"; done >> "$_cs_et" && mv -f "$_cs_et" "$_cs_ev"; } 2>/dev/null \
+      || { rm -f "$_cs_et"; inbox_unlock "$CH_IB"; chan_fail 1 "cannot write $_cs_ev"; }
+  fi
+  chan_write_msg "$_cs_id" "$_cs_sc" - "$1" "$CH_TASKN" || { [ -z "$_cs_ev" ] || rm -f "$_cs_ev"; inbox_unlock "$CH_IB"; chan_fail 1 "cannot write $CH_IB/$_cs_id.msg"; }
   inbox_unlock "$CH_IB"
   if [ -n "$CH_TASKN" ]; then
     chan_event message_queued "story=$CH_STORY" "id:=$_cs_id" scope=task "task=$CH_TASKN"
@@ -412,7 +444,8 @@ chan_said() {
   _sd="$(chan_list "$CH_IB" | chan_rows)"
   if [ -n "$_sd" ]; then printf '%s\n' "$_sd"; else echo "(no directives)"; fi
 }
-# chan_unsay ID — AC2, R12.
+# chan_unsay ID — AC2, R12. A removed or retired directive's env set
+# (env/<id>.env, #131) is removed with it.
 chan_unsay() {
   chan_load
   chan_lock
@@ -425,6 +458,7 @@ chan_unsay() {
     pending:retire) inbox_unlock "$CH_IB"; chan_fail 1 "message $1 is a retire message: unsay retires directives, not retires" ;;
     pending:*)
       if rm "$CH_IB/$1.msg" 2>/dev/null; then
+        rm -f "$CH_IB/env/$1.env"
         inbox_unlock "$CH_IB"
         echo "removed message $1 (it was not delivered)"; return 0
       fi
@@ -432,6 +466,7 @@ chan_unsay() {
     active:story|delivered:story|active:task|delivered:task)
       _us_id="$(chan_next_id "$CH_IB")"
       chan_write_msg "$_us_id" retire "$1" "retire directive $1" || { inbox_unlock "$CH_IB"; chan_fail 1 "cannot write $CH_IB/$_us_id.msg"; }
+      rm -f "$CH_IB/env/$1.env"   # #131: its env set stops at once, from the next unit
       inbox_unlock "$CH_IB"
       chan_event message_queued "story=$CH_STORY" "id:=$_us_id" scope=retire
       echo "retire queued: message $_us_id retires directive $1"; return 0 ;;
@@ -507,8 +542,13 @@ chan_stop() {
 chan_main() {
   CH_VERB="$1"; shift
   chan_args "$@" || chan_usage
-  [ "$CH_VERB" = say ] || { [ "$A_UNIT" = 0 ] && [ "$A_TASK" = 0 ] && [ -z "$A_FILE" ] && [ "$A_DASH" = 0 ]; } || chan_usage
+  [ "$CH_VERB" = say ] || { [ "$A_UNIT" = 0 ] && [ "$A_TASK" = 0 ] && [ -z "$A_FILE" ] && [ "$A_DASH" = 0 ] && [ "$A_ENVN" = 0 ]; } || chan_usage
   { [ "$A_UNIT" = 0 ] || [ "$A_TASK" = 0 ]; } || chan_usage
+  # #131: --env is task-scoped and allowlisted; each refusal is one line.
+  if [ "$A_ENVN" -gt 0 ]; then
+    [ -z "$A_ENVBAD" ] || chan_fail 2 "say: --env takes STUDIO_GATE_SECONDS=<n> or STUDIO_GATE_MINUTES=<n> (n 1-999999), got $A_ENVBAD"
+    [ "$A_TASK" = 1 ] || chan_fail 2 "say: --env needs --task [T<n>]"
+  fi
   case "$CH_VERB" in
     say)
       # the text: --file <path>, a lone - (stdin), -- <words>, or one word
@@ -517,11 +557,12 @@ chan_main() {
         [ -f "$A_FILE" ] && [ -r "$A_FILE" ] || chan_fail 1 "say: cannot read $A_FILE"
         _cm_t="$(cat "$A_FILE")" || chan_fail 1 "say: cannot read $A_FILE"
       elif [ "$A_DASH" = 1 ]; then [ "$A_N" -eq 1 ] || chan_usage; _cm_t="$A_TEXT"
+      elif [ "$A_N" -eq 1 ] && [ "$A_ENVN" -gt 0 ]; then _cm_t=""   # an env directive's text is optional
       else
         [ "$A_N" -eq 2 ] || chan_usage
         if [ "$A_P2" = - ]; then _cm_t="$(cat)"; else _cm_t="$A_P2"; fi
       fi
-      chan_text_check "$_cm_t" ;;
+      [ "$A_ENVN" -gt 0 ] || chan_text_check "$_cm_t" ;;
     said) [ "$A_N" -eq 1 ] || chan_usage ;;
     unsay) [ "$A_N" -eq 2 ] || chan_usage
            case "$A_P2" in ''|0*|*[!0-9]*) chan_usage ;; esac ;;

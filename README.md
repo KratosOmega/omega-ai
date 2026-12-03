@@ -348,6 +348,11 @@ stories as parallel lanes of dependency chains:
   message (`--unit` for this unit only; `--task [T<n>]` until that task
   completes; `--file <path>` or `-` for a long or multi-line text, delivered
   verbatim; `said`, `unsay <story> <id>`), and
+  `say <story> --task [T<n>] --env STUDIO_GATE_SECONDS=<n>` (or
+  `STUDIO_GATE_MINUTES`, the only keys; text optional) has the runner export
+  it into every unit of that task, retries included, until the task is done,
+  so no command needs the prefix (#131; `unsay` drops it). A retry of a task
+  is shown its recorded task directives again, in full, in a runner note. And
   `hold`, `resume` and `stop <story>` steer one story (`-` in a single-plan
   run; `--run <run>` names the run from anywhere). A message reaches the
   story's session at its start or its next tool call, so a session waiting

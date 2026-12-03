@@ -403,7 +403,7 @@ usage: $SELF_ABS start [--dry-run | --detach] [<manifest>] | status [--run <slug
 
 Talking to a live run (<story> is - in a single-plan run; every verb takes
 --run <run>, a run dir basename, and then acts only on that live run):
-  say <story> [--unit | --task [T<n>]] ('<text>' | -- <text> | --file <path> | -)
+  say <story> [--unit | --task [T<n>] [--env KEY=VALUE]…] ('<text>' | -- <text> | --file <path> | -)
                      queue a message for the story's sessions; prints its id.
                      A story message is followed for the rest of the story and
                      recorded as a Directive ledger line; --unit: this unit
@@ -415,6 +415,13 @@ Talking to a live run (<story> is - in a single-plan run; every verb takes
                      2). --file <path> or - (stdin): the text, multi-line,
                      delivered verbatim except its trailing blank lines,
                      which are dropped.
+                     --task [T<n>] --env KEY=VALUE (repeatable; KEY
+                     STUDIO_GATE_SECONDS or STUDIO_GATE_MINUTES, VALUE a
+                     whole number 1-999999; anything else exits 2): the
+                     runner exports it into every unit of T<n>, retries
+                     included, until T<n> is done (text optional; unsay
+                     drops it). A retry of a task is shown its recorded
+                     task directives again, in full, in a runner note.
                      It arrives at the session's start or at its
                      next tool call (a session waiting on a subagent or a
                      long gate reads it when that returns). Empty text exits 2.
@@ -1439,6 +1446,73 @@ queue_note() {
   inbox_unlock "$_qn_ib"
   run_event message_queued "story=$1" "id:=$_qn_id" scope=note
 }
+# unit_env LABEL — #131: UNIT_ENV, the launch env words (KEY=VALUE) of the
+# story's env directives (`say --task T<n> --env`, inbox/<story>/env/<id>.env)
+# whose task is LABEL's (T<n> or T<n>-retry), oldest id first so a later one
+# wins a key, and UNIT_ENV_NOTE, what the runner says it applied. Each line is
+# checked against the allowlist again (a hand-edited file exports nothing
+# else). Both empty for any other label: the set ends with its task.
+unit_env() {
+  UNIT_ENV=""; UNIT_ENV_NOTE=""
+  _ue_t="${1%-retry}"
+  case "$_ue_t" in T[1-9]*) case "${_ue_t#T}" in *[!0-9]*) return 0 ;; esac ;; *) return 0 ;; esac
+  _ue_d="$RUN_DIR/inbox/${CUR_ID:--}/env"
+  [ -d "$_ue_d" ] || return 0
+  for _ue_f in $(ls "$_ue_d" 2>/dev/null | grep -E '^[0-9]+[.]env$' | sort -n); do
+    [ "$(sed -n '1s/^task: //p' "$_ue_d/$_ue_f" 2>/dev/null)" = "$_ue_t" ] || continue
+    _ue_kv="$(sed '1d' "$_ue_d/$_ue_f" 2>/dev/null | grep -E '^STUDIO_GATE_(SECONDS|MINUTES)=[1-9][0-9]{0,5}$' | tr '\n' ' ' | sed 's/ $//')"
+    [ -n "$_ue_kv" ] || continue
+    UNIT_ENV="${UNIT_ENV:+$UNIT_ENV }$_ue_kv"
+    UNIT_ENV_NOTE="${UNIT_ENV_NOTE:+$UNIT_ENV_NOTE, }$_ue_kv (directive ${_ue_f%.env})"
+  done
+}
+# directive_reshow LABEL — #131 option 2, before a task unit: when an earlier
+# unit of this run was for the same task (a retry, or the unit a resume runs),
+# queue one runner note with the full text of each of the task's recorded,
+# unretired directives (`Directive <id> T<n>:` in the feature checkout's
+# ledger, no `Directive <id> retired`): the body of its delivered message, else
+# its ledger text unescaped. A pending note of this kind for the task (left by
+# a unit a halt never started) is not queued twice.
+directive_reshow() {
+  _dr_t="${1%-retry}"
+  case "$_dr_t" in T[1-9]*) case "${_dr_t#T}" in *[!0-9]*) return 0 ;; esac ;; *) return 0 ;; esac
+  _dr_s="${CUR_ID:--}"; _dr_ib="$RUN_DIR/inbox/$_dr_s"
+  awk -v s="\"story\":\"$_dr_s\"," -v t="$_dr_t" 'index($0, "\"event\":\"unit_started\",") && index($0, s) \
+      && (index($0, "\"label\":\"" t "\"") || index($0, "\"label\":\"" t "-retry\"")) { f = 1; exit } END { exit !f }' \
+    "$RUN_DIR/events.jsonl" 2>/dev/null || return 0
+  _dr_l="$(ledger_of "$(feature_dir)")"
+  _dr_ids="$(printf '%s\n' "$_dr_l" | LC_ALL=C awk -v t="$_dr_t" '
+    /^- [0-9-]+ Directive [0-9]+ retired *$/ { h = $0; sub(/^- [0-9-]+ Directive /, "", h); sub(/ .*/, "", h); ret[h] = 1; next }
+    match($0, /^- [0-9-]+ Directive [0-9]+ T[0-9]+: /) {
+      h = substr($0, 1, RLENGTH - 2); sub(/^- [0-9-]+ Directive /, "", h); k = h; sub(/ .*/, "", h); sub(/^[0-9]+ /, "", k)
+      if (k == t && !(h in seen)) { seen[h] = 1; ids[++n] = h }
+    }
+    END { for (i = 1; i <= n; i++) if (!(ids[i] in ret)) print ids[i] }')"
+  [ -n "$_dr_ids" ] || return 0
+  for _dr_f in "$_dr_ib"/[0-9]*.msg; do
+    [ -f "$_dr_f" ] && [ "$(msg_get scope "$_dr_f")" = note ] && [ "$(msg_get task "$_dr_f")" = "$_dr_t" ] || continue
+    case "$(msg_body "$_dr_f" | head -n 1)" in "Operator directives in force for $_dr_t "*) return 0 ;; esac
+  done
+  _dr_n="Operator directives in force for $_dr_t (recorded in the ledger; shown again in full). Apply each to every command it names, in this unit and in what you brief to subagents:"
+  for _dr_id in $_dr_ids; do
+    _dr_m=""
+    for _dr_f in "$_dr_ib"/delivered/*/"$_dr_id.msg"; do [ -f "$_dr_f" ] && { _dr_m="$_dr_f"; break; }; done
+    if [ -n "$_dr_m" ]; then _dr_x="$(msg_body "$_dr_m")"
+    else
+      _dr_x="$(printf '%s\n' "$_dr_l" | LC_ALL=C awk -v id="$_dr_id" -v t="$_dr_t" '
+        index($0, " Directive " id " " t ": ") && $0 ~ /^- [0-9-]+ Directive / {
+          s = substr($0, index($0, " Directive " id " " t ": ") + length(" Directive " id " " t ": "))
+          o = ""; n = length(s)
+          for (i = 1; i <= n; i++) { c = substr(s, i, 1)
+            if (c == "\\" && i < n) { d = substr(s, i + 1, 1); if (d == "n") { o = o "\n"; i++; continue } if (d == "\\") { o = o "\\"; i++; continue } }
+            o = o c }
+          print o; exit }')"
+    fi
+    _dr_n="$_dr_n
+[$_dr_id] $_dr_x"
+  done
+  queue_note "$_dr_s" "$_dr_t" "$_dr_n" || true
+}
 # ctl_take ID KIND — control/ID.KIND exists: remove it, return 0.
 ctl_take() { [ -f "$RUN_DIR/control/$1.$2" ] || return 1; rm -f "$RUN_DIR/control/$1.$2"; }
 # ctl_clear ID — R25: a story that ends leaves no control file.
@@ -1902,9 +1976,12 @@ reg_end() {
 # the run's start dir, for every unit (AC30, D42). STUDIO_UNIT_DEADLINE and
 # STUDIO_UNIT_WRAP_AT (UNIT_DEADLINE, UNIT_WRAP_AT: run_unit's) are the
 # watchdog's kill time and the time to wrap up by, in epoch seconds.
+# UNIT_ENV (run_unit's unit_env, #131): the operator's env directives for the
+# unit's task, exported after the launch env, so a directive wins over it.
 start_session() {
   set -m 2>/dev/null || true   # own process group: a terminal Ctrl-C reaches only the runner (D6; a lane subshell too, D1c)
   ( cd "${UNIT_CWD:-$(story_dir)}" && unset STUDIO_GATE_HELD STUDIO_SUITE_EVERY && eval "export ${LAUNCH_ENV:-$(caps_env) OMEGA_AUTOPILOT=1}" \
+      && { [ -z "${UNIT_ENV:-}" ] || eval "export $UNIT_ENV"; } \
       && STUDIO_UNIT_TAG="$UNIT_TAG" && export STUDIO_UNIT_TAG \
       && STUDIO_UNIT_DEADLINE="$UNIT_DEADLINE" && STUDIO_UNIT_WRAP_AT="$UNIT_WRAP_AT" && export STUDIO_UNIT_DEADLINE STUDIO_UNIT_WRAP_AT \
       && STUDIO_RUN_DIR="$RUN_DIR" && export STUDIO_RUN_DIR \
@@ -1941,11 +2018,13 @@ run_unit() {
   UNIT_TAG="$(printf '%s' "$(basename "$RUN_DIR")-${LANE_K:-0}-$UNIT_STEM" | tr -c 'A-Za-z0-9._-' '_')"
   [ -z "${LDIR:-}" ] || printf '%s\n' "$UNIT_TAG" > "$LDIR/utag"
   model_for "$2"
+  unit_env "$2"
   UNIT_HALTED=0; session_acquire "$2" || { UNIT_HALTED=1; [ -z "${LDIR:-}" ] || rm -f "$LDIR/utag"; return 0; }
   run_event unit_started "story=${CUR_ID:--}" "unit=$UNIT_TAG" "label=$2" "model=$UNIT_MODEL"
   _t0="$(date +%s)"
   printf '%s %s\n' "$_t0" "$UNIT_STEM" > "$UNIT_DIR/unit.now"
   say "${CUR_ID:+$CUR_ID }$2 · started${LANE_K:+ (lane $LANE_K)}"
+  [ -z "$UNIT_ENV_NOTE" ] || say "${CUR_ID:+$CUR_ID }$2 · env: $UNIT_ENV_NOTE"
   # The unit's deadline (the watchdog ends the session at it, or 1 s after
   # the watchdog starts when that is later: _t0 is a whole second taken
   # before the session starts, so the kill lands at most ~1 s after the
@@ -2379,6 +2458,7 @@ story_units() {
     _base="${STUDIO_OVERNIGHT_LABEL:-$(label_for)}"
     unit_pre "$_base" || return 0
     _before="$SIG"; _su_h0="$(head0)"; _su_l0="$(ckpt_base)"; _su_fd0="$FEATURE_DIR"; _su_ck0="$(ckpt_count "$_base")"
+    directive_reshow "$_base$suffix"
     n=$((n + 1)); run_unit "$n" "$_base$suffix"
     [ "$UNIT_HALTED" = 0 ] || { ENDING="$(halt_reason)"; return 0; }   # halted waiting for a slot (D22)
     snapshot "$UNIT_DIR/stops.after"
