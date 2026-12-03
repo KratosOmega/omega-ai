@@ -1169,10 +1169,12 @@ test_overnight_launch_allow_rules() {
   run_start --dry-run
   assert_contains "$RS_OUT" "'--max-budget-usd' '25' '--allowedTools' 'Bash(studio-test:\*)' 'Bash(studio-run:\*)'" "the dry-run line shows the allow rules after the budget"
   assert_contains "$RS_OUT" "'Bash(studio-gate godot -- godot \*)' '--disallowedTools'" "single-quoted, then the deny rules"
+  assert_not_contains "$RS_ERR" 'allow file' "#67: no allow-file warning when the file exists"
   # A copy of bin/ without the allow file, then with a comments-only one: no flag.
   cp -R "$REPO_ROOT/studios/game-dev/bin" "$TMP/allowbin"; rm -f "$TMP/allowbin/overnight-allow.txt"
   ( cd "$P" && sh "$TMP/allowbin/studio-overnight" start --dry-run ) > "$TMP/na.out" 2> "$TMP/na.err"; st=$?
   assert_eq 0 "$st" "the dry run works with no allow file $(cat "$TMP/na.err")"
+  assert_contains "$TMP/na.err" '^studio-overnight: allow file .*/allowbin/overnight-allow\.txt missing — units get no allow rules$' "#67: a missing allow file is warned about on stderr"
   assert_not_contains "$TMP/na.out" "'--allowedTools'" "no allow file: no --allowedTools"
   assert_contains "$TMP/na.out" "'--disallowedTools' 'Bash(" "the deny rules are still passed"
   printf '# only a comment\n\n' > "$TMP/allowbin/overnight-allow.txt"
@@ -3716,6 +3718,12 @@ test_overnight_permission_route_ending() {
   assert_contains "$(last_run_dir)/report.md" "^Ending: done$" "a done unit with denials gets no suffix"
   assert_not_contains "$(last_run_dir)/report.md" "permission-route" "nowhere in the report"
 }
+# #67: an empty denied command prints -, as a missing one does.
+test_overnight_denied_note_empty_command() {
+  { printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E","name":"Bash","input":{"command":""}}]}}'
+    printf '%s\n' '{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_E","decision_reason_type":"classifier"}'; } > "$TMP/dnempty.jsonl"
+  assert_eq " [permission-route — denied: -]" "$(sh "$RUNNER" activity --denied "$TMP/dnempty.jsonl")" "an empty denied command prints -"
+}
 RD_FIX="$REPO_ROOT/tests/fixtures/overnight-rule-denied.jsonl"
 RD_LEAD='stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: I'"'"'ve stopped task 1 of KAN-1961.'
 # #113 item 3: the lead activity --denials prints is the one run_unit keeps.
@@ -3968,7 +3976,7 @@ test_help_final_base_and_direct_detach() {
 }
 run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_detach test_overnight_tools_after_setup test_overnight_help_setup_preflight \
   test_overnight_fixture_copy_equals_build test_overnight_fixture_failed_build_not_reused \
-  test_overnight_open_calls test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_hold_hint_strips_lead test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_open_calls test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_hold_hint_strips_lead test_overnight_denied_note_empty_command test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \
   test_overnight_report_done test_overnight_report_not_done test_overnight_preflight_env_warns_not_blocks test_preflight_runner_behind_warns \
   test_overnight_report_anchors test_overnight_report_blocks test_overnight_report_gate_block test_overnight_resume_quote test_overnight_label_t1 \

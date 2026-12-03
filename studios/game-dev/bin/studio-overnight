@@ -579,7 +579,7 @@ Deny rules: $DENY_FILE
 Allow rules: $ALLOW_FILE
   one --allowedTools rule per line: studio-test, studio-run, studio-vitest, studio-tsc,
   sdd-run, studio-docs-sync, studio-deadline and the gated Godot forms; no file or
-  no rules: no --allowedTools.
+  no rules: no --allowedTools (a missing file is warned about at start and dry run).
 
 The morning report is written to .studio/reports/overnight-<ts>/report.md on
 every ending (manifest mode: overnight-<slug>-<ts>/report.md, a section per
@@ -729,6 +729,7 @@ TOOLS_MODE=start
 # does not exit: overnight-lanes.sh adds its checks, then exits on any.
 preflight() {
   FAILED=0
+  [ -f "$ALLOW_FILE" ] || say "allow file $ALLOW_FILE missing — units get no allow rules"
   _pf_mf="${1:-}"
   _stage="$(start_state get stage 2>/dev/null)" || {
     refuse "no studio state here (run from the project checkout)"
@@ -1635,7 +1636,7 @@ open_calls() {
       return 0
     }
     {
-      # #66 R5: a classifier denial event — count it, keep the first one id.
+      # #66 R5: a classifier denial event — count it and keep the id of the first one.
       # Event text quoted inside a tool_result is escaped (\") and never matches.
       if (index($0, "\"subtype\":\"permission_denied\"") && match($0, /"decision_reason_type":"[^"]*"/)) {
         rt = substr($0, RSTART + 24, RLENGTH - 25)
@@ -2080,7 +2081,7 @@ cut_utf8() {
 deny_note() {
   _dn="$(open_calls "$1" denied)"; [ -n "$_dn" ] || return 0
   _dn_n="${_dn%%	*}"; _dn_c="$(printf '%s\n' "${_dn#*	}" | cut_utf8 200)"
-  printf ' [permission-route — denied: %s' "$_dn_c"
+  printf ' [permission-route — denied: %s' "${_dn_c:--}"
   [ "$_dn_n" -le 1 ] || printf ' (+%s more)' "$((_dn_n - 1))"
   printf ']'
 }

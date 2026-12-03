@@ -2224,15 +2224,17 @@ test_lanes_sync_conflict_launches_repair() {
   assert_eq "" "$(sync_merges A)" "a conflict is never merged by the runner"
 }
 test_lanes_sync_repair_stops() {
+  _srf="$REPO_ROOT/tests/fixtures/overnight-permission-denied.jsonl"
+  _srn=" \[permission-route — denied: /Applications/Godot_mono\.app/Contents/MacOS/Godot --headless --path \. --script res://tools/web_tools_importer\.gd 2>&1 | tail -5 (+1 more)\]"
   for _sr in stop noop hang stall; do
     LANES_TASKS=2; export LANES_TASKS
     LANES_CONFIG='{"overnight": {"kill_grace_seconds": 5}}'; export LANES_CONFIG
     lanes_fixture "syncstop-$_sr" integration A:-
     printf 'push_target A-T1.txt\n' > "$SCEN/A"
     case "$_sr" in
-      stop) printf 'stop cannot resolve\n' > "$SCEN/A.sync"; _want="stop: cannot resolve" ;;
-      noop) printf 'noop\n' > "$SCEN/A.sync"; _want="no progress" ;;
-      hang) printf 'hang\n' > "$SCEN/A.sync"; _want="timed out (session_minutes 90)"
+      stop) printf 'emit %s; stop cannot resolve\n' "$_srf" > "$SCEN/A.sync"; _want="stop: cannot resolve" ;;
+      noop) printf 'emit %s; noop\n' "$_srf" > "$SCEN/A.sync"; _want="no progress" ;;
+      hang) printf 'emit %s; hang\n' "$_srf" > "$SCEN/A.sync"; _want="timed out (session_minutes 90)"
             STUDIO_OVERNIGHT_SESSION_SECONDS=10; export STUDIO_OVERNIGHT_SESSION_SECONDS ;;
       # #59: a silent sync repair. The task unit before it first emits an
       # open studio-test call, so a slow unit under load is never stalled.
@@ -2241,12 +2243,12 @@ test_lanes_sync_repair_stops() {
              printf '%s\n' '{"type":"system","subtype":"init"}' \
                '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"studio-test"}}]}}' > "$TMP/stl2-gate.jsonl"
              printf 'emit %s; push_target A-T1.txt\n' "$TMP/stl2-gate.jsonl" > "$SCEN/A"
-             printf 'emit %s; hang\n' "$TMP/stl2.jsonl" > "$SCEN/A.sync"; _want="stalled (no output for 20 min: Bash: sleep 999)"
+             printf 'emit %s; emit %s; hang\n' "$_srf" "$TMP/stl2.jsonl" > "$SCEN/A.sync"; _want="stalled (no output for 20 min: Bash: sleep 999)"
              STUDIO_OVERNIGHT_IDLE_SECONDS=3 STUDIO_OVERNIGHT_IDLE_POLL_SECONDS=1 STUDIO_OVERNIGHT_SESSION_SECONDS=60
              export STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_SESSION_SECONDS ;;
     esac
     run_lanes start "$MFP"; unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS
-    assert_contains "$(last_lanes_dir)/stories/A" "^stopped sync repair: $_want$" "$_sr: the story ends stopped sync repair: $_want"
+    assert_contains "$(last_lanes_dir)/stories/A" "^stopped sync repair: $_want$_srn\$" "$_sr: the story ends stopped sync repair: $_want, with the permission-route note (#67)"
     assert_eq 1 "$(cat "$CALLS/m-A.sync" 2>/dev/null)" "$_sr: no retry"
     assert_eq 1 "$(cat "$CALLS/m-A" 2>/dev/null)" "$_sr: no unit after it"
   done
@@ -3837,6 +3839,14 @@ test_lanes_permission_route_note() {
   run_lanes start "$MFP"
   use_gate true
   assert_contains "$(last_lanes_dir)/report.md" "^Final note: .*the final-repair unit ended$N" "the final repair's note"
+  # #67: a gate repair that writes a Stop line keeps the note too.
+  LANES_CONFIG='{"overnight": {"gate_repairs": 1}}'; export LANES_CONFIG
+  lanes_fixture prgs integration A:-
+  printf 'auto\nauto\nstop gate red — x\n' > "$SCEN/A"
+  printf 'emit %s; stop gate repair red — y\n' "$F" > "$SCEN/A.gate"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^stopped stop: gate repair red — y$N\$" "a gate repair's Stop carries the note"
+  unset LANES_CONFIG
 }
 test_lanes_landing_never_holds() {
   lholds_on 120
