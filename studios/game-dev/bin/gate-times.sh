@@ -7,14 +7,18 @@
 # 8 fields and no key.
 #
 # gate_cmd_key WT CMD… — `k<crc>`: the cksum of CMD's argv words, one per line,
-# each normalised so a run's temp paths, pids and worktree do not make it a new
-# command: (1) the worktree root WT (also without a leading /private), where a
-# whole path component, becomes `.`; (2) a temp path — /tmp/…, /private/tmp/…,
-# /var/folders/…, /private/var/folders/… or under $TMPDIR — at the start of a
-# word or after a space, quote, `=`, `:`, `(` or `>`, up to the next space or
-# quote, becomes `<tmp>`; (3) a word that is then an absolute path becomes its
-# basename, and so does the first word; (4) each run of 4 or more digits becomes
-# `#`. Nothing for an empty CMD.
+# each normalised so a run's temp dirs, pids and worktree do not make it a new
+# command, while two different commands never share a key (a collision is #130's
+# bug; a split only falls back to the flat cap): (1) the worktree root WT (also
+# without a leading /private), where a whole path component (a slash, space,
+# quote, ; ) , : & | or the end after it), becomes `.`; (2) a temp path — /tmp/…,
+# /private/tmp/…, /var/folders/…, /private/var/folders/… or under $TMPDIR — at
+# the start of a word or after a space, quote, `=`, `:`, `(` or `>`, up to the
+# next space, quote or separator, becomes `<tmp>/<its file name>`; (3) a word
+# that is then an absolute path becomes its basename, and so does the first
+# word; (4) in a blank-separated word that holds / . - or _, each run of 4 or
+# more digits becomes `#` (a word that is a number, or a number after `=`, is
+# kept). Nothing for an empty CMD.
 #
 # gate_times_append FILE EPOCH WHO HOLD RC WAIT LANE CLASS UNIT [KEY] — append
 # one row (8 fields without KEY) and keep (D9) the newest 50 rows per who and key
@@ -76,31 +80,45 @@ gate_cmd_key() {
   _gk_w="$1"; shift
   [ "$#" -gt 0 ] || return 0
   printf '%s\n' "$@" | LC_ALL=C awk -v wt="$_gk_w" -v td="${TMPDIR:-}" '
-    # bnd(c) — c ends a path or a word: nothing, a slash, a space or a quote.
-    function bnd(c) { return c == "" || c == "/" || c == " " || c == "\t" || c == "\"" || c == "\047" }
+    # sep(c) — c ends a path: nothing, a space, a quote or a shell separator ; ) , : & |.
+    function sep(c) { return c == "" || index(" \t\"\047;),:&|", c) > 0 }
     # lead(c) — c may stand before a path: a space, a quote, = : ( >.
     function lead(c) { return index(" \t\"\047=:(>", c) > 0 }
-    # rep(s, a, b) — each A in S that is a whole path prefix (bnd after it) becomes B.
-    function rep(s, a, b,   o, i) {
+    # rep(s, a, b) — each A in S that is a whole path prefix (a slash or sep after it) becomes B.
+    function rep(s, a, b,   o, i, c) {
       o = ""
       if (a == "") return s
       while ((i = index(s, a)) > 0) {
-        if (bnd(substr(s, i + length(a), 1))) o = o substr(s, 1, i - 1) b
+        c = substr(s, i + length(a), 1)
+        if (c == "/" || sep(c)) o = o substr(s, 1, i - 1) b
         else o = o substr(s, 1, i - 1 + length(a))
         s = substr(s, i + length(a))
       }
       return o s
     }
-    # tmp(s, a) — each path that starts with A at a lead becomes <tmp> up to a space or quote.
-    function tmp(s, a,   o, i, j, c) {
+    # tmp(s, a) — each path that starts with A at a lead: its directories become <tmp>/, its
+    # file name stays (two temp scripts are two commands; #133 review).
+    function tmp(s, a,   o, i, j, c, p) {
       o = ""
       while ((i = index(s, a)) > 0) {
         if (i > 1 && !lead(substr(s, i - 1, 1))) { o = o substr(s, 1, i - 1 + length(a)); s = substr(s, i + length(a)); continue }
         j = i + length(a)
-        while (j <= length(s)) { c = substr(s, j, 1); if (c == " " || c == "\t" || c == "\"" || c == "\047") break; j++ }
-        o = o substr(s, 1, i - 1) "<tmp>"; s = substr(s, j)
+        while (j <= length(s) && !sep(substr(s, j, 1))) j++
+        p = substr(s, i, j - i); sub(/.*\//, "", p)
+        o = o substr(s, 1, i - 1) "<tmp>/" p; s = substr(s, j)
       }
       return o s
+    }
+    # digits(w) — a word that holds / . - or _ (a path, a name with a pid or a timestamp) has
+    # each run of 4 or more digits as #; a word that is a number, or a number after =, keeps it.
+    function digits(w,   n, P, i, o) {
+      n = split(w, P, "=")
+      o = ""
+      for (i = 1; i <= n; i++) {
+        if (P[i] !~ /^[0-9]+$/ && P[i] ~ /[\/._-]/) gsub(/[0-9][0-9][0-9][0-9]+/, "#", P[i])
+        o = o (i > 1 ? "=" : "") P[i]
+      }
+      return o
     }
     BEGIN {
       sub(/\/+$/, "", wt); wp = wt; if (wp ~ /^\/private\//) wp = substr(wp, 9); else wp = ""
@@ -114,7 +132,8 @@ gate_cmd_key() {
       s = tmp(s, "/private/var/folders/"); s = tmp(s, "/var/folders/")
       s = tmp(s, "/private/tmp/"); s = tmp(s, "/tmp/")
       if (NR == 1 || s ~ /^\/[^ \t]*$/) sub(/.*\//, "", s)
-      gsub(/[0-9][0-9][0-9][0-9]+/, "#", s)
+      n = split(s, W, /[ \t]+/); s = ""
+      for (i = 1; i <= n; i++) s = s (i > 1 ? " " : "") digits(W[i])
       print s
     }' | cksum | awk '{ print "k" $1 }'
 }
