@@ -234,7 +234,7 @@ Rules that catch people out:
 | Story state | Issue status |
 |---|---|
 | `queued`, `waiting` | `todo` |
-| `running`, `repair`, `gate-repair`, `sync-repair`, `landing` | `in_progress` |
+| `running`, `repair`, `gate-repair`, `sync-repair`, `debug-repair`, `landing` | `in_progress` |
 | `held` | `blocked` |
 | `landed` | `done` |
 | `stopped`, `skipped` | `cancelled` |
