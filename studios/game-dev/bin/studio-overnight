@@ -172,16 +172,15 @@ cfg_nobs() {
 # sub_escape TEXT — TEXT safe as a sed replacement with the | delimiter.
 sub_escape() { printf '%s' "$1" | sed 's/[\\&|]/\\&/g'; }
 # deny_rules — the deny file's rules, one per line: comments and blanks
-# dropped, {default_branch} and {merge_basename} expanded; a line needing an
-# empty {default_branch} or {merge_basename} is dropped.
+# dropped, {default_branch} expanded; a line needing an empty
+# {default_branch} is dropped.
 deny_rules() {
-  _db="$(sub_escape "${DEFAULT_BRANCH:-}")"; _mb="$(sub_escape "${MERGE_BASENAME:-}")"
+  _db="$(sub_escape "${DEFAULT_BRANCH:-}")"
   while IFS= read -r _r || [ -n "$_r" ]; do
     _r="$(printf '%s' "$_r" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
     case "$_r" in ''|'#'*) continue ;; esac
     case "$_r" in *'{default_branch}'*) [ -n "${DEFAULT_BRANCH:-}" ] || continue ;; esac
-    case "$_r" in *'{merge_basename}'*) [ -n "${MERGE_BASENAME:-}" ] || continue ;; esac
-    printf '%s\n' "$_r" | sed "s|{default_branch}|$_db|g; s|{merge_basename}|$_mb|g"
+    printf '%s\n' "$_r" | sed "s|{default_branch}|$_db|g"
   done < "$DENY_FILE"
 }
 # allow_rules — #66 R3: the allow file's rules, one per line (comments and
@@ -210,16 +209,9 @@ cmd_deny_rules() {
   [ -n "$_dw" ] || _dw="$(cd "$_dd" && pwd -P)"
   DEFAULT_BRANCH="$(git -C "$_dw" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" || DEFAULT_BRANCH=""
   DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
-  CONFIG="$_dw/.studio/config.json"
-  MERGE_COMMAND=""; cfg_str merge_command '' '.*'
-  MERGE_BASENAME=""
-  [ -z "$MERGE_COMMAND" ] || MERGE_BASENAME="$(basename "${MERGE_COMMAND%% *}")"
   _live="$(grep -Ev '^[[:space:]]*#' "$DENY_FILE")"
   if [ -z "$DEFAULT_BRANCH" ] && printf '%s\n' "$_live" | grep -q '{default_branch}'; then
     say "deny-rules: no origin/HEAD in $_dw — rules using {default_branch} dropped"
-  fi
-  if [ -z "$MERGE_BASENAME" ] && printf '%s\n' "$_live" | grep -q '{merge_basename}'; then
-    say "deny-rules: no merge_command in $CONFIG — rules using {merge_basename} dropped"
   fi
   deny_rules
   exit 0
@@ -595,12 +587,13 @@ Top level of config.json: "required_tools" — the tools a run needs (#95):
   String values only, no backslash; a malformed key is a refusal.
 
 Deny rules: $DENY_FILE
-  one --disallowedTools rule per line.
+  one --disallowedTools rule per line. A unit may not run merge_command's script
+  (the godot-guard hook refuses it); naming the script in a command is allowed.
 
 Allow rules: $ALLOW_FILE
   one --allowedTools rule per line: studio-test, studio-run, studio-vitest, studio-tsc,
   sdd-run, studio-docs-sync, studio-deadline and the gated Godot forms; no file or
-  no rules: no --allowedTools.
+  no rules: no --allowedTools (a missing file is warned about at start and dry run).
 
 The morning report is written to .studio/reports/overnight-<ts>/report.md on
 every ending (manifest mode: overnight-<slug>-<ts>/report.md, a section per
@@ -687,6 +680,8 @@ Test hooks (tests only; never set them for a real run; --detach strips them):
                      open Bash call runs a gate-routed verb (the idle check)
   activity --denied <unit.jsonl> — test hook verb: prints the permission-route
                      note a unit's ending would carry (#66); nothing when none
+  activity --denials <unit.jsonl> — test hook verb: prints the deny-rule lead a
+                     unit's no-Stop ending would carry (#113); nothing when none
 EOF
 }
 
@@ -748,6 +743,7 @@ TOOLS_MODE=start
 # does not exit: overnight-lanes.sh adds its checks, then exits on any.
 preflight() {
   FAILED=0
+  [ -f "$ALLOW_FILE" ] || say "allow file $ALLOW_FILE missing — units get no allow rules"
   _pf_mf="${1:-}"
   _stage="$(start_state get stage 2>/dev/null)" || {
     refuse "no studio state here (run from the project checkout)"
@@ -832,15 +828,11 @@ preflight() {
     *) refuse "config overnight.gate_covers_tests must be true or false, got $(cfg_raw gate_covers_tests)" ;;
   esac
   cfg worktree_setup_minutes 20 1 120 int
-  MERGE_BASENAME=""
   if [ -n "${MERGE_COMMAND:-}" ]; then
     _w="${MERGE_COMMAND%% *}"
     case "$MERGE_COMMAND" in *'<pr>'*) ;; *) refuse "config merge_command: must contain <pr>, got $MERGE_COMMAND" ;; esac
-    if [ -f "$START_DIR/$_w" ] && [ -x "$START_DIR/$_w" ]; then
-      MERGE_BASENAME="$(basename "$_w")"
-    else
-      refuse "config merge_command: first word $_w is not an executable file under $START_DIR"
-    fi
+    [ -f "$START_DIR/$_w" ] && [ -x "$START_DIR/$_w" ] \
+      || refuse "config merge_command: first word $_w is not an executable file under $START_DIR"
   fi
   cfg session_minutes 90 10 480 int
   [ -z "${SESSION_MINUTES:-}" ] || SESSION_MINUTES="$(printf '%s\n' "$SESSION_MINUTES" | awk '{ print $1 + 0 }')"
@@ -1477,13 +1469,14 @@ isolated() { [ "${FEATURE_DIR:-$START_DIR}" != "$START_DIR" ]; }
 holdable() {
   [ "$HOLD_ON" = 1 ] || return 1
   ! stop_requested || return 1
-  # #66 R5: the permission-route note never decides a hold.
-  _h_e="${ENDING%% \[permission-route — *}"
+  # #113, #66 R5: the deny-rule lead and the permission-route note never decide a hold.
+  _h_e="$ENDING"; [ -z "${UNIT_DENY_LEAD:-}" ] || _h_e="${_h_e#"$UNIT_DENY_LEAD; ending: "}"
+  _h_e="${_h_e%% \[permission-route — *}"
   case "$_h_e" in
     "held by operator") return 0 ;;
     "stop: push not on origin — "*) isolated; return $? ;;
     "stop: "*) [ "$_h_e" = "${STOP_ENDING:-}" ] && [ "${STOP_SRC:-}" = feature ] && isolated; return $? ;;
-    "no progress on "*|"timed out on "*|"no finish on "*|"directive "*" not recorded"|"gate red after "*|"gate repair made no progress"|"gate repair timed out"*|"stalled on "*|"gate repair stalled"*|\
+    "no progress on "*|"timed out on "*|"no finish on "*|"directive "*" not recorded"|"gate red after "*|"gate repair made no progress"|"gate repair made no progress ("*|"gate repair timed out"*|"stalled on "*|"gate repair stalled"*|\
     "debug repair made no progress"*|"debug repair timed out"*|"debug repair stalled"*)
       isolated; return $? ;;
   esac
@@ -1561,8 +1554,10 @@ hhmm_local() {
 # spec §4; `no finish on T<n> after `, #114), `say ID --task T<n> --
 # '<done/left/next>' · resume ID`.
 hold_hint() {
-  case "$1" in
-    "timed out on T"[0-9]*" ("*|"no finish on T"[0-9]*" after "*) _hi_t="${1#timed out on }"; _hi_t="${_hi_t#no finish on }"
+  # The deny lead (#113) never hides the ending under it.
+  _hi_e="$1"; case "$_hi_e" in "stop: permission denied — "*"; ending: "*) _hi_e="${_hi_e#*; ending: }" ;; esac
+  case "$_hi_e" in
+    "timed out on T"[0-9]*" ("*|"no finish on T"[0-9]*" after "*) _hi_t="${_hi_e#timed out on }"; _hi_t="${_hi_t#no finish on }"
       printf "say %s --task %s -- '<done/left/next>' · resume %s\n" "$2" "${_hi_t%% *}" "$2" ;;
     *) printf 'say / resume / stop %s\n' "$2" ;;
   esac
@@ -1640,6 +1635,11 @@ unit_activity() {
 # A call inside a subagent (its line's parent_tool_use_id) whose Agent/Task
 # call, or any call above that, is answered is over, answered or not.
 # `denied`: `<n>\t<command>` for the classifier's permission_denied events (#66 R5) — see deny_note.
+# `denials`: `<n>\t<command>\t<result>` for the other permission_denied events
+# (a deny rule's: rule, subcommandResults; asyncAgent not counted) and the
+# guard hook's refusals (an is_error tool_result with "game-dev: refused"), the first
+# one's command and the first line of the last result event's text (`-` for
+# none) — see deny_lead (#113).
 # Always exits 0.
 open_calls() {
   [ -s "$1" ] || return 0
@@ -1658,12 +1658,28 @@ open_calls() {
       return 0
     }
     {
-      # #66 R5: a classifier denial event — count it, keep the first one id.
+      # #66 R5: a classifier denial event — count it and keep the id of the first one.
       # Event text quoted inside a tool_result is escaped (\") and never matches.
-      if (index($0, "\"subtype\":\"permission_denied\"") && match($0, /"decision_reason_type":"[^"]*"/) \
-          && substr($0, RSTART + 24, RLENGTH - 25) == "classifier") {
-        nd++
-        if (nd == 1) { did = "-"; if (match($0, /"tool_use_id":"[^"]*"/)) did = substr($0, RSTART + 15, RLENGTH - 16) }
+      if (index($0, "\"subtype\":\"permission_denied\"") && match($0, /"decision_reason_type":"[^"]*"/)) {
+        rt = substr($0, RSTART + 24, RLENGTH - 25)
+        if (rt == "classifier") {
+          nd++
+          if (nd == 1) { did = "-"; if (match($0, /"tool_use_id":"[^"]*"/)) did = substr($0, RSTART + 15, RLENGTH - 16) }
+        } else if (rt != "asyncAgent") {
+          na++
+          if (na == 1) { aid = "-"; if (match($0, /"tool_use_id":"[^"]*"/)) aid = substr($0, RSTART + 15, RLENGTH - 16) }
+        }
+      }
+      # #113 review: a guard hook refusal writes no event, only an is_error
+      # tool_result carrying the guard text; it counts with the deny rules.
+      if (index($0, "\"type\":\"tool_result\"") && index($0, "\"is_error\":true") && (p = index($0, "game-dev: refused"))) {
+        na++
+        if (na == 1) { aid = "-"; r = substr($0, p); if (match(r, /"tool_use_id":"[^"]*"/) || match(r = $0, /"tool_use_id":"[^"]*"/)) aid = substr(r, RSTART + 15, RLENGTH - 16) }
+      }
+      # #113: the first line of the unit final message (a result event).
+      if (index($0, "\"type\":\"result\"") && match($0, /"result":"([^"\\]|\\.)*"/)) {
+        res = substr($0, RSTART + 10, RLENGTH - 11); k = index(res, "\\n"); if (k) res = substr(res, 1, k - 1)
+        gsub(/\\t/, " ", res); gsub(/\\"/, "\"", res); gsub(/\\\\/, "\\", res)
       }
       l = $0
       while (match(l, /"tool_use_id":"[^"]*"/)) { closed[substr(l, RSTART + 15, RLENGTH - 16)] = 1; l = substr(l, RSTART + RLENGTH) }
@@ -1691,6 +1707,13 @@ open_calls() {
     END {
       if (mode == "denied") {
         if (nd) { c = (did in bash) ? bash[did] : "-"; gsub(/[\t\r\n]/, " ", c); print nd "\t" c }
+        exit
+      }
+      if (mode == "denials") {
+        if (na) {
+          c = (aid in bash) ? bash[aid] : "-"; gsub(/[\t\r\n]/, " ", c)
+          if (res == "") res = "-"; gsub(/[\t\r\n]/, " ", res); print na "\t" c "\t" res
+        }
         exit
       }
       for (i = n; i >= 1; i--) {
@@ -1920,7 +1943,7 @@ unit_pre() { return 0; }
 # is when it ended, and UNIT_CAPPED starts as UNIT_TIMED_OUT. Once the
 # session is gone, the gates it left are ended (unit_reap; UNIT_REAPED).
 run_unit() {
-  UNIT_DENY_NOTE=""; STOP_LABEL=""   # #69: a launch of any kind clears the stopping task's label
+  UNIT_DENY_NOTE=""; UNIT_DENY_LEAD=""; STOP_LABEL=""   # #69: a launch of any kind clears the stopping task's label
   UNIT_STEM="$UNIT_PREFIX$1-${CUR_ID:+$CUR_ID-}$2"; printf '%s\n' "${CUR_ID:+$CUR_ID }$2" > "$UNIT_DIR/current"
   UNIT_TAG="$(printf '%s' "$(basename "$RUN_DIR")-${LANE_K:-0}-$UNIT_STEM" | tr -c 'A-Za-z0-9._-' '_')"
   [ -z "${LDIR:-}" ] || printf '%s\n' "$UNIT_TAG" > "$LDIR/utag"
@@ -2025,6 +2048,7 @@ run_unit() {
     UNIT_COST="$(cost_estimate "$_log" "$(awk -v s="$_usec" 'BEGIN { printf "%.4f", s / 60 }')")"
   fi
   UNIT_DENY_NOTE="$(deny_note "$_log")"   # #66 R5: appended by the caller to a non-done ending
+  UNIT_DENY_LEAD="$(deny_lead "$_log")"   # #113: put before a no-Stop ending by the caller (dl)
   requeue_check
 }
 # row N LABEL OUTCOME — the unit's units.tsv row: n, label (ID-LABEL when
@@ -2079,10 +2103,25 @@ cut_utf8() {
 deny_note() {
   _dn="$(open_calls "$1" denied)"; [ -n "$_dn" ] || return 0
   _dn_n="${_dn%%	*}"; _dn_c="$(printf '%s\n' "${_dn#*	}" | cut_utf8 200)"
-  printf ' [permission-route — denied: %s' "$_dn_c"
+  printf ' [permission-route — denied: %s' "${_dn_c:--}"
   [ "$_dn_n" -le 1 ] || printf ' (+%s more)' "$((_dn_n - 1))"
   printf ']'
 }
+# deny_lead JSONL — #113: `stop: permission denied — <command> (×<n>); unit
+# result: <line>` when the unit's transcript holds deny-rule denials
+# (open_calls denials): the first denied Bash call's command and the first
+# line of the unit's final message, each cut to 200 bytes (`-` for none).
+# Empty otherwise. run_unit keeps it in UNIT_DENY_LEAD; dl puts it before
+# every ending a unit gives without a new Stop line.
+deny_lead() {
+  _dl="$(open_calls "$1" denials)"; [ -n "$_dl" ] || return 0
+  _dl_n="${_dl%%	*}"; _dl_r="${_dl#*	}"
+  _dl_c="$(printf '%s\n' "${_dl_r%%	*}" | cut_utf8 200)"; _dl_t="$(printf '%s\n' "${_dl_r#*	}" | cut_utf8 200)"
+  printf 'stop: permission denied — %s (×%s); unit result: %s\n' "$_dl_c" "$_dl_n" "$_dl_t"
+}
+# dl — the lead and its joint (`<lead>; ending: `) before an ending, when the
+# last unit had deny-rule denials; nothing otherwise. holdable strips it.
+dl() { [ -z "${UNIT_DENY_LEAD:-}" ] || printf '%s; ending: ' "$UNIT_DENY_LEAD"; }
 # ---- Carry-over (spec 2026-10-26 §2-§4, C1-C5) ----
 # story_checkout — the story has a checkout of its own: snapshot's
 # FEATURE_DIR is not START_DIR, or (single plan, in place) the story has a
@@ -2419,13 +2458,13 @@ story_units() {
     if { [ "$SIG_STAGE" = idle ] && [ "$SIG_SHIPPED" -gt 0 ]; } || [ "$SIG" != "$_before" ]; then
       if ! origin_check; then
         # The work is done but not on origin: the note names what to push.
-        row "$n" "$_base$suffix" stop; ENDING="stop: $ORIGIN_WHY$UNIT_DENY_NOTE"; carry_hold "$_base"; return 0
+        row "$n" "$_base$suffix" stop; ENDING="$(dl)stop: $ORIGIN_WHY$UNIT_DENY_NOTE"; carry_hold "$_base"; return 0
       fi
     fi
     if [ "$SIG_STAGE" = idle ] && [ "$SIG_SHIPPED" -gt 0 ]; then row "$n" "$_base$suffix" done; ENDING=done; return 0; fi
     if [ -n "$REQ_LIMIT" ]; then
       if [ "$SIG" != "$_before" ]; then _su_o=progress; else _su_o="$(unit_outcome)"; fi
-      row "$n" "$_base$suffix" "$_su_o"; ENDING="directive $REQ_LIMIT not recorded$UNIT_DENY_NOTE"
+      row "$n" "$_base$suffix" "$_su_o"; ENDING="$(dl)directive $REQ_LIMIT not recorded$UNIT_DENY_NOTE"
       [ "$SIG" != "$_before" ] || carry_hold "$_base"; return 0
     fi
     if [ "$SIG" != "$_before" ]; then row "$n" "$_base$suffix" progress; noprog=0; suffix=""; continue; fi
@@ -2462,12 +2501,12 @@ story_units() {
     # task_timeouts first; then, when retries are spent anyway, the stall or
     # no-progress ending keeps its cause; else max_units_per_task (#114).
     if [ "$UNIT_CAPPED" = 1 ] && [ "$_su_k" -ge "$TASK_TIMEOUTS" ]; then
-      ENDING="timed out on $_base (session_minutes $SESSION_MINUTES; $_su_k capped units) — checkpoint: ${_su_cp:-$(printf '%s\n' "$_su_note" | cut_utf8 300)}$UNIT_DENY_NOTE"
+      ENDING="$(dl)timed out on $_base (session_minutes $SESSION_MINUTES; $_su_k capped units) — checkpoint: ${_su_cp:-$(printf '%s\n' "$_su_note" | cut_utf8 300)}$UNIT_DENY_NOTE"
     elif [ "$noprog" -le "$RETRIES" ] && [ "$_su_p" -lt "$MAX_UNITS_PER_TASK" ]; then suffix="-retry"; carry_queue "$_base" "$_su_note"; continue
     elif [ "$noprog" -le "$RETRIES" ]; then
-      ENDING="no finish on $_base after $_su_p units — checkpoint: ${_su_cp:-$(printf '%s\n' "$_su_note" | cut_utf8 300)}$UNIT_DENY_NOTE"
-    elif [ "$_out" = stalled ]; then ENDING="stalled on $_base$(stall_note)$UNIT_DENY_NOTE"
-    else ENDING="no progress on $_base$(orphan_note "$_out")${_su_cp:+ — checkpoint: $_su_cp}$UNIT_DENY_NOTE"; fi
+      ENDING="$(dl)no finish on $_base after $_su_p units — checkpoint: ${_su_cp:-$(printf '%s\n' "$_su_note" | cut_utf8 300)}$UNIT_DENY_NOTE"
+    elif [ "$_out" = stalled ]; then ENDING="$(dl)stalled on $_base$(stall_note)$UNIT_DENY_NOTE"
+    else ENDING="$(dl)no progress on $_base$(orphan_note "$_out")${_su_cp:+ — checkpoint: $_su_cp}$UNIT_DENY_NOTE"; fi
     # The note waits for the unit a resume runs; an ending that does not hold has none.
     carry_hold "$_base"
     return 0
@@ -3201,6 +3240,7 @@ case "$1" in
     if [ "${2:-}" = --open ]; then [ "$#" -eq 3 ] && [ -f "$3" ] || { usage >&2; exit 2; }; open_calls "$3"; exit 0; fi
     if [ "${2:-}" = --open-gate ]; then [ "$#" -eq 3 ] && [ -f "$3" ] || { usage >&2; exit 2; }; open_calls "$3" gate; exit 0; fi
     # --denied: the permission-route note run_unit would append (#66 R5; a test hook).
+    if [ "${2:-}" = --denials ]; then [ "$#" -eq 3 ] && [ -f "$3" ] || { usage >&2; exit 2; }; deny_lead "$3"; exit 0; fi
     if [ "${2:-}" = --denied ]; then [ "$#" -eq 3 ] && [ -f "$3" ] || { usage >&2; exit 2; }; _dn_o="$(deny_note "$3")"; [ -z "$_dn_o" ] || printf '%s\n' "$_dn_o"; exit 0; fi
     [ "$#" -eq 2 ] && [ -f "$2" ] || { usage >&2; exit 2; }
     unit_activity "$2"; exit 0 ;;

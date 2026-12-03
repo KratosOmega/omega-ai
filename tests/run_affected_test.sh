@@ -147,6 +147,20 @@ test_affected_all_suites_ignores_inherited_test_suites() {
   assert_contains "$TMP/o" "SUITES=unset" "all suites means all, not an inherited TEST_SUITES"
 }
 
+# #64 item 5: an in-progress check never takes run_all's heavy-suite lock: both execs carry
+# TEST_NO_LOCK=1, for a subset and for all suites. The caller's TEST_NO_LOCK is unset.
+test_run_affected_sets_no_lock() {
+  repo s14
+  printf '%s\n' 'echo "NOLOCK=${TEST_NO_LOCK-unset} SUITES=${TEST_SUITES-unset}"' > "$R/tests/run_all.sh"
+  ( cd "$R" && git add -A && git commit -qm fake && git push -q origin main && git fetch -q origin ) >/dev/null 2>&1
+  echo more >> "$R/tests/b_test.sh"
+  ( unset TEST_NO_LOCK; cd "$R" && ${TEST_SH:-sh} tests/run_affected.sh 2>/dev/null ) > "$TMP/o"
+  assert_contains "$TMP/o" "NOLOCK=1 SUITES=b_test" "a subset run never takes the lock"
+  echo m >> "$R/tests/assert.sh"
+  ( unset TEST_NO_LOCK; cd "$R" && ${TEST_SH:-sh} tests/run_affected.sh 2>/dev/null ) > "$TMP/o"
+  assert_contains "$TMP/o" "NOLOCK=1 SUITES=unset" "an all-suites run never takes it either"
+}
+
 test_affected_missing_base_exits_2() {
   repo s8
   _rc=0
@@ -165,7 +179,7 @@ test_affected_no_changes() {
   assert_eq "" "$(cat "$TMP/o")" "--list stdout stays empty when nothing changed"
 }
 
-run_tests test_affected_suite_change_maps_to_itself test_affected_shared_files_map_to_all \
+run_tests test_run_affected_sets_no_lock test_affected_suite_change_maps_to_itself test_affected_shared_files_map_to_all \
   test_affected_sourced_lib_maps_through_closure test_affected_docs_map_to_readers_or_none \
   test_affected_unknown_maps_to_all test_affected_deleted_and_untracked_files \
   test_affected_rename_counts_both_paths test_affected_missing_base_exits_2 \
