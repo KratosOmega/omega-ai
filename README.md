@@ -268,7 +268,7 @@ stories as parallel lanes of dependency chains:
 - Each `.studio/gate.times` row is
   `<epoch> <who> <seconds> <rc> <wait s> <lane> <class> <unit|-> <key>`; `lane` is
   `main`, `short`, `main:<reason>` or `windowed[:nested]` (#115); `key` (#130) names the command, its argv
-  normalised so temp paths, pids and the worktree path do not change it
+  normalised so a temp directory, a pid in a file name and the worktree path do not change it (a temp file's name and a number word still do)
   (`studio-gate --key -- <cmd…>` prints it). Rows are kept if among the newest
   50 per `who` and key or younger than 14 days, at most 20000 lines. Old 8- and
   4-field rows still read.
