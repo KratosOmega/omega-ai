@@ -491,7 +491,7 @@ test_lanes_signal_after_command_keeps_rc() {
 # markn TAG K N — field N of TAG's K-th start mark.
 markn() { awk -v t="$1" -v k="$2" -v n="$3" '$1 == "s" && $2 == t && ++c == k { print $n; exit }' "$LANES_MARKS"; }
 # rows WHO — rc, lane and class of each of WHO's rows, oldest first.
-rows() { awk -v w="$1" 'NF == 8 && $2 == w { print $4, $6, $7 }' "$(gtf)" 2>/dev/null; }
+rows() { awk -v w="$1" '(NF == 8 || NF == 9) && $2 == w { print $4, $6, $7 }' "$(gtf)" 2>/dev/null; }
 # capv TAG DIR [VAR=VAL…] — the O10 vitest form from DIR/web-tools, VAR=VAL… in its env.
 capv() {
   _cv_t="$1"; _cv_d="$2"; shift 2
