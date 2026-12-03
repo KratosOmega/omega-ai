@@ -286,7 +286,7 @@ take_lock() {
 
 usage() {
   cat <<EOF
-usage: $SELF_ABS start [--dry-run | --detach] [<manifest>] | status [--run <slug>] | status --follow | watch [--run <slug>] [<seconds>] | stop | stop --run <slug> | stop --all | next [<manifest>] | check-id <id> [--plan <path>|-] [--ticket <ticket>|-] [--slug <slug>] [--branch <branch>|-] | activity [--open] <unit.jsonl> | deny-rules [--dir <path>] | settle [<slug>|--all] [--dry-run]
+usage: $SELF_ABS start [--dry-run | --detach] [--lanes N] [<manifest>] | status [--run <slug>] | status --follow | watch [--run <slug>] [<seconds>] | stop | stop --run <slug> | stop --all | next [<manifest>] | check-id <id> [--plan <path>|-] [--ticket <ticket>|-] [--slug <slug>] [--branch <branch>|-] | activity [--open] <unit.jsonl> | deny-rules [--dir <path>] | settle [<slug>|--all] [--dry-run]
        $SELF_ABS say|said|unsay|hold|resume|stop <story> [--run <run>] … (talking to a live run; below)
 
   start [--dry-run]  preflight, then run the approved plan one unit per fresh
@@ -298,6 +298,11 @@ usage: $SELF_ABS start [--dry-run | --detach] [<manifest>] | status [--run <slug
                      manifest mode (docs/runs/<slug>.md): preflight every
                      story; --dry-run prints the chains, each chain's first
                      launch line and the deny rule count.
+                     --lanes N (1-8, manifest mode, --detach too) caps this
+                     run's max_lanes. start and --dry-run warn when other
+                     runs are live on the machine (~/.claude-gamedev/runs):
+                     each one's lanes and session_minutes, and the lanes live
+                     together (#115).
   start --detach <manifest>
                      manifest mode, detached from the chat: preflight (the
                      worktree_setup check included: up to
@@ -576,6 +581,11 @@ Top level of config.json (not under "overnight"):
                                     existing files stays at 2. Refused at start when bad
   node_dir             ""             the node project dir, from the project root
                                     (studio-vitest, studio-tsc); unset = the current dir
+  machine.heavy_slots  2     1-8      studio-gate's machine slots (#115): a main-lane gate run
+                                    (whole suites, vitest, Godot) takes one, across every
+                                    project and run on the machine; a windowed series
+                                    (studio-gate --windowed <who> -- <cmd>) takes them all.
+                                    Refused at start when bad
                                     when it holds package.json
 Top level of config.json: "required_tools" — the tools a run needs (#95):
   [ { "cmd": "ffmpeg", "hint": "brew install ffmpeg" },
@@ -816,6 +826,11 @@ preflight() {
   awk -v v="${RUN_USD:-0}" 'BEGIN { exit !(v > 0 && v < 1) }' \
     && refuse "config overnight.run_usd must be 0 (no run-wide cap) or from 1 to 5000, got $RUN_USD"
   cfg max_lanes 0 0 8 int
+  # #115: --lanes N caps max_lanes (0 = one per chain).
+  if [ -n "${LANES_CAP:-}" ] && { [ "${MAX_LANES:-0}" -eq 0 ] || [ "$MAX_LANES" -gt "$LANES_CAP" ]; }; then MAX_LANES="$LANES_CAP"; fi
+  # #115: machine.heavy_slots (studio-gate's machine slots): 1-8, bare or quoted.
+  _pf_hs="$(cfg_raw heavy_slots)"; _pf_hs="${_pf_hs#\"}"; _pf_hs="${_pf_hs%\"}"
+  case "$_pf_hs" in ''|[1-8]) ;; *) refuse "config machine.heavy_slots must be an integer 1-8, got $_pf_hs" ;; esac
   if [ -n "$_pf_mf" ]; then
     # #39 AC27: one cap for every run, from the main checkout's config (D21: the start value is the fallback).
     _pf_ms="$(CONFIG="$STATE_ROOT/.studio/config.json"; cfg_raw max_sessions)"
@@ -851,6 +866,7 @@ preflight() {
   [ -z "${SESSION_MINUTES:-}" ] || SESSION_MINUTES="$(printf '%s\n' "$SESSION_MINUTES" | awk '{ print $1 + 0 }')"
   gate_room_check
   runner_behind_warn
+  machine_runs_warn
   cfg retries 1 0 3 int
   cfg task_timeouts 2 1 5 int
   cfg max_units_per_task 6 1 20 int
@@ -1169,6 +1185,27 @@ gate_room_check() {
     else _gr_what="the slowest of the last 10 gate_command runs"; fi
   fi
   say "warning: $_gr_what took $(( (_gr_s + 59) / 60 )) min, and a finish or check unit runs them inside one session: session_minutes ${SESSION_MINUTES:-90} is too tight — set overnight.session_minutes to at least $_gr_need in .studio/config.json (a unit the cap ends is reported \"timed out\")"
+}
+
+# machine_runs_warn — #115: the other live runs on this machine (the registry's
+# live entries, any project), each with its lanes and session_minutes (`?` for
+# an entry written before #115), the lanes live together, and how to cap this
+# run. A warning, never a refusal.
+machine_runs_warn() {
+  _mr_l=""; _mr_n=0; _mr_sum=0; _mr_unk=0
+  for _mr_f in "$REGISTRY"/overnight-*; do
+    [ -f "$_mr_f" ] && reg_live "$_mr_f" || continue
+    [ "$(reg_get pid "$_mr_f")" != "$$" ] || continue
+    _mr_k="$(reg_get lanes "$_mr_f")"; _mr_m="$(reg_get session_minutes "$_mr_f")"
+    case "$_mr_k" in ''|*[!0-9]*) _mr_k="?"; _mr_unk=1 ;; *) _mr_sum=$((_mr_sum + _mr_k)) ;; esac
+    _mr_l="$_mr_l${_mr_l:+; }$(basename "$(reg_get run "$_mr_f")") ($(basename "$(reg_get root "$_mr_f")"), lanes $_mr_k, session_minutes ${_mr_m:-?})"
+    _mr_n=$((_mr_n + 1))
+  done
+  [ "$_mr_n" -gt 0 ] || return 0
+  if [ -z "${MF_GIVEN:-}" ]; then _mr_me=1
+  elif [ "${MAX_LANES:-0}" -gt 0 ]; then _mr_me="up to $MAX_LANES"
+  else _mr_me="one per chain"; fi
+  say "warning: other runs live on this machine: $_mr_l — $_mr_sum$([ "$_mr_unk" = 0 ] || printf '+') lanes live, and this run adds $_mr_me; they share the machine's heavy gate slots (machine.heavy_slots) — cap this run with --lanes N"
 }
 
 # ledger_of DIR — the feature ledger's lines as `studio-state show` prints
@@ -1919,19 +1956,46 @@ elapsed_since() {
   _es_s=$(( $(date +%s) - ${1:-0} ))
   if [ "$_es_s" -lt 60 ]; then printf '%ss\n' "$_es_s"; else printf '%sm\n' "$((_es_s / 60))"; fi
 }
-# unit_now_line DIR — `<unit> · <elapsed> · <activity>` for the unit running
-# in DIR (its unit.now: `<epoch> <stem>`); nothing when none runs.
+# gate_wait_of TAG — #115: the seconds unit TAG waited for the gate: the `wait s`
+# of its gate.times rows (8 fields, or 9 with the command's key, #130; project
+# lane and machine slot) plus, while one of its
+# gates waits for a machine slot now, that wait so far (.studio/gate.slotwait/;
+# an entry whose pid is dead, a SIGKILLed gate's, or reused by a process that is
+# not a studio-gate, is no wait now: studio-gate's live_gate rule).
+gate_wait_of() {
+  _gw_r="$(awk -v u="$1" '(NF == 8 || NF == 9) && $8 == u && $5 ~ /^[0-9]+$/ { s += $5 } END { print s + 0 }' "$STATE_ROOT/.studio/gate.times" 2>/dev/null)"
+  _gw_n="$(date +%s)"
+  for _gw_f in "$STATE_ROOT"/.studio/gate.slotwait/*; do
+    [ -f "$_gw_f" ] || continue
+    gate_pid_live "${_gw_f##*/}" || continue
+    _gw_t=""; _gw_w=""; _gw_u=""; read -r _gw_t _gw_w _gw_u 2>/dev/null < "$_gw_f" || :
+    [ "$_gw_u" = "$1" ] || continue
+    case "$_gw_t" in ''|*[!0-9]*) continue ;; esac
+    [ "$_gw_t" -gt "$_gw_n" ] || _gw_r=$((${_gw_r:-0} + _gw_n - _gw_t))
+  done
+  printf '%s\n' "${_gw_r:-0}"
+}
+# unit_now_line DIR — `<unit> · <elapsed> · <activity>[ · gate wait <d>]` for the
+# unit running in DIR (its unit.now: `<epoch> <stem>`; its unit.tag, the gate
+# wait, #115: gate_wait_of, shown when there is one); nothing when none runs.
 unit_now_line() {
   [ -f "$1/unit.now" ] || return 0
   _un_t=""; _un_s=""; read -r _un_t _un_s < "$1/unit.now" 2>/dev/null || true
   [ -n "$_un_s" ] || return 0
-  printf '%s · %s · %s\n' "$_un_s" "$(elapsed_since "$_un_t")" "$(unit_activity "$1/$_un_s.jsonl")"
+  _un_g=""; _un_tag="$(cat "$1/unit.tag" 2>/dev/null)"
+  if [ -n "$_un_tag" ]; then
+    _un_w="$(gate_wait_of "$_un_tag")"
+    if [ "${_un_w:-0}" -ge 60 ]; then _un_g=" · gate wait $((_un_w / 60))m"
+    elif [ "${_un_w:-0}" -gt 0 ]; then _un_g=" · gate wait ${_un_w}s"; fi
+  fi
+  printf '%s · %s · %s%s\n' "$_un_s" "$(elapsed_since "$_un_t")" "$(unit_activity "$1/$_un_s.jsonl")" "$_un_g"
 }
 # gate_line [RUN_DIR] — the gate lock: `gate: free`, or `gate: <who> (pid
 # <p>) for <elapsed>[, unit <tag>]` (the tag shortened to `<lane>-<unit>` when
 # it is RUN_DIR's). Then, while the short-lane slot holder (gate.short/pid)
 # is alive (kill -0; display only), `gate short lane: <who> (pid <p>) for
-# <elapsed>[, unit <tag>]` (#71).
+# <elapsed>[, unit <tag>]` (#71). Then one `gate: <who> waiting for a machine
+# slot (pid <p>) for <elapsed>[, unit <tag>]` per live slotwait entry (#115).
 gate_line() {
   _gl="$STATE_ROOT/.studio/gate.lock"; _gl_p="$(cat "$_gl/pid" 2>/dev/null)"
   if [ -z "$_gl_p" ] || ! kill -0 "$_gl_p" 2>/dev/null; then
@@ -1949,7 +2013,27 @@ gate_line() {
     printf 'gate short lane: %s (pid %s)%s%s\n' "$(cat "$_gs/who" 2>/dev/null)" "$_gs_p" \
       "${_gs_t:+ for $(elapsed_since "$_gs_t")}" "${_gs_u:+, unit $_gs_u}"
   fi
+  # #115: a gate waiting for a machine slot holds gate.lock only for moments
+  # between tries, so the lock alone reads `free`: each live waiter's line.
+  for _gx in "$STATE_ROOT"/.studio/gate.slotwait/*; do
+    [ -f "$_gx" ] && gate_pid_live "${_gx##*/}" || continue
+    _gx_t=""; _gx_w=""; _gx_u=""; read -r _gx_t _gx_w _gx_u 2>/dev/null < "$_gx" || :
+    [ "$_gx_u" != - ] || _gx_u=""
+    [ -z "${1:-}" ] || _gx_u="${_gx_u#"$(basename "$1")"-}"
+    case "$_gx_t" in ''|*[!0-9]*) _gx_t="" ;; esac
+    printf 'gate: %s waiting for a machine slot (pid %s)%s%s\n' "${_gx_w:-?}" "${_gx##*/}" \
+      "${_gx_t:+ for $(elapsed_since "$_gx_t")}" "${_gx_u:+, unit $_gx_u}"
+  done
   return 0
+}
+# gate_pid_live PID — PID is a live studio-gate (studio-gate's live_gate rule: a
+# reused pid is not; an empty ps read counts as live).
+gate_pid_live() {
+  kill -0 "$1" 2>/dev/null || return 1
+  _gpl="$(ps -o args= -p "$1" 2>/dev/null)"
+  [ -n "$_gpl" ] || return 0
+  case " $_gpl " in *"/studio-gate "*|*" studio-gate "*) return 0 ;; esac
+  return 1
 }
 # heartbeat_start — while the unit's session (CPID) runs: every
 # STUDIO_OVERNIGHT_HEARTBEAT_SECONDS (default 60) one line on the runner's
@@ -2035,7 +2119,8 @@ unit_reap() {
 # ---- The user-level run registry: status from any directory ----
 # REGISTRY holds one file per live run (<run dir name>-<pid>: root=,
 # start=, run=, pid=, started= lines; then origin= when given and, for a
-# single-plan run, spec=, #42), written when the run takes its lock
+# single-plan run, spec=, #42; then session_minutes=, and lanes= once the run
+# knows it, #115), written when the run takes its lock
 # and moved to REGISTRY/last (with ended=) when it unlocks. Paths are
 # STATE_ROOT as studio-state prints it, so a project reached through a
 # symlink (GameDev -> GameDev.nosync) is one project.
@@ -2076,7 +2161,8 @@ reg_write() {
   { printf 'root=%s\nstart=%s\nrun=%s\npid=%s\nstarted=%s\n' "$STATE_ROOT" "$START_DIR" "$RUN_DIR" "$$" \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     [ -z "${RUN_ORIGIN:-}" ] || printf 'origin=%s\n' "$RUN_ORIGIN"
-    [ -z "${RUN_SPEC:-}" ] || printf 'spec=%s\n' "$RUN_SPEC"; } > "$REG_ENTRY" 2>/dev/null || REG_ENTRY=""
+    [ -z "${RUN_SPEC:-}" ] || printf 'spec=%s\n' "$RUN_SPEC"
+    printf 'session_minutes=%s\n' "${SESSION_MINUTES:-90}"; } > "$REG_ENTRY" 2>/dev/null || REG_ENTRY=""
 }
 # reg_end — this run's entry becomes REGISTRY/last (the newest ended run).
 reg_end() {
@@ -2085,6 +2171,13 @@ reg_end() {
   printf 'ended=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$REG_ENTRY" 2>/dev/null
   mv -f "$REG_ENTRY" "$REGISTRY/last" 2>/dev/null || rm -f "$REG_ENTRY"
   REG_ENTRY=""
+}
+
+# reg_lanes N — #115: this run's lane count into its registry entry (machine_runs_warn reads it).
+reg_lanes() {
+  [ -n "${REG_ENTRY:-}" ] && [ -f "$REG_ENTRY" ] || return 0
+  printf 'lanes=%s\n' "$1" >> "$REG_ENTRY" 2>/dev/null
+  return 0
 }
 
 # ---- Watchdog liveness (#63) ----
@@ -2143,7 +2236,7 @@ wd_end() {
 
 # start_session ARGS — the session in the background, its pid in CPID. Its
 # env words are LAUNCH_ENV (manifest mode: the story's, story_launch_env),
-# else the caps then OMEGA_AUTOPILOT=1; STUDIO_GATE_HELD never reaches a session (D17), nor an operator-shell
+# else the caps then OMEGA_AUTOPILOT=1; STUDIO_GATE_HELD and STUDIO_GATE_MACH_HELD never reach a session (D17), nor an operator-shell
 # STUDIO_SUITE_EVERY (only a manifest story's LAUNCH_ENV sets it).
 # Under a lane (LDIR set) the pid is also written to LDIR/cpid. The session
 # starts in UNIT_CWD when set (manifest mode's final-step units), else where
@@ -2157,7 +2250,7 @@ wd_end() {
 # unit's task, exported after the launch env, so a directive wins over it.
 start_session() {
   set -m 2>/dev/null || true   # own process group: a terminal Ctrl-C reaches only the runner (D6; a lane subshell too, D1c)
-  ( cd "${UNIT_CWD:-$(story_dir)}" && unset STUDIO_GATE_HELD STUDIO_SUITE_EVERY && eval "export ${LAUNCH_ENV:-$(caps_env) OMEGA_AUTOPILOT=1}" \
+  ( cd "${UNIT_CWD:-$(story_dir)}" && unset STUDIO_GATE_HELD STUDIO_GATE_MACH_HELD STUDIO_SUITE_EVERY && eval "export ${LAUNCH_ENV:-$(caps_env) OMEGA_AUTOPILOT=1}" \
       && { [ -z "${UNIT_ENV:-}" ] || eval "export $UNIT_ENV"; } \
       && STUDIO_UNIT_TAG="$UNIT_TAG" && export STUDIO_UNIT_TAG \
       && STUDIO_UNIT_DEADLINE="$UNIT_DEADLINE" && STUDIO_UNIT_WRAP_AT="$UNIT_WRAP_AT" && export STUDIO_UNIT_DEADLINE STUDIO_UNIT_WRAP_AT \
@@ -2200,6 +2293,7 @@ run_unit() {
   run_event unit_started "story=${CUR_ID:--}" "unit=$UNIT_TAG" "label=$2" "model=$UNIT_MODEL"
   _t0="$(date +%s)"
   printf '%s %s\n' "$_t0" "$UNIT_STEM" > "$UNIT_DIR/unit.now"
+  printf '%s\n' "$UNIT_TAG" > "$UNIT_DIR/unit.tag"
   say "${CUR_ID:+$CUR_ID }$2 · started${LANE_K:+ (lane $LANE_K)}"
   [ -z "$UNIT_ENV_NOTE" ] || say "${CUR_ID:+$CUR_ID }$2 · env: $UNIT_ENV_NOTE"
   # The unit's deadline (the watchdog ends the session at it, or 1 s after
@@ -2278,7 +2372,7 @@ run_unit() {
   CPID=""; [ -z "${LDIR:-}" ] || rm -f "$LDIR/cpid"   # reaped: never signal a reused pid
   UNIT_END="$(date +%s)"
   session_release
-  heartbeat_stop; rm -f "$UNIT_DIR/unit.now"
+  heartbeat_stop; rm -f "$UNIT_DIR/unit.now" "$UNIT_DIR/unit.tag"
   UNIT_EXIT="$_st"; UNIT_TIMED_OUT=0; UNIT_STALLED=0; UNIT_STALL_MIN=""; UNIT_STALL_CMD=""
   _won=1; mkdir "$_claim" 2>/dev/null || _won=0
   wd_end "$WPID"
@@ -2298,6 +2392,7 @@ run_unit() {
   unit_reap "$UNIT_TAG"; [ -z "${LDIR:-}" ] || rm -f "$LDIR/utag"
   _usec=$(( $(date +%s) - _t0 ))
   UNIT_MIN="$(awk -v s="$_usec" 'BEGIN { printf "%.1f", s / 60 }')"
+  UNIT_SECS="$_usec"; UNIT_GATE_WAIT="$(gate_wait_of "$UNIT_TAG")"   # #115
   # No result event (killed at the cap, or a crash): the cost is estimated
   # from the transcript (spec §6), never unknown. A result unit leaves its
   # calibration samples.
@@ -2314,14 +2409,26 @@ run_unit() {
 }
 # row N LABEL OUTCOME — the unit's units.tsv row: n, label (ID-LABEL when
 # CUR_ID is set), exit, cost, minutes, timed out, outcome, cost_src
-# (result|estimate) and capped (0|1, UNIT_CAPPED); its unit_ended event.
+# (result|estimate) and capped (0|1, UNIT_CAPPED); its unit_ended event. #115:
+# a unit that waited a minute or more for the gate (UNIT_GATE_WAIT) says so,
+# and its event carries gate_wait_s; a unit with no progress that waited half
+# its time or more reads `mostly waiting for the gate (<w> of <m> min)`.
 row() {
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "${CUR_ID:+$CUR_ID-}$2" "$UNIT_EXIT" "$UNIT_COST" "$UNIT_MIN" "$UNIT_TIMED_OUT" "$3" \
     "${UNIT_COST_SRC:-result}" "${UNIT_CAPPED:-0}" \
     >> "$UNIT_DIR/units.tsv" || { say "cannot write $UNIT_DIR/units.tsv"; exit 3; }
-  say "${CUR_ID:+$CUR_ID }$2 · ended: $3 · exit $UNIT_EXIT · $UNIT_MIN min${UNIT_REAPED:+ · a left-behind gate was ended}"
+  _rw_w="${UNIT_GATE_WAIT:-0}"; case "$_rw_w" in ''|*[!0-9]*) _rw_w=0 ;; esac
+  _rw_g=""
+  if [ "$_rw_w" -ge 60 ]; then
+    _rw_g=" · gate wait $((_rw_w / 60)) min"
+    case "$3" in noprog|"timed out"|stalled|orphaned)
+      [ $((_rw_w * 2)) -lt "${UNIT_SECS:-0}" ] || _rw_g=" · mostly waiting for the gate ($((_rw_w / 60)) of $UNIT_MIN min)" ;;
+    esac
+  fi
+  say "${CUR_ID:+$CUR_ID }$2 · ended: $3 · exit $UNIT_EXIT · $UNIT_MIN min${UNIT_REAPED:+ · a left-behind gate was ended}$_rw_g"
   _ue=""; [ "${UNIT_COST_SRC:-result}" != estimate ] || _ue=1
-  run_event unit_ended "story=${CUR_ID:--}" "unit=$UNIT_TAG" "label=$2" "outcome=$3" "usd:=$UNIT_COST" ${_ue:+"usd_est:=true"}
+  _rw_e=""; [ "$_rw_w" -eq 0 ] || _rw_e=1
+  run_event unit_ended "story=${CUR_ID:--}" "unit=$UNIT_TAG" "label=$2" "outcome=$3" "usd:=$UNIT_COST" ${_ue:+"usd_est:=true"} ${_rw_e:+"gate_wait_s:=$_rw_w"}
 }
 # unit_outcome — a unit that changed nothing: `timed out` when the session
 # cap ended it (UNIT_TIMED_OUT); `stalled` when the idle watchdog ended it
@@ -2800,6 +2907,8 @@ detach_start() {
   # Test hooks, read before the strip: a status check that never answers, and
   # a stand-in child command (shell text) for the re-exec'd run.
   _dhs="${STUDIO_OVERNIGHT_DETACH_STATUS_CMD:-}"; _dhc="${STUDIO_OVERNIGHT_DETACH_CHILD_CMD:-}"
+  # #115: the machine-slot dir (a test seam; unset in production) reaches the child.
+  _dmd="${STUDIO_MACHINE_DIR:-}"
   # The chat's variables go first, so the foreground preflight and the child
   # both see the clean environment (a stray STUDIO_STORY would aim state at a
   # story file). PATH and CLAUDE_CONFIG_DIR stay, and a valid STUDIO_RUN_ORIGIN
@@ -2836,7 +2945,7 @@ detach_start() {
     || { say "manifest: '# Run: <slug>' must name a slug of [A-Za-z0-9._-], got '$_dslug'"; exit 2; }
   # The child's own lock (AC4): detach waits on it and on `status --run`, never on any live run.
   LOCK="$STATE_ROOT/.studio/runs/$_dslug/lock"
-  _dcmd="cd $(sq "$(pwd)") && $(sq "$SELF_ABS") start $(sq "$_dm")"
+  _dcmd="cd $(sq "$(pwd)") && $(sq "$SELF_ABS") start${LANES_CAP:+ --lanes $LANES_CAP} $(sq "$_dm")"
   if ! command -v perl >/dev/null 2>&1; then
     say "--detach is not available on this machine — run the printed command"
     echo "$_dcmd"; exit 2
@@ -2845,9 +2954,9 @@ detach_start() {
   _dlog="$REPORTS/overnight-$_dslug-detached-$(date +%Y%m%d-%H%M%S).log"
   _drk=""; [ "$RUNNER_CHECK" != 0 ] || _drk="STUDIO_OVERNIGHT_RUNNER_CHECK=0"
   if [ -n "$_dhc" ]; then
-    nohup env ${RUN_ORIGIN:+"STUDIO_RUN_ORIGIN=$RUN_ORIGIN"} ${_dck:+"STUDIO_OVERNIGHT_SETUP_CHECKED=$_dck"} ${_drk:+"$_drk"} perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c "$_dhc" </dev/null >"$_dlog" 2>&1 &
+    nohup env ${RUN_ORIGIN:+"STUDIO_RUN_ORIGIN=$RUN_ORIGIN"} ${_dck:+"STUDIO_OVERNIGHT_SETUP_CHECKED=$_dck"} ${_drk:+"$_drk"} ${_dmd:+"STUDIO_MACHINE_DIR=$_dmd"} perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c "$_dhc" </dev/null >"$_dlog" 2>&1 &
   else
-    nohup env ${RUN_ORIGIN:+"STUDIO_RUN_ORIGIN=$RUN_ORIGIN"} ${_dck:+"STUDIO_OVERNIGHT_SETUP_CHECKED=$_dck"} ${_drk:+"$_drk"} perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh "$SELF_ABS" start "$_dm" </dev/null >"$_dlog" 2>&1 &
+    nohup env ${RUN_ORIGIN:+"STUDIO_RUN_ORIGIN=$RUN_ORIGIN"} ${_dck:+"STUDIO_OVERNIGHT_SETUP_CHECKED=$_dck"} ${_drk:+"$_drk"} ${_dmd:+"STUDIO_MACHINE_DIR=$_dmd"} perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh "$SELF_ABS" start ${LANES_CAP:+--lanes "$LANES_CAP"} "$_dm" </dev/null >"$_dlog" 2>&1 &
   fi
   _dpid=$!
   _ddl=$(( $(date +%s) + DETACH_WAIT ))
@@ -2907,7 +3016,21 @@ detach_check_interrupt() {
 cmd_start() {
   origin_take
   # Manifest mode: the first non-flag argument names the manifest (D18).
-  _mf=""; _dt=0; _dr=0
+  _mf=""; _dt=0; _dr=0; LANES_CAP=""
+  # #115: --lanes N (or --lanes=N) caps max_lanes; it is taken out of the arguments.
+  _n="$#"; _lw=0
+  for _a in "$@"; do
+    if [ "$_lw" = 1 ]; then LANES_CAP="$_a"; _lw=2; continue; fi
+    case "$_a" in
+      --lanes) _lw=1; continue ;;
+      --lanes=*) LANES_CAP="${_a#--lanes=}"; _lw=2; continue ;;
+    esac
+    set -- "$@" "$_a"
+  done
+  shift "$_n"
+  if [ "$_lw" != 0 ]; then
+    case "$LANES_CAP" in [1-8]) ;; *) say "--lanes takes a lane count from 1 to 8"; exit 2 ;; esac
+  fi
   for _a in "$@"; do
     case "$_a" in
       --dry-run) _dr=1 ;;
@@ -2916,6 +3039,8 @@ cmd_start() {
       *) [ -z "$_mf" ] || { usage >&2; exit 2; }; _mf="$_a" ;;
     esac
   done
+  [ -z "$LANES_CAP" ] || [ -n "$_mf" ] || { say "--lanes needs a manifest (a single-plan run has one lane)"; exit 2; }
+  MF_GIVEN="$_mf"
   [ "$_dr" -eq 0 ] || TOOLS_MODE=dry
   if [ "$_dt" -eq 1 ]; then
     { [ -n "$_mf" ] && [ "$_dr" -eq 0 ]; } || { usage >&2; exit 2; }
@@ -2951,6 +3076,7 @@ cmd_start() {
   trap 'HUP_REQ=1; exit 129' HUP
   run_setup
   run_event run_started mode=single max_lanes:=1 "hold_minutes:=$HOLD_MINUTES"
+  reg_lanes 1
   run_event story_listed story=- chain:=1 'depends[]='
   EV_ON=1; state_event - running
   UNIT_DIR="$RUN_DIR"; UNIT_PREFIX=""; CUR_ID=""; n=0

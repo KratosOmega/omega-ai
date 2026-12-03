@@ -32,6 +32,97 @@ approval page in `artifacts/`.
 - Change (runner): the `gate caps:` start line is per command: `godot 15–20 min (×4 median, 2 commands)`; a who with only old rows is at the default.
 - Tests: `test_gate_cmd_key_normalises`, `test_gate_key_verb`, `test_gate_times_keyed_holds`, `test_learned_cap_per_command`, `test_gate_times_retention_per_key` (gate_times); `test_gate_learned_cap_per_command` (gate_lanes, the acceptance); `test_overnight_caps_readout_per_command` (overnight); the learned-cap and retry tests seed their command's key; the row-shape tests expect 9 fields.
 
+### 2026-11-30 — One machine-wide budget for heavy gate work: machine slots, windowed runs, the other live runs at start (#115)
+
+- Incident (phoenix, 2026-11-30): two overnight runs of one project shared the machine (12 cores) with nothing limiting their combined load: `overnight-vfx-parity-20261130-095140` (KAN-1958, KAN-1959-1) and `overnight-gate-reliability-20261130-142424` (KAN-1961, KAN-1951), four lanes, a 15-min load of 10.05. KAN-1958 T1's windowed pixel-parity series waited for load < 2 for half an hour at a time (load 4.8-21 from the other run's vitest and Godot suite) and ended `noprog` three times. `studio-gate` serialised gate runs per project only. Spec `specs/2026-11-30-issue-sweep.md` §4.4, plan `plans/2026-11-30-machine-heavy-slots.md`.
+- Machine slots (`studio-gate`): a main-lane run (shareable or exclusive) takes a slot after its project lane, always in that order. A slot is a `mkdir` lock `heavy/<i>/` (`pid`, `who`, `project`, `since`) under `${STUDIO_MACHINE_DIR:-~/.claude-gamedev/state/machine}`, i in `0..N-1`, where N is `machine.heavy_slots` (default 2, 1-8). It changes under the machine's own reclaim mutex, and a dead, pidless or non-studio-gate holder is reclaimed (D10). Exempt: the short lane, a nested gate, who `setup` (worktree_setup's own timer would count the wait), and a gate with no project. The run cap's timer starts once both locks are held; the row's `wait s` counts both. The cap retry and the demoted re-run give the slot back with the lane. A machine dir that cannot be created prints one line, and the run goes on without a slot.
+- Windowed: `studio-gate --windowed <who> -- <cmd>` is exclusive in the project and waits until no slot is held, then takes them all. While it waits, `heavy.wantw/<pid>` admits no new heavy holder. Its `gate.times` lane is `windowed`, so the learned caps never read it. The execute and plan skills run a windowed timing or pixel series this way and never wait for a low load. `overnight-allow.txt` allows the four windowed Godot forms (who `godot`).
+- Runner: the registry entry gains `session_minutes=` and `lanes=`. `start` and `--dry-run` warn with each other live run on the machine (its lanes and `session_minutes`, `?` for an older entry), the lanes live together and what this run adds. `start --lanes N <manifest>` (1-8, `--detach` too) caps `max_lanes`. The preflight refuses a bad `machine.heavy_slots`.
+- Status: a running unit's line ends ` · gate wait <d>`: the `wait s` of the `gate.times` rows tagged with the unit, plus its slot wait so far (`.studio/gate.slotwait/<pid>`). The unit's tag is in `unit.tag` beside `unit.now`. An ended unit that waited a minute or more says ` · gate wait <m> min`; one with no progress (noprog, timed out, stalled, orphaned) that waited half its time or more says ` · mostly waiting for the gate (<w> of <m> min)`. Its `unit_ended` carries `gate_wait_s`.
+- Tests: `test_machine_two_projects_share_one_slot`, `test_machine_two_heavy_slots_run_together`, `test_machine_windowed_takes_every_slot`, `test_machine_dead_holder_reclaimed`, `test_machine_short_lane_untouched`, `test_machine_dir_unwritable_fails_open`, and the retry's slot release in `test_gate_retry_under_load_passes` (gate_lanes); `test_lanes_machine_runs_warning`, `test_lanes_lanes_cap`, `test_lanes_heavy_slots_checked`, `test_lanes_status_gate_wait` (overnight_lanes); `test_skill_windowed_gate` (studio_test). Every suite now gets a scratch `STUDIO_MACHINE_DIR` from `tests/assert.sh`, so no suite touches `~/.claude-gamedev`.
+- Review fixes:
+  - A windowed run holds a machine-wide marker, `heavy.windowed/`. Every gate run on the machine waits while it is held: the main lane of a project with a larger N, the short lane, who `setup` and who `studio-run`. The exception is a gate nested under the holder.
+  - A run without a slot registers `heavy.light/<pid>`, and a windowed run waits for those to end.
+  - A gate whose parent gate in another project holds a machine entry takes none of its own and never waits; before this fix it waited for its own parent's slot until the cap.
+  - Who `studio-run` takes no slot, because a game window may stay open for hours.
+  - A windowed want holds new runs back for at most `STUDIO_GATE_WANTW_MAX_SECONDS` (default 900). After that it prints one line and keeps waiting.
+  - A dead waiter's `.studio/gate.slotwait/<pid>` is dropped by the gate and ignored by status.
+  - Tests: `test_machine_windowed_excludes_every_run`, `test_machine_nested_other_project_no_deadlock`, `test_machine_studio_run_takes_no_slot`, `test_machine_want_blocks_for_a_bounded_time`, the dead slotwait in `test_machine_dead_holder_reclaimed` (gate_lanes), and the dead entry in `test_lanes_status_gate_wait` (overnight_lanes).
+  - One project has one main lane, so with N = 2 the slots bound gate work across projects only. For #115's case, two runs of one project, phoenix's own gate lock already serialises them; the gain there is that a windowed series excludes every lane.
+- Review round 2:
+  - No hold-and-wait. A gate whose machine entry is blocked gives its project lane back and queues again; its slotwait entry, `since` and want keep its place. Before, a nested gate could wait on a lane whose holder waited on the nested gate's own parent's slot.
+  - The nesting exemption reaches every level: `STUDIO_GATE_MACH_HELD` names the machine holder, and each gate passes it on to its command.
+  - studio-setup's budget starts when the gate starts the command (`.studio/gate.run.<pid>`), never during a wait for the machine.
+  - A machine dir that exists but cannot be written (the mutex link, a slot, the marker, a light entry) gets one line and fails open, never a silent hang. A machine mutex busy for 60 s prints a line.
+  - Wants are first come, first served: a want holds back only runs that began to wait after it, and an earlier windowed want holds back a later one. The 900 s bound stays as a safety net.
+  - `gate_wait_of` counts a slotwait entry only when its pid is a live studio-gate.
+  - The shared slotwait dir is never removed.
+  - A nested `--windowed` gate says it has no window of its own, and its row's lane is `windowed:nested`.
+  - Tests: `test_machine_no_hold_and_wait`, `test_machine_nested_grandchild`, `test_machine_setup_budget_skips_the_wait`, `test_machine_dir_read_only_fails_open`, `test_machine_want_first_come_first_served`, `test_machine_windowed_waits_for_a_light_run`, `test_machine_nested_windowed_says_so` (gate_lanes), and a reused pid in `test_lanes_status_gate_wait` (overnight_lanes).
+- Review round 3:
+  - No false fail-open under contention. "Cannot be written" is decided only by a real write probe (`.probe.<pid>`); a mutex link or slot dir that vanished after a failed create (another gate's release) is busy, and the gate retries.
+  - An exclusive caller waiting for the machine keeps its `gate.wantx` reservation (D5); shareable machine waiters are not FIFO.
+  - A gate that fails open drops its want.
+  - The machine mutex's stale rule is `live_gate`, so a reused pid no longer counts as its owner. A busy mutex holds the project lane for at most ~5 s, then the lane goes back; a read-only dir with a leftover link fails open.
+  - `.studio/gate.run.<pid>` markers of dead or non-gate pids are dropped at gate start, and `timed_gate` drops its own pid's leftover.
+  - `status` shows each gate waiting for a machine slot.
+  - Tests: `test_machine_contention_never_fails_open`, `test_machine_exclusive_keeps_reservation`, `test_machine_stuck_mutex_frees_the_lane`, additions to `test_machine_dead_holder_reclaimed`, `test_machine_dir_read_only_fails_open` and `test_machine_two_projects_share_one_slot` (gate_lanes), and the waiter's gate line in `test_lanes_status_gate_wait` (overnight_lanes).
+  - Known gap, pre-existing: a `studio-setup` run under a short-lane parent gate gets no run marker (the nested gate execs without one), so its timer, as before #115, does not start until the command ends.
+- Review round 4:
+  - A windowed run lets earlier heavy and light waiters go first, through a machine-wide `heavy.waiters/<pid>` registry: first come, first served in both directions.
+  - It skips waiters of its own project, which its own reservation may shut out of the lane (a deadlock otherwise); the lane and D5 order those. `WANTW_MAX` bounds it too.
+  - One `since` per wait: the want and the waiter entries use the value slot_try compared.
+  - A waiter whose first try hit a busy mutex is registered too.
+  - A windowed run takes every slot or none.
+  - studio-setup's timer keys off a nonce the gate writes into its run marker, instead of removing a marker after the fork.
+  - At start a gate drops its own pid's leftover machine entries.
+  - Tests:
+    - `test_machine_windowed_and_older_waiter_same_project`
+    - `test_machine_killed_waiter_never_holds_a_window`
+    - the since check in `test_machine_windowed_takes_every_slot`
+    - the registration check in `test_machine_stuck_mutex_frees_the_lane`
+    - the bounded-want, stuck-mutex, setup-budget and contention tests now outlast a loaded machine: a 120 s holder, a 20 s bound, a 10 s budget, and tags that differ in more than case.
+- Review round 5: the ordering rule is now written down, as an invariant with a no-cycle argument in studio-gate's header, in place of round 4's own-project skip and `WANTW_MAX` bound.
+  - The invariant: a windowed run waits only on an older waiter that can make progress now. A shareable or short waiter that another caller's `gate.wantx` in its own project shuts out is skipped; an exclusive waiter is never skipped. There is no time bound.
+  - Waiter entries carry the class: `<since> <who> <class> <project>`.
+  - Fixed: a two-project four-party cycle that only the 900 s timer broke; an exclusive same-project waiter that a windowed run could overtake; and the overtaking of waiters older than 900 s.
+  - A slot a window cannot take is a named wait, never a busy-mutex wait. `slot_mk` reports a failed entry write.
+  - The run nonce is never passed on to the command, and a gate drops its own pid's slotwait entry at start.
+  - Tests:
+    - `test_machine_cross_project_cycle_breaks`
+    - `test_machine_exclusive_same_project_waiter_not_overtaken`
+    - `test_machine_long_waiter_not_overtaken`
+    - `test_machine_one_since_per_wait` (a `date` shim that moves a second on every call)
+    - `test_machine_own_leftovers_and_untakeable_slot`
+- Review round 6, two gaps in the round-5 argument:
+  - An exclusive caller's `gate.wantx` was removed at admission. It now stands until the caller holds its machine entry, so a windowed run's scan sees its own reservation and skips the waiter it shuts out (the same-project and four-party deadlocks).
+  - A nested gate now ignores reservations: its parent holds what the reservation's owner waits for. The header gains the holder-to-nested-gate edge.
+  - Between windowed callers the want wait has no time bound.
+  - A plain file at `heavy/<i>` is reclaimed. A slot that truly cannot be taken fails open with one line naming it. The window marker's write is checked.
+  - `who` is one token in one-line entries.
+  - studio-setup's timer also starts when its gate re-enters by exec under a short-lane parent.
+  - The header's first-come claim is narrowed to registered waiters.
+  - Tests: `test_machine_nested_gate_ignores_reservation`; the first-come tests are deterministic (a slower older poller, both registered before release); the leftover check runs before any wait; a plain-file slot is reclaimed.
+- Review round 7:
+  - A starved window (past `WANTW_MAX`) drops its `gate.wantx` too, so its project's shareable and short callers get in.
+  - A gate that fails open on a slot it cannot take (heavy mode now does too, never "? in ?" for ever) leaves `heavy.open/<pid>`, so the gates its command starts are nested.
+  - A gate is nested only under a holder that is its ancestor (a ppid walk). The runner and the gate fixture unset `STUDIO_GATE_MACH_HELD`.
+  - The start cleanup drops its own pid's `gate.wantx`.
+  - The marker sweep removes only dead pids' markers.
+  - The header names the omitted edges, and the lane-nesting deadlock that predates #115 (not fixed here).
+  - Tests:
+    - `test_machine_starved_window_drops_its_reservation`
+    - `test_machine_untakeable_slot_fails_open_and_nests`
+    - `test_machine_mach_held_needs_an_ancestor`
+    - additions to the leftover, dead-holder and nested-reservation tests
+    - `STUDIO_GATE_MACH_HELD` in `test_lanes_models_and_env`
+- Review round 8 (last):
+  - The ancestor check retries an empty ppid read of a live pid, then trusts the variable, so fork pressure never un-nests a real child.
+  - An unremovable stale `heavy.windowed` fails a window open like an untakeable slot.
+  - Reclaim errors stay quiet.
+  - The header says a starved window can wait without bound (only a unit's deadline ends it).
+  - Tests: `test_machine_ancestor_check_survives_empty_ps` (a `ps` shim) and `test_machine_unremovable_window_marker_fails_open`; the starved-window test uses a 30 s bound.
+- Unchanged: the project lanes (main lane, short slot, `gate.wantx`); queueing a new run behind a live one (#115 item 3's second half, a non-goal); the installed copy (nothing is installed; the live runs keep the old gate until the operator reinstalls).
 ### 2026-11-30 — An operator message reaches a unit while it waits on a subagent (#116)
 
 - Incident (phoenix KAN-1934, #112): `operator-inbox.sh` delivered `studio-overnight say` messages only at the main session's PostToolUse. A main session waiting on a long implementer or reviewer subagent makes no tool calls, so a directive ("run the whole suite through `studio-setup gate`") could not stop a subagent already running a bare `studio-test`; the operator patched a wrapper by hand.
