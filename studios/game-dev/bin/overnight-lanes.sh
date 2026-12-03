@@ -868,12 +868,6 @@ gate_repair() {
 # "Every stop" lists the same five in this order (tests/studio_test.sh checks
 # both). A Stop names one as `Stop: [<category>] <reason>`.
 STOP_HUMAN_CATS="taste scope perm env human"
-# stop_repairable — the ending is a task unit's new feature-side Stop that
-# names no human-owned category and is no fixed-text stop, and the story has
-# stop repairs left (spec §8.3, conditions 1-7). Reads ENDING, STOP_ENDING,
-# STOP_SRC, STOP_LABEL (story_units: the stopping unit's label when its
-# stage was execute; every launch resets it), SIG_STAGE (the after-snapshot),
-# UNIT_DENY_NOTE, _rs_srep and STOP_REPAIRS. Writes nothing.
 # stop_human REASON — 0 when a Stop reason names a human-owned category:
 # after leading white space, `*`, backticks, quotes and `_`, a bracket group
 # that holds one of
@@ -892,6 +886,15 @@ stop_human() {
   done
   return 1
 }
+# stop_repairable — the ending is a task unit's new feature-side Stop that
+# names no human-owned category and is no fixed-text stop, and the story has
+# stop repairs left (spec §8.3, conditions 1-7). Reads ENDING, STOP_ENDING,
+# STOP_SRC, STOP_LABEL (story_units: the stopping unit's label when its
+# stage was execute and it did not move its task; every launch resets it),
+# SIG_STAGE (the after-snapshot), UNIT_DENY_NOTE and UNIT_DENY_LEAD (#113:
+# a unit with either never gets a repair), the unit's snapshots in UNIT_DIR
+# (any human-owned Stop it wrote decides), _rs_srep and STOP_REPAIRS.
+# Writes nothing.
 stop_repairable() {
   [ "${_rs_srep:-0}" -lt "${STOP_REPAIRS:-0}" ] || return 1                          # 1
   [ "${ENDING%% \[permission-route — *}" = "${STOP_ENDING:-}" ] || return 1         # 2
@@ -931,8 +934,11 @@ XR_EOF
 # Stop (never repaired: spec §8.3 4b — run_unit cleared STOP_LABEL); `debug
 # repair made no progress [(orphaned: …)] — after <reason>`, `debug repair
 # timed out (session_minutes N) — after <reason>` or `debug repair stalled (no
-# output for N min: <command>) — after <reason>`. <reason> is the task unit's
-# Stop reason. Each ending carries the unit's permission-route note (#66 R5).
+# output for N min: <command>) — after <reason>`, each of those three led by
+# `<lead>; ending: ` when the repair unit hit deny-rule denials (dl, #113;
+# holdable strips it). <reason> is the task unit's Stop reason. Each ending
+# carries the unit's permission-route note (#66 R5). A failure that holds, and
+# a success, leave the stopped unit's runner note pending once (dr_requeue).
 stop_repair() {
   if lane_halt; then ENDING="$(lane_halt_reason)"; return 1; fi
   if run_budget_out; then ENDING="stop: run budget"; return 1; fi

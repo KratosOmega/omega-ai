@@ -2172,8 +2172,8 @@ test_lanes_stop_repairable_table() {
       STOP_LABEL="${3-T2}"; STOP_SRC="${4-feature}"; SRT_ISO="${5-1}"; SIG_STAGE="${6-execute}"
       _rs_srep="${8-0}"; STOP_REPAIRS="${9-1}"
       if stop_repairable; then _g=yes; else _g=no; fi
-      [ "$_g" = "$1" ] || printf 'want %s got %s: [%s] %s/%s/%s/%s/[%s]/%s/%s\n' "$1" "$_g" "$2" \
-        "$STOP_LABEL" "$STOP_SRC" "$SRT_ISO" "$SIG_STAGE" "$UNIT_DENY_NOTE" "$_rs_srep" "$STOP_REPAIRS"
+      [ "$_g" = "$1" ] || printf 'want %s got %s: [%s] %s/%s/%s/%s/[%s]/[%s]/%s/%s\n' "$1" "$_g" "$2" \
+        "$STOP_LABEL" "$STOP_SRC" "$SRT_ISO" "$SIG_STAGE" "$UNIT_DENY_NOTE" "${UNIT_DENY_LEAD:-}" "$_rs_srep" "$STOP_REPAIRS"
     }
     for r in "boom" "[bug] boom" "[taste]x" "t boom" "e x" "[*] x" "x [env] y" "[env]_x" "[environment] x"; do c yes "$r"; done
     for k in taste scope perm env human; do c no "[$k] x"; done
@@ -2269,6 +2269,20 @@ test_lanes_stop_repair_failed_one_note() {
   lanes_bg; wait_for 'is_held A' 90
   assert_contains "$(last_lanes_dir)/stories/A" "^held debug repair made no progress — after boom until " "the failed repair holds"
   assert_eq 1 "$(grep -l '^scope: note$' "$(last_lanes_dir)"/inbox/A/[0-9]*.msg 2>/dev/null | xargs grep -l '^task: T2$' 2>/dev/null | wc -l | tr -d ' ')" "exactly one runner note for T2 is pending"
+  sr_held_end "the run ends"
+}
+# #125 interplay: a debug repair that hit deny-rule denials fails with the
+# deny lead before its ending (`<lead>; ending: debug repair made no
+# progress — …`); holdable strips the lead, so the story still holds.
+test_lanes_stop_repair_denied_still_holds() {
+  LANES_TASKS=2; export LANES_TASKS
+  lanes_fixture srdl integration A:-
+  lholds_on 120
+  printf 'auto\nstop boom\n' > "$SCEN/A"
+  printf 'emit %s; noop\n' "$REPO_ROOT/tests/fixtures/overnight-rule-denied.jsonl" > "$SCEN/A.debug"
+  lanes_bg; wait_for 'is_held A' 90
+  assert_contains "$(last_lanes_dir)/stories/A" "^held stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: .*; ending: debug repair made no progress — after boom until " "the lead lands before the repair's ending, and the story holds"
+  assert_eq 1 "$(debug_calls)" "one debug-repair unit"
   sr_held_end "the run ends"
 }
 test_lanes_stop_repair_rerun_gets_note() {
@@ -6562,7 +6576,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_temp
   test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_partial_successor_gets_checkpoint \
   test_lanes_stop_repairs_zero_today test_lanes_stop_repairable_table \
   test_lanes_stop_repair_then_lands test_lanes_stop_repair_rerun_gets_note test_lanes_stop_repair_direct_mode \
-  test_lanes_stop_repair_failed_keeps_note test_lanes_stop_repair_failed_one_note test_lanes_stop_repair_after_task_done_holds test_lanes_stop_repair_two_stops_human_decides test_lanes_stop_repair_human_category_holds \
+  test_lanes_stop_repair_denied_still_holds test_lanes_stop_repair_failed_keeps_note test_lanes_stop_repair_failed_one_note test_lanes_stop_repair_after_task_done_holds test_lanes_stop_repair_two_stops_human_decides test_lanes_stop_repair_human_category_holds \
   test_lanes_stop_repair_fixed_text_holds test_lanes_stop_repair_never_chains test_lanes_stop_repair_non_task_unit \
   test_lanes_stop_repair_skips_denied_unit test_lanes_stop_repair_plan_stage_holds test_lanes_stop_repair_then_gate_red \
   test_lanes_stop_repair_gate_repair_stop_holds test_lanes_stop_repair_no_progress_holds test_lanes_stop_repair_timed_out_holds \
