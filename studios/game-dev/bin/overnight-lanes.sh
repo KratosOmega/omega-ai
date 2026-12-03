@@ -4,7 +4,7 @@
 # run itself: lane processes, each running its chains' stories one fresh
 # session per unit (story_units), then each story's landing.
 # Sourced by studio-overnight after its own helpers (say, sq, refuse, state,
-# cfg*, deny_rules, model_for, label_for, with_launch_args, print_launch,
+# cfg*, deny_rules, allow_rules, model_for, label_for, with_launch_args, print_launch,
 # run_unit, row, snapshot, story_units, acquire_run_lock, run_setup, unlock)
 # are defined and its preflight has run; it sources overnight-ids.sh itself
 # (story ids, #56: ids_check). Never run on its own. Reads studio state and
@@ -793,8 +793,9 @@ land_once_direct() {
 # repair made no progress [(orphaned: …)]` for neither — `stopped repair timed out (…)` when
 # the session cap ended it, `stopped repair stalled (no output for N min: …)`
 # when the idle watchdog did (#59) — the halt reason when the lane must stop) and
-# returns 1. Called after studio-gate has exited, so the repair's
-# own gate takes the gate lock itself (D17).
+# returns 1. Each ending carries the unit's permission-route note (#66 R5)
+# and, after deny-rule denials, the lead (#113). Called after studio-gate has
+# exited, so the repair's own gate takes the gate lock itself (D17).
 land_repair() {
   if lane_halt; then story_write "$1" "stopped $(lane_halt_reason)"; return 1; fi
   story_write "$1" repair
@@ -818,9 +819,9 @@ land_repair() {
   fi
   _lr_o="$(unit_outcome)"
   case "$_lr_o" in
-    "timed out") row "$n" repair "timed out"; story_write "$1" "stopped repair timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
-    stalled) row "$n" repair stalled; story_write "$1" "stopped repair stalled$(stall_note)$UNIT_DENY_NOTE" ;;
-    *) row "$n" repair "$_lr_o"; story_write "$1" "stopped repair made no progress$(orphan_note "$_lr_o")$UNIT_DENY_NOTE" ;;
+    "timed out") row "$n" repair "timed out"; story_write "$1" "stopped $(dl)repair timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
+    stalled) row "$n" repair stalled; story_write "$1" "stopped $(dl)repair stalled$(stall_note)$UNIT_DENY_NOTE" ;;
+    *) row "$n" repair "$_lr_o"; story_write "$1" "stopped $(dl)repair made no progress$(orphan_note "$_lr_o")$UNIT_DENY_NOTE" ;;
   esac
   return 1
 }
@@ -870,9 +871,9 @@ gate_repair() {
   if [ "$_gr_a" -gt "$_gr_b" ]; then row "$n" gate-repair progress; story_write "$1" running; return 0; fi
   _gr_o="$(unit_outcome)"
   case "$_gr_o" in
-    "timed out") row "$n" gate-repair "timed out"; ENDING="gate repair timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
-    stalled) row "$n" gate-repair stalled; ENDING="gate repair stalled$(stall_note)$UNIT_DENY_NOTE" ;;
-    *) row "$n" gate-repair "$_gr_o"; ENDING="gate repair made no progress$(orphan_note "$_gr_o")$UNIT_DENY_NOTE" ;;
+    "timed out") row "$n" gate-repair "timed out"; ENDING="$(dl)gate repair timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
+    stalled) row "$n" gate-repair stalled; ENDING="$(dl)gate repair stalled$(stall_note)$UNIT_DENY_NOTE" ;;
+    *) row "$n" gate-repair "$_gr_o"; ENDING="$(dl)gate repair made no progress$(orphan_note "$_gr_o")$UNIT_DENY_NOTE" ;;
   esac
   # A halt that ended the unit (or arrived while it ran) names the story's end.
   ! lane_halt || ENDING="$(lane_halt_reason)"
@@ -976,9 +977,9 @@ sync_repair() {
   fi
   _sr_o="$(unit_outcome)"
   case "$_sr_o" in
-    "timed out") row "$n" sync-repair "timed out"; ENDING="sync repair: timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
-    stalled) row "$n" sync-repair stalled; ENDING="sync repair: stalled$(stall_note)$UNIT_DENY_NOTE" ;;
-    *) row "$n" sync-repair "$_sr_o"; ENDING="sync repair: no progress$(orphan_note "$_sr_o")$UNIT_DENY_NOTE" ;;
+    "timed out") row "$n" sync-repair "timed out"; ENDING="$(dl)sync repair: timed out (session_minutes $SESSION_MINUTES)$UNIT_DENY_NOTE" ;;
+    stalled) row "$n" sync-repair stalled; ENDING="$(dl)sync repair: stalled$(stall_note)$UNIT_DENY_NOTE" ;;
+    *) row "$n" sync-repair "$_sr_o"; ENDING="$(dl)sync repair: no progress$(orphan_note "$_sr_o")$UNIT_DENY_NOTE" ;;
   esac
   # A halt that ended the unit (or arrived while it ran) names the story's end.
   ! lane_halt || ENDING="$(lane_halt_reason)"
