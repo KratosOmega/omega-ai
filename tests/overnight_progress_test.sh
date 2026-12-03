@@ -11,7 +11,7 @@ BIN="$REPO_ROOT/studios/game-dev/bin"
 RUNNER="$BIN/studio-overnight"
 mk_tmp overnight_progress
 DUMMIES=""
-trap '{ for _d in $DUMMIES; do kill "$_d"; done; wait; } 2>/dev/null; rm_tmp "$TMP"' EXIT
+trap '{ for _d in $DUMMIES; do end_dummy "$_d"; done; wait; } 2>/dev/null; rm_tmp "$TMP"' EXIT
 HOME="$TMP/home"; export HOME; mkdir -p "$HOME"
 GIT_AUTHOR_NAME=t; GIT_AUTHOR_EMAIL=t@t; GIT_COMMITTER_NAME=t; GIT_COMMITTER_EMAIL=t@t
 export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
@@ -30,7 +30,7 @@ proj() {
 }
 # live — a lock naming a live process whose argv holds studio-overnight.
 live() {
-  sh -c 'sleep 60; :' studio-overnight >/dev/null 2>&1 & DUMMY=$!; DUMMIES="$DUMMIES $DUMMY"
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & DUMMY=$!; DUMMIES="$DUMMIES $DUMMY"
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T01:00:00Z\n' "$DUMMY" "$RD" > "$P/.studio/overnight.lock"
 }
 # story ID DEPS RECORD TASK — a manifest row, its record and its state file.
@@ -175,13 +175,36 @@ test_progress_retry_and_unit_kinds() {
   assert_contains "$TMP/st.out" "rough: 1 units timed" "unfinished units are not timed"
 }
 
+# mk_spawn_shim CMD… — $TMP/shim/CMD for each CMD on PATH: it appends its name to
+# $TMP/spawns, then execs the real CMD. With $TMP/shim first on PATH, the line count
+# of $TMP/spawns is how many of those commands a run spawned.
+mk_spawn_shim() {
+  mkdir -p "$TMP/shim"
+  for _c in "$@"; do
+    _r="$(command -v "$_c" 2>/dev/null)" || continue
+    case "$_r" in /*) ;; *) continue ;; esac   # a builtin: nothing to spawn
+    printf '#!/bin/sh\necho %s >> "%s/spawns"\nexec "%s" "$@"\n' "$_c" "$TMP" "$_r" > "$TMP/shim/$_c"
+    chmod +x "$TMP/shim/$_c"
+  done
+}
+# st_spawns — st with the shim first on PATH; prints the spawn count.
+st_spawns() { : > "$TMP/spawns"; _sp_path="$PATH"; PATH="$TMP/shim:$PATH"; st; PATH="$_sp_path"; wc -l < "$TMP/spawns" | tr -d ' '; }
+
 test_progress_scale_with_past_rows() {
   # The past median is computed once per kind and only the newest 20 runs are read:
-  # many past rows and many stories must not make status slow.
+  # many past rows and many stories must not make status do more work. Work, not
+  # seconds (#76): the commands status spawns, with no history and with 3000 rows.
+  # A per-row spawn adds thousands; reading all 30 runs instead of 20 adds 10 x k.
+  # Measured: N1 - N0 = 23 in every run (312 -> 335 at 7aaa68a; 315 -> 338 with bash, dash,
+  # seq and bc shimmed too); the bound is that plus 5.
+  _cmds="awk sed grep cat date git sort head tail wc cut tr basename dirname find ls stat readlink mkdir rm mv cp touch"
+  _cmds="$_cmds sleep kill cksum uname sysctl getconf env sh expr hostname id paste comm uniq xargs tee od jq python3 perl"
+  _cmds="$_cmds bash dash seq bc"
+  mk_spawn_shim $_cmds ps pgrep   # scan-ok: command names to shim, not a process scan
   proj scale; _i=1
   while [ "$_i" -le 10 ]; do story "S$_i" - running "0/4"; chain "$_i" - "S$_i"; _i=$((_i + 1)); done
   live
-  _t0=$(date +%s); st; _tb=$(( $(date +%s) - _t0 ))   # the baseline on this machine, no history
+  _n0="$(st_spawns)"
   _r=1
   while [ "$_r" -le 30 ]; do
     _pd="$P/.studio/reports/overnight-old-$_r/lanes/1"; mkdir -p "$_pd"
@@ -189,9 +212,9 @@ test_progress_scale_with_past_rows() {
     touch -t "2026010100$(printf '%02d' "$_r")" "$P/.studio/reports/overnight-old-$_r"
     _r=$((_r + 1))
   done
-  _t0=$(date +%s); st; _t1=$(date +%s)
-  _fast=fast; [ $(( _t1 - _t0 )) -le $(( _tb + 3 )) ] || _fast="slow ($(( _t1 - _t0 )) s vs $_tb s)"
-  assert_eq fast "$_fast" "3000 past rows add under 3 s to status over the same 10 stories with none"
+  _n1="$(st_spawns)"
+  assert_eq 1 "$([ "$_n0" -gt 0 ] && echo 1 || echo 0)" "the shim counts status's commands ($_n0)"
+  assert_eq ok "$([ $(( _n1 - _n0 )) -le 28 ] && echo ok || echo "$_n0 -> $_n1")" "3000 past rows add at most 28 spawns to status over the same 10 stories with none ($_n0 -> $_n1)"
   assert_contains "$TMP/st.out" "rough: 2000 past units" "only the newest 20 runs' rows are read"
 }
 test_progress_held_single_plan_no_eta() {
@@ -244,8 +267,6 @@ test_progress_task_follows_story() {
   assert_contains "$TMP/st.out" "^task: 1/4$" "and so does the task line"
 }
 
-# exclusive-scan: test_progress_scale_with_past_rows in (a) asserts 3000 past rows add at most a 3 s ceiling to status
-TESTS_EXCLUSIVE="test_progress_scale_with_past_rows"
 run_tests test_progress_fresh_no_data test_progress_mid_run_eta test_progress_nine_column_rows test_progress_past_run_median \
   test_progress_repair_adds_a_unit test_progress_chains_waits_and_held test_progress_ended_run_no_eta \
   test_progress_single_plan test_progress_retry_and_unit_kinds \

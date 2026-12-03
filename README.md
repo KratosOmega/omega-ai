@@ -158,7 +158,9 @@ stories as parallel lanes of dependency chains:
   story's worktree, where the PR branch is checked out, so a merge script that
   checks `HEAD` sees the PR head; the script is that worktree's copy only when
   it matches the start checkout's, and a story that changed it stops at
-  landing. Sessions never merge in either mode.
+  landing. Sessions never merge in either mode: inside a unit the
+  `godot-guard.sh` hook refuses a run of the merge script (naming it in
+  `git add`, a commit message or a ledger line is fine).
 - A story's finish runs its full gate once per session. A red gate is not the
   end: the runner launches a gate-repair session, which fixes the failure and
   re-runs only the failing tests, then a fresh finish, which runs the full gate
@@ -187,6 +189,10 @@ stories as parallel lanes of dependency chains:
   (`"per-worktree"`). The autopilot merges all three into the run branch's
   config at run setup, so a run started after install gets them; live runs keep
   today's behaviour.
+  The `godot-guard.sh` hook also denies a bare run of the script named by the
+  project's `gate_command` (directly, as `sh|bash <it>` or `. <it>`, or inside
+  `sh -c`, `"$(…)"` or backticks), since it would skip the lock; run it
+  through `studio-test`, `studio-setup gate` or `studio-gate <who> -- …`.
 - Per-worktree `user://` (`user_dir`): in an opted-in linked worktree
   `engines/godot/isolate.sh` writes an untracked, excluded `override.cfg`
   pointing Godot's `user://` at its own folder, so lanes in different worktrees
@@ -501,7 +507,7 @@ studios/<name>/
 ├── skills/ agents/ hooks/       plugin content, loaded live via --plugin-dir
 ├── bin/                         toolkit, linked into the config root and put on PATH
 │   ├── studio-overnight         overnight runner: one fresh session per unit to a draft PR
-│   ├── godot-cmd.awk            the Godot command detector, shared by godot-guard and studio-brief
+│   ├── godot-cmd.awk            the Godot, gate-script and merge-script command detector, shared by godot-guard and studio-brief
 │   ├── checkpoint.awk           a task's newest checkpoint ledger line, shared by studio-overnight and studio-brief
 │   ├── overnight-allow.txt      the runner's allow list: gate verbs, gated Godot (data)
 │   ├── model-prices.tsv         per-model USD prices for a killed unit's cost estimate (data)
@@ -543,7 +549,14 @@ floor. The summary lists the slowest tests; `TEST_SLOWEST` sets how many.
   `TESTS_ONLY` skips the completeness checks; `TEST_SUITES` runs them on the selected
   suites only. Neither is the merge gate.
 - `TEST_SH=dash` runs every suite under dash (the portability check).
-- Two gates on one machine slow each other's exclusive phase; lower `TEST_JOBS`.
+- Full runs on one machine take turns. A full run takes `<git common dir>/heavy-suite.lock`
+  itself; while another full run holds it, the run waits and names the holder (label, pid,
+  start, host). A holder on this host whose pid is gone, or was reused by a process that
+  started after the lock, is taken over; a lock with no owner file, a hand-made one, another
+  host's, or a live holder that cannot be dated is waited on. Never `mkdir` it by
+  hand. A session that still holds a hand-made lock runs `TEST_NO_LOCK=1 sh tests/run_all.sh`.
+  Partial runs (`TEST_SUITES`) and `run_affected.sh` never take it; `TEST_LOCK_LABEL` names
+  the holder.
 
 While you work, `sh tests/run_affected.sh [--base REF] [--list]` runs only the suites
 your change can reach (default base `origin/main`, never fetched). It is a quick check,

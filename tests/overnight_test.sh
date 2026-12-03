@@ -731,7 +731,8 @@ test_help_lists_new_keys() {
   done
   # node_workers and node_dir are top-level keys (AC15): under the top-level note, not the overnight block.
   sed -n '/^Config: /,/^A value present but out of range/p' "$TMP/help2.txt" > "$TMP/help-ov.txt"
-  sed -n '/^Top level of config.json/,/^Deny rules/p' "$TMP/help2.txt" > "$TMP/help-top.txt"
+  # #109: the range's end line, `Deny rules: <absolute path>`, is not config help; its width is the checkout's path.
+  sed -n '/^Top level of config.json/,/^Deny rules/p' "$TMP/help2.txt" | grep -v '^Deny rules:' > "$TMP/help-top.txt"
   assert_not_contains "$TMP/help-ov.txt" "node_workers" "node_workers is not in the overnight block"
   assert_not_contains "$TMP/help-ov.txt" "node_dir" "node_dir is not in the overnight block"
   assert_contains "$TMP/help-top.txt" "node_workers  *auto  *auto|1-32" "node_workers is in the top-level block"
@@ -1035,7 +1036,7 @@ test_overnight_lock() {
   assert_eq 1 "$(grep -c . "$RS_ERR")" "live lock: one line"
   assert_eq 0 "$(calls)" "live lock: no session"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY\$" "live lock: the lock still holds the live pid"
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   # A stale lock: the pid is dead. The run proceeds with a warning
   # (one no-progress-free session: it ships).
   scenario "stage execute; ledger shipped https://x/pull/1; stage idle; task -"
@@ -1061,7 +1062,7 @@ test_overnight_reclaim_race() {
   export STUDIO_OVERNIGHT_RACE_HOOK
   run_start
   unset STUDIO_OVERNIGHT_RACE_HOOK
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   assert_eq 2 "$RS_STATUS" "a lock retaken mid-reclaim exits 2"
   assert_contains "$RS_ERR" "lock taken by another start" "the loser says so"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY$" "the other start's lock is not removed"
@@ -1076,7 +1077,7 @@ test_overnight_reclaim_finds_live_lock() {
   export STUDIO_OVERNIGHT_RACE_HOOK
   run_start
   unset STUDIO_OVERNIGHT_RACE_HOOK
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   assert_eq 2 "$RS_STATUS" "a live lock found mid-reclaim exits 2"
   assert_contains "$RS_ERR" "a run is live: single-plan (z, pid $DUMMY)" "the refusal names the live run and its pid"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY$" "the live lock is put back unchanged"
@@ -1127,7 +1128,7 @@ test_overnight_launch_argv() {
   assert_contains "$a" "^Bash(git push --force:\*)\$" "a deny rule with spaces is one element"
   assert_eq "--model" "$(sed -n 3p "$a")" "--model is element 3 (D6)"
   assert_eq "sonnet" "$(sed -n 4p "$a")" "task units default to model_task"
-  grep -v '^#' "$deny" | grep . | grep -v '{merge_basename}' | sed 's/{default_branch}/main/g' > "$TMP/rules.txt"
+  grep -v '^#' "$deny" | grep . | sed 's/{default_branch}/main/g' > "$TMP/rules.txt"
   R="$(grep -c . "$TMP/rules.txt")"
   assert_eq "$(printf -- '--disallowedTools\n'; cat "$TMP/rules.txt")" \
     "$(tail -n "$((R + 1))" "$a")" "--disallowedTools is the last option, followed by every rule in file order"
@@ -1169,10 +1170,12 @@ test_overnight_launch_allow_rules() {
   run_start --dry-run
   assert_contains "$RS_OUT" "'--max-budget-usd' '25' '--allowedTools' 'Bash(studio-test:\*)' 'Bash(studio-run:\*)'" "the dry-run line shows the allow rules after the budget"
   assert_contains "$RS_OUT" "'Bash(studio-gate godot -- godot \*)' '--disallowedTools'" "single-quoted, then the deny rules"
+  assert_not_contains "$RS_ERR" 'allow file' "#67: no allow-file warning when the file exists"
   # A copy of bin/ without the allow file, then with a comments-only one: no flag.
   cp -R "$REPO_ROOT/studios/game-dev/bin" "$TMP/allowbin"; rm -f "$TMP/allowbin/overnight-allow.txt"
   ( cd "$P" && sh "$TMP/allowbin/studio-overnight" start --dry-run ) > "$TMP/na.out" 2> "$TMP/na.err"; st=$?
   assert_eq 0 "$st" "the dry run works with no allow file $(cat "$TMP/na.err")"
+  assert_contains "$TMP/na.err" '^studio-overnight: allow file .*/allowbin/overnight-allow\.txt missing — units get no allow rules$' "#67: a missing allow file is warned about on stderr"
   assert_not_contains "$TMP/na.out" "'--allowedTools'" "no allow file: no --allowedTools"
   assert_contains "$TMP/na.out" "'--disallowedTools' 'Bash(" "the deny rules are still passed"
   printf '# only a comment\n\n' > "$TMP/allowbin/overnight-allow.txt"
@@ -1982,14 +1985,26 @@ test_overnight_default_branch_required() {
   assert_eq 2 "$RS_STATUS" "no origin/HEAD is a refusal"
   assert_contains "$RS_ERR" "origin/HEAD is not set" "the refusal says how to fix it"
 }
+# #113: running the merge script is refused (the godot-guard hook's verdict m,
+# in a unit); naming it never is: no deny rule matches a mention.
 test_overnight_deny_merge_basename() {
   fixture denymb '{"merge_command": "scripts/merge.sh <pr>"}'
   mkdir -p "$P/scripts"; printf '#!/bin/sh\n' > "$P/scripts/merge.sh"; chmod +x "$P/scripts/merge.sh"
   ( cd "$P" && git add -A && git -c user.name=t -c user.email=t@t commit -q -m m ) >/dev/null 2>&1
   run_start --dry-run
   assert_eq 0 "$RS_STATUS" "a valid merge_command passes"
-  assert_contains "$RS_OUT" "'Bash(\*merge.sh\*)'" "the merge program is denied by basename"
+  assert_not_contains "$RS_OUT" "merge\.sh\*)'" "no deny rule names the merge script"
+  assert_not_contains "$RS_OUT" "'Bash(\*" "no deny rule starts with * (a ledger line is never refused by a rule)"
   assert_contains "$RS_OUT" "'Bash(gh api \*pulls/\*/merge\*)'" "the merge endpoint is denied"
+  for c in 'scripts/merge.sh 2189' 'git add scripts/merge.sh' 'git commit -m \"fix merge.sh\"' 'bash -n scripts/merge.sh' \
+           'studio-state ledger \"Stop: merge.sh x\"'; do
+    printf '{"tool_name":"Bash","tool_input":{"command":"%s"}}' "$c" > "$TMP/mb.in"
+    ( cd "$P" && STUDIO_UNIT_TAG=t sh "$REPO_ROOT/studios/game-dev/hooks/godot-guard.sh" ) < "$TMP/mb.in" > "$TMP/mb.out" 2>&1
+    case "$c" in
+      'scripts/merge.sh 2189') assert_contains "$TMP/mb.out" '"permissionDecision":"deny"' "a unit running the merge script is refused" ;;
+      *) assert_eq "" "$(cat "$TMP/mb.out")" "a unit may name it: $c" ;;
+    esac
+  done
 }
 # dr DIR [ARGS] — deny-rules from DIR; stdout dr.out, stderr dr.err, exit DR_STATUS.
 dr() {
@@ -2003,7 +2018,7 @@ test_overnight_deny_rules_basic() {
   assert_eq 0 "$DR_STATUS" "deny-rules exits 0 in a project"
   assert_eq "$(grep -Evc '^[[:space:]]*(#|$)' "$DENY_SRC")" "$(grep -c . "$TMP/dr.out")" "every rule printed once"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "{default_branch} expanded from origin/HEAD"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "{merge_basename} is the first word's basename"
+  assert_not_contains "$TMP/dr.out" 'merge\.sh' "no rule names the merge script (#113: the guard hook refuses a run)"
   assert_not_contains "$TMP/dr.out" '{' "no placeholder left"
   assert_eq "" "$(cat "$TMP/dr.err")" "no notes when both values exist"
 }
@@ -2013,36 +2028,31 @@ test_overnight_deny_rules_no_origin_head() {
   assert_eq 0 "$DR_STATUS" "no origin/HEAD still exits 0"
   assert_not_contains "$TMP/dr.out" 'git push \* {default_branch}' "no raw placeholder"
   assert_not_contains "$TMP/dr.out" '^Bash(git push \* )$' "no rule with an empty branch"
-  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -v '{default_branch}' | grep -vc '{merge_basename}')" \
+  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -vc '{default_branch}')" \
     "$(grep -c . "$TMP/dr.out")" "only placeholder-free rules remain"
   assert_contains "$TMP/dr.err" 'deny-rules: no origin/HEAD in .* rules using {default_branch} dropped' "one note for {default_branch}"
-  assert_contains "$TMP/dr.err" 'rules using {merge_basename} dropped' "one note for {merge_basename}"
-  assert_eq 2 "$(grep -c . "$TMP/dr.err")" "exactly one note per dropped placeholder"
+  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "exactly one note"
 }
-test_overnight_deny_rules_merge_basename() {
+test_overnight_deny_rules_no_merge_command() {
   fixture drm
   dr "$P"
   assert_eq 0 "$DR_STATUS" "no merge_command still exits 0"
-  assert_eq "$(grep -v '^#' "$DENY_SRC" | grep . | grep -vc '{merge_basename}')" \
-    "$(grep -c . "$TMP/dr.out")" "only the {merge_basename} rule is dropped"
-  assert_contains "$TMP/dr.err" 'no merge_command in .*config.json .* rules using {merge_basename} dropped' "one note naming the config"
-  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "no {default_branch} note when origin/HEAD is set"
+  assert_eq "$(grep -Evc '^[[:space:]]*(#|$)' "$DENY_SRC")" "$(grep -c . "$TMP/dr.out")" "every rule printed: none depends on merge_command"
+  assert_eq "" "$(cat "$TMP/dr.err")" "no note"
 }
 test_overnight_deny_rules_dir() {
   fixture drd '{"merge_command": "scripts/merge.sh <pr>"}'; mkdir -p "$TMP/elsewhere"
   dr "$TMP/elsewhere" --dir "$P"
   assert_eq 0 "$DR_STATUS" "--dir works from another directory"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "values come from --dir, not the cwd"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "merge_command read from the work root's config"
   dr "$TMP/elsewhere" --dir="$P/docs"
   assert_contains "$TMP/dr.out" '^Bash(git push \* main)$' "--dir=PATH form, a subdirectory resolves to the work root"
-  assert_contains "$TMP/dr.out" '^Bash(\*merge\.sh\*)$' "merge_command read from the work root's config"
 }
 test_overnight_deny_rules_outside_git() {
   mkdir -p "$TMP/plain"
   dr "$TMP/plain"
   assert_eq 0 "$DR_STATUS" "outside git and outside a studio project: exit 0"
-  assert_eq 2 "$(grep -c . "$TMP/dr.err")" "two notes"
+  assert_eq 1 "$(grep -c . "$TMP/dr.err")" "one note ({default_branch}; no rule depends on merge_command since #113)"
   TESTS_RUN=$((TESTS_RUN + 1))
   if [ -e "$TMP/plain/.studio" ]; then _fail "deny-rules writes nothing"; else _pass "deny-rules writes nothing"; fi
 }
@@ -3755,6 +3765,57 @@ test_overnight_permission_route_ending() {
   assert_contains "$(last_run_dir)/report.md" "^Ending: done$" "a done unit with denials gets no suffix"
   assert_not_contains "$(last_run_dir)/report.md" "permission-route" "nowhere in the report"
 }
+# #67: an empty denied command prints -, as a missing one does.
+test_overnight_denied_note_empty_command() {
+  { printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_E","name":"Bash","input":{"command":""}}]}}'
+    printf '%s\n' '{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_E","decision_reason_type":"classifier"}'; } > "$TMP/dnempty.jsonl"
+  assert_eq " [permission-route — denied: -]" "$(sh "$RUNNER" activity --denied "$TMP/dnempty.jsonl")" "an empty denied command prints -"
+}
+RD_FIX="$REPO_ROOT/tests/fixtures/overnight-rule-denied.jsonl"
+RD_LEAD='stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: I'"'"'ve stopped task 1 of KAN-1961.'
+# #113 item 3: the lead activity --denials prints is the one run_unit keeps.
+test_overnight_denials_scan() {
+  assert_eq "$RD_LEAD" "$(sh "$RUNNER" activity --denials "$RD_FIX")" \
+    "rule denials (subcommandResults, rule): the first's command, the count, the result's first line; quoted event text not counted"
+  assert_eq "" "$(sh "$RUNNER" activity --denials "$PRD_FIX")" "classifier and asyncAgent denials are not counted (the permission-route note has them)"
+  grep -v '"type":"result"' "$RD_FIX" > "$TMP/rdnr.jsonl"
+  assert_eq "stop: permission denied — git add .github/scripts/merge.sh tools/x.py (×2); unit result: -" \
+    "$(sh "$RUNNER" activity --denials "$TMP/rdnr.jsonl")" "no result event (a killed unit): unit result -"
+  : > "$TMP/rde.jsonl"
+  assert_eq "" "$(sh "$RUNNER" activity --denials "$TMP/rde.jsonl")" "an empty log: no lead"
+  # Review fix: a guard hook's refusal writes no permission_denied event, only an
+  # is_error tool_result (phoenix KAN-1917 T7's shape); it counts too.
+  { printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_H","name":"Bash","input":{"command":".github/scripts/merge.sh 2189"}}]}}'
+    printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"PreToolUse:Bash hook error: game-dev: refused running the project'"'"'s merge script","is_error":true,"tool_use_id":"toolu_H"}]}}'
+    printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_K","name":"Bash","input":{"command":"ls"}}]}}'
+    printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"echo game-dev: refused","tool_use_id":"toolu_K"}]}}'; } > "$TMP/rdh.jsonl"
+  assert_eq "stop: permission denied — .github/scripts/merge.sh 2189 (×1); unit result: -" "$(sh "$RUNNER" activity --denials "$TMP/rdh.jsonl")" \
+    "a guard hook refusal counts (an is_error result with the guard's text); a plain result naming it does not"
+}
+# Review fix: hold_hint reads the ending under the deny lead, so a capped task keeps its say --task hint.
+test_overnight_hold_hint_strips_lead() {
+  eval "$(sed -n '/^hold_hint() {/,/^}/p' "$RUNNER")"
+  assert_eq "say A --task T2 -- '<done/left/next>' · resume A" "$(hold_hint "timed out on T2 (session_minutes 90; 2 capped units) — checkpoint: x" A)" "the plain ending"
+  assert_eq "say A --task T2 -- '<done/left/next>' · resume A" \
+    "$(hold_hint "stop: permission denied — git add x (×2); unit result: y; ending: timed out on T2 (session_minutes 90; 2 capped units) — checkpoint: x" A)" "under the lead"
+}
+# #113 item 3: a unit with no new Stop line and rule denials leads its
+# ending with them; the ending it leads (origin's, no progress) follows, and
+# the lead never decides a hold. A Stop line keeps its own ending.
+test_overnight_denials_lead_ending() {
+  _rl="$(printf '%s' "$RD_LEAD" | sed 's/[.[*^$\\]/\\&/g')"
+  fixture rdo; holds_on 60
+  scenario "$ISO1; unpushed; emit $RD_FIX"
+  start_bg
+  wait_held 60; assert_file "$R/control/-.held" "the isolated story still holds (holdable strips the lead)"
+  assert_contains "$R/control/-.held" "^held $_rl; ending: stop: $PUSH_WHY until " "the lead, then the origin check's stop"
+  verb stop -; bg_end 20 "the run ends within a poll"
+  holds_off
+  fixture rdn; scenario "emit $RD_FIX; cost 1" "emit $RD_FIX; cost 1"; run_start
+  assert_contains "$(last_run_dir)/report.md" "^Ending: $_rl; ending: no progress on T1\$" "a no-progress ending is led by the last unit's denials"
+  fixture rds; scenario "emit $RD_FIX; ledger Stop: tests blocked"; run_start
+  assert_contains "$(last_run_dir)/report.md" "^Ending: stop: tests blocked\$" "a unit that wrote a Stop line keeps it, unled"
+}
 # stall_log FILE CMD — a session log: init, then one open Bash call running CMD.
 stall_log() {
   printf '%s\n' '{"type":"system","subtype":"init"}' \
@@ -3962,7 +4023,7 @@ test_help_final_base_and_direct_detach() {
 }
 run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_detach test_overnight_tools_after_setup test_overnight_help_setup_preflight \
   test_overnight_fixture_copy_equals_build test_overnight_fixture_failed_build_not_reused \
-  test_overnight_open_calls test_overnight_denied_scan test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
+  test_overnight_open_calls test_overnight_denied_scan test_overnight_denials_scan test_overnight_denials_lead_ending test_overnight_hold_hint_strips_lead test_overnight_denied_note_empty_command test_overnight_permission_route_ending test_overnight_idle_stall test_overnight_idle_spares_gate_call \
   test_overnight_idle_off_and_refusals test_overnight_idle_default_seams test_overnight_stall_holds_with_until_command \
   test_overnight_report_done test_overnight_report_not_done test_overnight_preflight_env_warns_not_blocks test_preflight_runner_behind_warns \
   test_overnight_report_anchors test_overnight_report_blocks test_overnight_report_gate_block test_overnight_resume_quote test_overnight_label_t1 \
@@ -3996,7 +4057,7 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_overnight_models_by_unit test_overnight_check_unit test_overnight_adopt_config_refusals test_overnight_config_refusals_v2 \
   test_overnight_default_branch_required test_overnight_deny_merge_basename \
   test_overnight_run_usd_default_uncapped \
-  test_overnight_deny_rules_basic test_overnight_deny_rules_no_origin_head test_overnight_deny_rules_merge_basename \
+  test_overnight_deny_rules_basic test_overnight_deny_rules_no_origin_head test_overnight_deny_rules_no_merge_command \
   test_overnight_deny_rules_dir test_overnight_deny_rules_outside_git test_overnight_deny_rules_empty_file \
   test_overnight_deny_rules_usage test_overnight_deny_rules_match_launch \
   test_overnight_origin_written test_overnight_origin_absent_without_variable test_overnight_origin_refused \
