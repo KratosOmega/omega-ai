@@ -1431,7 +1431,7 @@ test_guard_merge_review3_many_cds() {
   _ands=""; _n=0; while [ "$_n" -lt 40 ]; do _ands="${_ands}cd d$_n \&\& make; "; _n=$((_n + 1)); done
   for c in "${_cds}./merge.sh 1" "${_ands}./merge.sh 1"; do
     printf '{"session_id":"s-1","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}\n' "$MQ" "$c" > "$TMP/gg.in"
-    _el="$(cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -MTime::HiRes=time -e '$t = time; $p = fork; if (!$p) { exec @ARGV } $SIG{ALRM} = sub { kill 9, $p; print "9.999"; exit }; alarm 5; waitpid $p, 0; printf "%.3f", time - $t' sh "$GODOT_GUARD" < "$TMP/gg.in" 2>/dev/null)"
+    _el="$(cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -MTime::HiRes=time -e '$t = time; $p = fork; if (!$p) { open STDOUT, ">", "/dev/null"; exec @ARGV } $SIG{ALRM} = sub { kill 9, $p; print "9.999"; exit }; alarm 5; waitpid $p, 0; printf "%.3f", time - $t' sh "$GODOT_GUARD" < "$TMP/gg.in" 2>/dev/null)"
     ( cd "$MQ" && unset STUDIO_START_DIR; STUDIO_UNIT_TAG=u1 perl -e 'alarm 5; exec @ARGV' sh "$GODOT_GUARD" ) < "$TMP/gg.in" > "$TMP/ap.out" 2> "$TMP/ap.err"
     assert_m_denied "40 cds, then the script" merge.sh
     assert_eq 1 "$(awk -v e="${_el:-9}" 'BEGIN { print (e + 0 < 1.0) ? 1 : 0 }')" "40 cds finish under 1 s (took ${_el:-?} s)"
