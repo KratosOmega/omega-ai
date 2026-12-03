@@ -93,8 +93,12 @@ envelope, in this order:
   24) — stopped`), possibly followed by ` (was held: …)`.
   The `task_timeouts` bound's hold reads `timed out on T<n> (session_minutes N;
   <k> capped units) — checkpoint: <text>` (the label's checkpoint, else the head
-  of the runner's fallback note); a `no progress on <label>` hold may end with
-  `— checkpoint: <text>` too. To detect an operator stop, read the
+  of the runner's fallback note); the `max_units_per_task` bound's hold reads
+  `no finish on T<n> after <k> units — checkpoint: <text>` (#114); a failed
+  debug repair (#69) holds with `debug repair made no progress — after
+  <reason>`, `debug repair timed out (session_minutes N) — after <reason>` or
+  `debug repair stalled (…) — after <reason>`; a `no
+  progress on <label>` hold may end with `— checkpoint: <text>` too. To detect an operator stop, read the
   `control` event (action `stop`) and the story's next terminal `story_state`.
 - A hold writes `story_state` held, then (unless resumed or ended first) one
   `hold_reminder` when 25% of the hold is left, then its resolution.
@@ -105,14 +109,14 @@ envelope, in this order:
 |---|---|---|
 | `run_started` | `mode`, `max_lanes`, `hold_minutes` | `mode`: `single`, `integration`, `direct`; `max_lanes` and `hold_minutes` are numbers |
 | `story_listed` | `story`, `chain`, `depends` | `chain` is a number; `depends` is an array of story ids; one per story, right after `run_started`; together they are the queue |
-| `story_state` | `story`, `state`, `why`, `until` | `state`: `queued`, `waiting`, `running`, `repair`, `gate-repair`, `sync-repair`, `held`, `landing`, `landed`, `stopped`, `skipped`; `why` only for held, stopped, skipped; `until` only for held (ISO-8601 UTC) |
+| `story_state` | `story`, `state`, `why`, `until` | `state`: `queued`, `waiting`, `running`, `repair`, `gate-repair`, `sync-repair`, `debug-repair`, `held`, `landing`, `landed`, `stopped`, `skipped`; `why` only for held, stopped, skipped; `until` only for held (ISO-8601 UTC) |
 | `story_synced` | `story`, `refs`, `sha`, `skipped`, `failed` | merged: `refs` (array, in merge order) and `sha` (the new head); `skipped`: `no-worktree`, `dirty`, `ahead`; `failed`: `fetch`, `merge-tree`, `merge`, `push`; no event when every ref is already merged; a merged line comes before a later `failed` one |
 | `unit_started` | `story`, `unit`, `label`, `model` | `unit` is the unit tag; `label` is for example `repair`, without the story id |
-| `unit_ended` | `story`, `unit`, `label`, `outcome`, `usd`, `usd_est` | `outcome`: `progress`, `partial` (a capped unit with one or more of its own commits pushed), `done`, `stop`, `noprog`, `timed out`, `stalled`, `orphaned`; `usd` is a number: the session's result cost, or, when it left no result event (killed at its cap), an estimate from its transcript, calibrated per model; `usd_est` is `true` on an estimate and absent otherwise (the Multica mirror shows it as `≈$x.xx`); logs written before estimates may hold `usd` `null` |
+| `unit_ended` | `story`, `unit`, `label`, `outcome`, `usd`, `usd_est` | `outcome`: `progress`, `partial` (a capped unit with one or more of its own commits pushed; #114: an uncapped one, not stalled or orphaned, that pushed commits of its own or moved its task's checkpoint), `done`, `stop`, `noprog`, `timed out`, `stalled`, `orphaned`; `usd` is a number: the session's result cost, or, when it left no result event (killed at its cap), an estimate from its transcript, calibrated per model; `usd_est` is `true` on an estimate and absent otherwise (the Multica mirror shows it as `≈$x.xx`); logs written before estimates may hold `usd` `null` |
 | `unit_stalled` | `story`, `unit`, `label`, `idle_min`, `command` | `idle_min` is a number (overnight.idle_minutes); `command` is the newest open tool call, rendered as the status activity is and cut to 120 chars, or `-`; written before that unit's `unit_ended`, whose outcome is `stalled` unless the unit moved the state or recorded a stop |
 | `session_wait` | `lane`, `story`, `since` | `lane` is the lane number or `final`; `story` is `-` for a final-step unit; `since` is ISO-8601 UTC; once per wait, when the first slot request fails; the unit's own `unit_started` follows when it gets a slot |
 | `message_queued` | `story`, `id`, `scope`, `task` (scope `task` only) | `id` is a number; `scope`: `story`, `unit`, `task`, `retire`, `note` (the runner's carry-over note); `task` is `T<n>`, the task a `say --task` message lasts until |
-| `message_delivered` | `story`, `id`, `scope`, `unit`, `via` | `via`: `session_start`, `tool_call`; a compact re-show of a delivered message is not logged |
+| `message_delivered` | `story`, `id`, `scope`, `unit`, `via`, `agent` | `via`: `session_start`, `tool_call`, `subagent` (a subagent's tool call claimed it; `agent` is its agent id, present only then); a compact re-show, and the main session's re-show of a message a subagent claimed, are not logged |
 | `message_requeued` | `story`, `id`, `unit`, `requeues` | `id` and `requeues` are numbers |
 | `hold_reminder` | `story`, `until`, `why` | once per hold, at 25% of the hold left (`until` is ISO-8601 UTC; `story` is `-` in a single-plan run); the runner raises the operator banner itself; it comes before the held story's resolution |
 | `control` | `story`, `action` | `action`: `hold`, `resume`, `stop`; the request, written by the verb |
@@ -187,6 +191,7 @@ for the stderr form.
   hook.log                          hook and verb failures, one line each
   inbox/<story>/<id>.msg            a pending message
   inbox/<story>/delivered/<unit tag>/<id>.msg   claimed by that unit
+  inbox/<story>/relay/<unit tag>/<id>.msg       claimed by a subagent of that unit, not yet shown to its main session (holds the agent id)
   inbox/<story>/.lock/              the mkdir lock for ids
   control/<story>.hold | .resume | .stop        written by the verbs
   control/-.held                    single-plan: the held record

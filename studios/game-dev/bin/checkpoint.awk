@@ -11,6 +11,8 @@
 #                  (`\n` a newline, `\\` a backslash, as directives_part) and
 #                  cut to 600 bytes; nothing when there is none (default)
 #   -v out=text    that text alone, its newlines as spaces, cut the same way
+#   -v out=full    as text, never cut (studio-overnight's ckpt_moved compares
+#                  whole checkpoints; the cut is for display only)
 #   -v out=count   how many such lines there are (0 for none)
 # A cut backs off to a UTF-8 character boundary and ends in "…".
 function unesc(s,   o, i, c, n) {
@@ -50,5 +52,6 @@ END {
   if (!last) exit
   x = unesc(T[last])
   if (out == "text") { gsub(/\n/, " ", x); print cut(x, 600); exit }
+  if (out == "full") { gsub(/\n/, " ", x); print x; exit }
   print substr(L[last], 1, length(L[last]) - length(T[last])) cut(x, 600)
 }

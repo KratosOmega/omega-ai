@@ -657,17 +657,34 @@ land_once() {
 # KILL would orphan), then the gate's. Who ended it is decided once by an atomic
 # mkdir of LDIR/ID-land.ended. Under a lane, LDIR/cpid and LDIR/wpid name it
 # for lanes_end_sessions. Returns 1 when the watchdog ended it (timed out).
+# The watchdog (#63, studio-overnight's wd_* helpers) names itself in
+# LDIR/wpid as it starts, naps at most STUDIO_OVERNIGHT_WD_POLL_SECONDS
+# (default 30) and checks its parent, the lane, after every nap and before
+# each signal: once the lane is gone it still caps the merge group while that
+# lives, then exits, signalling nothing to a group that is gone, and removes
+# LDIR/wpid and LDIR/cpid when they name it and that group.
 merge_wait() {
   _mw_secs="${STUDIO_OVERNIGHT_SESSION_SECONDS:-$((SESSION_MINUTES * 60))}"
   _mw_claim="${LDIR:-$RUN_DIR}/$1-land.ended"; rmdir "$_mw_claim" 2>/dev/null
   [ -z "${LDIR:-}" ] || printf '%s\n' "$2" > "$LDIR/cpid"
-  ( _sp=; trap 'kill $_sp 2>/dev/null; exit 0' TERM
-    sleep "$_mw_secs" & _sp=$!; wait "$_sp"
+  _mw_poll="${STUDIO_OVERNIGHT_WD_POLL_SECONDS:-30}"
+  ( _sp=; trap 'kill $_sp 2>/dev/null; [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid.${WD_ME:-x}"; exit 0' TERM
+    _mw_end=$(( $(date +%s) + _mw_secs ))
+    wd_init "$2"
+    while _mw_left=$(( _mw_end - $(date +%s) )); [ "$_mw_left" -gt 0 ]; do
+      [ "$_mw_left" -le "$_mw_poll" ] || _mw_left="$_mw_poll"
+      sleep "$_mw_left" & _sp=$!; wait "$_sp"; _sp=
+      wd_check
+    done
+    wd_hook deadline
     mkdir "$_mw_claim" 2>/dev/null || [ ! -d "$_mw_claim" ] || exit 0
+    wd_check
     kill -TERM -"$2" 2>/dev/null || { pkill -TERM -P "$2"; kill -TERM "$2"; }
     sleep "${GRACE:-30}" & _sp=$!; wait "$_sp"
+    wd_check
     for _k in $(pgrep -P "$2"); do kill -KILL -"$_k" 2>/dev/null; done
     kill -KILL -"$2" 2>/dev/null || { pkill -KILL -P "$2"; kill -KILL "$2"; }
+    wd_parent_ok || wd_drop   # an orphan that had to KILL leaves no stale pid files
   ) > /dev/null 2>&1 &
   _mw_w=$!
   [ -z "${LDIR:-}" ] || printf '%s\n' "$_mw_w" > "$LDIR/wpid"
@@ -678,7 +695,7 @@ merge_wait() {
   [ -z "${LDIR:-}" ] || rm -f "$LDIR/cpid"
   _mw_to=0
   mkdir "$_mw_claim" 2>/dev/null || _mw_to=1
-  kill "$_mw_w" 2>/dev/null; wait "$_mw_w" 2>/dev/null
+  wd_end "$_mw_w"
   [ -z "${LDIR:-}" ] || rm -f "$LDIR/wpid"
   rmdir "$_mw_claim" 2>/dev/null
   [ "$_mw_to" = 0 ]
@@ -861,6 +878,136 @@ gate_repair() {
   # A halt that ended the unit (or arrived while it ran) names the story's end.
   ! lane_halt || ENDING="$(lane_halt_reason)"
   return 1
+}
+
+# ---- Debug repair (#69 S5; spec 2026-10-21 §8) ----
+# STOP_HUMAN_CATS — the human-owned Stop categories. The execute skill's
+# "Every stop" lists the same five in this order (tests/studio_test.sh checks
+# both). A Stop names one as `Stop: [<category>] <reason>`.
+STOP_HUMAN_CATS="taste scope perm env human"
+# stop_human REASON — 0 when a Stop reason names a human-owned category:
+# after leading white space, `*`, backticks, quotes and `_`, a bracket group
+# that holds one of
+# STOP_HUMAN_CATS as a word (any case: `[env]`, `[Taste/scope]`,
+# `[human-decision]`), followed by the end or by any character that is not
+# a letter, digit or `_` (`[env] x`, `[env]: x`, `[env]—x`, `[env][perm] x`,
+# `**[env]** x`). `[env]_x`, `[taste]x` and `[environment] x` name none.
+stop_human() {
+  _sh_r="$(printf '%s' "$1" | LC_ALL=C sed "s/^[[:space:]*\`\"'_]*//" | cut -c1-60 | LC_ALL=C tr 'A-Z' 'a-z')"
+  case "$_sh_r" in "["*"]"*) ;; *) return 1 ;; esac
+  _sh_a="${_sh_r#*]}"
+  case "$_sh_a" in ""|[!a-z0-9_]*) ;; *) return 1 ;; esac
+  _sh_g="${_sh_r#\[}"; _sh_g="${_sh_g%%]*}"
+  for _sh_w in $(printf '%s' "$_sh_g" | tr -c 'a-z0-9_' ' '); do
+    case " $STOP_HUMAN_CATS " in *" $_sh_w "*) return 0 ;; esac
+  done
+  return 1
+}
+# stop_repairable — the ending is a task unit's new feature-side Stop that
+# names no human-owned category and is no fixed-text stop, and the story has
+# stop repairs left (spec §8.3, conditions 1-7). Reads ENDING, STOP_ENDING,
+# STOP_SRC, STOP_LABEL (story_units: the stopping unit's label when its
+# stage was execute and it did not move its task; every launch resets it),
+# SIG_STAGE (the after-snapshot), UNIT_DENY_NOTE and UNIT_DENY_LEAD (#113:
+# a unit with either never gets a repair), the unit's snapshots in UNIT_DIR
+# (any human-owned Stop it wrote decides), _rs_srep and STOP_REPAIRS.
+# Writes nothing.
+stop_repairable() {
+  [ "${_rs_srep:-0}" -lt "${STOP_REPAIRS:-0}" ] || return 1                          # 1
+  [ "${ENDING%% \[permission-route — *}" = "${STOP_ENDING:-}" ] || return 1         # 2
+  [ "${STOP_SRC:-}" = feature ] && isolated || return 1                              # 3
+  _xr_l="${STOP_LABEL:-}"; _xr_l="${_xr_l%-retry}"                                   # 4
+  case "$_xr_l" in T[0-9]*) ;; *) return 1 ;; esac
+  case "${_xr_l#T}" in *[!0-9]*) return 1 ;; esac
+  [ "${SIG_STAGE:-}" = execute ] || return 1                                         # 4a
+  [ -z "${UNIT_DENY_NOTE:-}" ] || return 1                                           # 5
+  [ -z "${UNIT_DENY_LEAD:-}" ] || return 1          # 5, #113: deny-rule denials are perm too
+  _xr_r="${STOP_ENDING#stop: }"
+  ! stop_human "$_xr_r" || return 1                                                  # 6
+  # 6, round 2: any human-owned Stop the same unit wrote decides, whichever
+  # line new_stop picked (the snapshot sorts them, so not the newest).
+  if [ -n "${UNIT_DIR:-}" ] && [ -f "$UNIT_DIR/stops.before" ] && [ -f "$UNIT_DIR/stops.after" ]; then
+    _xr_n="$(comm -13 "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after" | sed 's/^- [0-9-]* Stop: //; s/	[0-9]*$//')"
+    while IFS= read -r _xr_x; do
+      [ -z "$_xr_x" ] || ! stop_human "$_xr_x" || return 1
+    done <<XR_EOF
+$_xr_n
+XR_EOF
+  fi
+  case "$_xr_r" in                                                                   # 7
+    "gate red — "*|"gate timed out"*|"gate repair red — "*|"land repair red — "*|"sync repair red — "*|\
+    "gate repair out of time — "*|"land repair out of time — "*|"sync repair out of time — "*|"debug repair out of time — "*|\
+    "push rejected — "*|"worktree setup"*|"adopt sync — "*|"check — "*) return 1 ;;
+  esac
+  return 0
+}
+# stop_repair ID — the debug-repair unit of a story whose task unit stopped on
+# a Stop that names no human-owned category (stop_repairable): stories/ID =
+# debug-repair, then `/game-dev:execute --debug-repair` (label debug-repair,
+# model_repair) with STUDIO_REPAIR=stop:<the task unit's label> added to the
+# story's env words. Returns 0 when the feature ledger gained a `Repair: stop
+# — ` line: the caller re-runs story_units. Else returns 1 with ENDING set:
+# the halt reason; `stop: run budget`; `stop: <reason>` for the unit's own new
+# Stop (never repaired: spec §8.3 4b — run_unit cleared STOP_LABEL); `debug
+# repair made no progress [(orphaned: …)] — after <reason>`, `debug repair
+# timed out (session_minutes N) — after <reason>` or `debug repair stalled (no
+# output for N min: <command>) — after <reason>`, each of those three led by
+# `<lead>; ending: ` when the repair unit hit deny-rule denials (dl, #113;
+# holdable strips it). <reason> is the task unit's Stop reason. Each ending
+# carries the unit's permission-route note (#66 R5). A failure that holds, and
+# a success, leave the stopped unit's runner note pending once (dr_requeue).
+stop_repair() {
+  if lane_halt; then ENDING="$(lane_halt_reason)"; return 1; fi
+  if run_budget_out; then ENDING="stop: run budget"; return 1; fi
+  _dr_r="${STOP_ENDING#stop: }"; _dr_l="$STOP_LABEL"     # before run_unit resets STOP_LABEL
+  # Review fix 7: the stopped unit's runner note, as carry_hold built it (none
+  # when it wrote a checkpoint: studio-brief carries that). The repair session
+  # may take the queued copy, so the task's rerun gets it again below.
+  _dr_note=""; [ "$(ckpt_wrote "$_dr_l")" != 0 ] || _dr_note="$(carry_note 0 "$_dr_l")"
+  story_write "$1" debug-repair
+  snapshot "$UNIT_DIR/stops.before"
+  _dr_b="$(ledger_of "$FEATURE_DIR" | grep -c '^- [0-9-]* Repair: stop — ')"
+  _dr_p="$PROMPT"; _dr_e="$LAUNCH_ENV"
+  PROMPT="/game-dev:execute --debug-repair"
+  LAUNCH_ENV="$LAUNCH_ENV STUDIO_REPAIR=$(sq "stop:$_dr_l")"
+  n=$((${n:-0} + 1)); run_unit "$n" debug-repair
+  PROMPT="$_dr_p"; LAUNCH_ENV="$_dr_e"
+  if [ "$UNIT_HALTED" != 0 ]; then ENDING="$(lane_halt_reason)"; return 1; fi   # D22
+  snapshot "$UNIT_DIR/stops.after"
+  take_new_stop "$UNIT_DIR/stops.before" "$UNIT_DIR/stops.after"
+  _dr_a="$(ledger_of "$FEATURE_DIR" | grep -c '^- [0-9-]* Repair: stop — ')"
+  if [ -n "$NEW_STOP" ]; then row "$n" debug-repair stop; ENDING="$STOP_ENDING$UNIT_DENY_NOTE"; dr_requeue; return 1; fi
+  if [ "$_dr_a" -gt "$_dr_b" ]; then
+    row "$n" debug-repair progress; story_write "$1" running
+    dr_requeue_once
+    return 0
+  fi
+  _dr_o="$(unit_outcome)"
+  case "$_dr_o" in
+    "timed out") row "$n" debug-repair "timed out"
+                 ENDING="$(dl)debug repair timed out (session_minutes $SESSION_MINUTES) — after $_dr_r$UNIT_DENY_NOTE" ;;
+    stalled) row "$n" debug-repair stalled; ENDING="$(dl)debug repair stalled$(stall_note) — after $_dr_r$UNIT_DENY_NOTE" ;;
+    *) row "$n" debug-repair "$_dr_o"; ENDING="$(dl)debug repair made no progress$(orphan_note "$_dr_o") — after $_dr_r$UNIT_DENY_NOTE" ;;
+  esac
+  # A halt that ended the unit (or arrived while it ran) names the story's end.
+  ! lane_halt || ENDING="$(lane_halt_reason)"
+  dr_requeue
+  return 1
+}
+# dr_requeue — round 2, fix 2: a failed debug repair that holds leaves the
+# stopped unit's runner note (_dr_note) pending again for the unit a resume
+# runs: the repair session may have taken the copy carry_hold queued.
+dr_requeue() { ! holdable || dr_requeue_once; }
+# dr_requeue_once — round 3, fix 2: _dr_note queued for _dr_l's next unit,
+# unless a runner note for that task is still pending in the story's inbox
+# (the repair session never claimed the first copy), so the unit gets one.
+dr_requeue_once() {
+  [ -n "$_dr_note" ] || return 0
+  for _dq_f in "$RUN_DIR/inbox/${CUR_ID:--}"/[0-9]*.msg; do
+    [ -f "$_dq_f" ] || continue
+    grep -q '^scope: note$' "$_dq_f" && grep -qx "task: $_dr_l" "$_dq_f" && return 0
+  done
+  carry_queue "$_dr_l" "$_dr_note"
 }
 
 # ---- The sync check (#39 AC24-26; D28-D34) ----
@@ -1213,28 +1360,41 @@ run_chain() {
   done
 }
 
-# story_gate_loop ID — the red-finish repair loop: a `stop: gate red — <line>`
-# ending gets a gate-repair unit and the unit loop again, up to gate_repairs
-# repairs in all (_rs_rep counts every repair unit of the story, those after
-# a resume included); past that, `gate red after <k> repairs — <line>`
-# (gate_repairs 0 keeps `stop: gate red — <line>`). The operator boundary
-# (R8) runs before each repair unit.
+# story_gate_loop ID — the repair loop, two arms. Gate: a `stop: gate red —
+# <line>` ending gets a gate-repair unit and the unit loop again, up to
+# gate_repairs repairs in all (_rs_rep counts every repair unit of the story,
+# those after a resume included); past that, `gate red after <k> repairs —
+# <line>` (gate_repairs 0 keeps `stop: gate red — <line>`). Debug (#69): any
+# other `stop: …` ending that stop_repairable accepts (a task unit's Stop
+# naming no human-owned category) gets a debug-repair unit and the unit loop
+# again, up to stop_repairs in all (_rs_srep, independent of _rs_rep). The
+# operator boundary (R8) runs before each repair unit.
 story_gate_loop() {
   while :; do
-    case "$ENDING" in "stop: gate red — "*) ;; *) break ;; esac
-    if [ "$_rs_rep" -ge "$GATE_REPAIRS" ]; then
-      [ "$_rs_rep" -eq 0 ] || ENDING="gate red after $_rs_rep repairs — ${ENDING#stop: gate red — }"
-      break
-    fi
-    op_boundary "$1" || break
-    _rs_rep=$((_rs_rep + 1))
-    gate_repair "$1" || break
-    story_units
+    case "$ENDING" in
+      "stop: gate red — "*)
+        if [ "$_rs_rep" -ge "$GATE_REPAIRS" ]; then
+          [ "$_rs_rep" -eq 0 ] || ENDING="gate red after $_rs_rep repairs — ${ENDING#stop: gate red — }"
+          break
+        fi
+        op_boundary "$1" || break
+        _rs_rep=$((_rs_rep + 1))
+        gate_repair "$1" || break
+        story_units ;;
+      "stop: "*)
+        stop_repairable || break
+        op_boundary "$1" || break
+        _rs_srep=$((_rs_srep + 1))
+        stop_repair "$1" || break
+        story_units ;;
+      *) break ;;
+    esac
   done
 }
 # run_story ID — bundle 2's unit loop for one story, one fresh session per
-# unit, under the story's env; then its landing. A red finish gate (`stop:
-# gate red — <line>`, the one repairable stop) gets a gate-repair unit and
+# unit, under the story's env; then its landing. A task unit's Stop that
+# names no human-owned category gets a debug-repair unit first (#69,
+# story_gate_loop). A red finish gate (`stop: gate red — <line>`) gets a gate-repair unit and
 # then the unit loop again (a fresh finish: the full gate), up to
 # gate_repairs times; past that the story ends `stopped gate red after <k>
 # repairs — <line>` (gate_repairs 0: `stopped stop: gate red — <line>`). A
@@ -1251,10 +1411,10 @@ run_story() {
   # A story already shipped (stage idle, a shipped line) only lands: no
   # unit, straight to land_story (resume, AC24). n is the story's unit
   # counter (story_units'); a landing repair takes the next number.
-  n=0; STOP_ENDING=""; STOP_SRC=""
+  n=0; STOP_ENDING=""; STOP_SRC=""; STOP_LABEL=""
   snapshot "$UNIT_DIR/stops.before"
   if [ "$SIG_STAGE" = idle ] && [ "$SIG_SHIPPED" -gt 0 ]; then ENDING=done; else story_units; fi
-  _rs_rep=0
+  _rs_rep=0; _rs_srep=0
   # Hold loop (AC17-25): a holdable ending waits for the operator; a resume
   # runs one gate repair first when the latest Stop is gate red (AC20), then
   # the unit loop, and the post-loop handling again.
@@ -1300,8 +1460,12 @@ lanes_wait() {
 # when none is named): its process group, else the session's children and
 # pid. After up to GRACE s, KILL whatever of it is still alive, group or
 # not. The lane's unit watchdog (lanes/K/wpid) and heartbeat (lanes/K/hbpid)
-# are ended first, so a dead lane's watchdog never outlives it to signal a
-# reused pgid at its deadline. The gates each lane's session left behind are
+# are ended first (the watchdog's sleep child too). A watchdog whose lane died
+# keeps capping the session while its group lives and leaves by itself once its
+# lane and its session group are gone (#63), removing its pid files. A wpid is
+# signalled only while it still runs studio-overnight, and a cpid only while it
+# names a live process group (lanes_group_ok), so a stale file never signals a
+# reused pid. The gates each lane's session left behind are
 # reaped in parallel, so the teardown waits one grace, not one per lane.
 # Once its session is ended, a dead lane's session slot and wait entry go
 # (lane_slot_drop, #39 AC27); a live lane releases its own on exit.
@@ -1309,6 +1473,14 @@ lanes_wait() {
 # the sweep for a lane that died with its session live. Paths are quoted
 # throughout (a project path may hold a space); lane names are numbers.
 # Its grace poll is STUDIO_OVERNIGHT_REAP_POLL_SECONDS (studio-overnight's help), read at startup into REAP_POLL/REAP_TPS; sourced alone (a unit test), the 1 s default applies.
+# lanes_group_ok PID — 0 when PID names a live process group of its own: PID
+# runs and leads it (its pgid is PID), or PID is gone but members of group PID
+# are left (a pgid is never reused while a member lives). A cpid file naming a
+# reused pid that leads no group fails, so it is never signalled.
+lanes_group_ok() {
+  if pid_live "$1"; then [ "$(ps -o pgid= -p "$1" 2>/dev/null | tr -d ' ')" = "$1" ]
+  else kill -0 -"$1" 2>/dev/null; fi
+}
 lanes_end_sessions() {
   if [ "$#" -eq 0 ]; then
     for _es_d in "$RUN_DIR"/lanes/*; do [ ! -d "$_es_d" ] || set -- "$@" "${_es_d##*/}"; done
@@ -1318,7 +1490,14 @@ lanes_end_sessions() {
     _es_d="$RUN_DIR/lanes/$_es_k"
     if [ -f "$_es_d/wpid" ]; then
       _es_w="$(cat "$_es_d/wpid" 2>/dev/null)"
-      [ -z "$_es_w" ] || kill "$_es_w" 2>/dev/null   # its TERM trap ends its sleep
+      # Not this shell's child (no wait): TERM it, and its sleep child only when
+      # the pid still runs studio-overnight (a watchdog subshell keeps the
+      # runner's args), so a reused pid's children are never TERMed.
+      if [ -n "$_es_w" ]; then
+        case "$(ps -o args= -p "$_es_w" 2>/dev/null)" in
+          *studio-overnight*) kill -TERM "$_es_w" 2>/dev/null; pkill -TERM -P "$_es_w" 2>/dev/null ;;
+        esac
+      fi
       rm -f "$_es_d/wpid"
     fi
     if [ -f "$_es_d/hbpid" ]; then
@@ -1326,10 +1505,11 @@ lanes_end_sessions() {
       [ -z "$_es_h" ] || kill "$_es_h" 2>/dev/null   # its TERM trap ends its sleep
       rm -f "$_es_d/hbpid"
     fi
-    [ ! -f "$_es_d/cpid" ] || _es_pids="$_es_pids $(cat "$_es_d/cpid" 2>/dev/null)"
+    _es_c="$(cat "$_es_d/cpid" 2>/dev/null)"
+    [ -z "$_es_c" ] || ! lanes_group_ok "$_es_c" || _es_pids="$_es_pids $_es_c"
   done
   for _es_p in $_es_pids; do
-    kill -TERM -"$_es_p" 2>/dev/null || { pkill -TERM -P "$_es_p"; kill -TERM "$_es_p"; } 2>/dev/null
+    kill -TERM -"$_es_p" 2>/dev/null
   done
   _es_g=0
   while [ -n "$_es_pids" ] && [ "$_es_g" -lt $(( ${GRACE:-30} * ${REAP_TPS:-1} )) ]; do
@@ -1341,7 +1521,7 @@ lanes_end_sessions() {
     sleep "${REAP_POLL:-1}"; _es_g=$((_es_g + 1))
   done
   for _es_p in $_es_pids; do
-    kill -KILL -"$_es_p" 2>/dev/null || { pkill -KILL -P "$_es_p"; kill -KILL "$_es_p"; } 2>/dev/null
+    lanes_group_ok "$_es_p" && kill -KILL -"$_es_p" 2>/dev/null
   done
   _es_r=""
   for _es_k in "$@"; do
@@ -1486,7 +1666,7 @@ story_ledger_lines() { story_ledger_text "$1" | grep -E '^- [0-9-]+ (([^ ]+ )?(R
 # `<outcome> (capped)`; `(no units)` when none ran.
 story_units_table() {
   cat "$RUN_DIR"/lanes/*/units.tsv 2>/dev/null | awk -F'\t' -v p="$1-" '
-    index($2, p) == 1 && substr($2, length(p) + 1) ~ /^(T[0-9]+|check|final-review|finish|repair|gate-repair|sync-repair)(-retry)?$/ {
+    index($2, p) == 1 && substr($2, length(p) + 1) ~ /^(T[0-9]+|check|final-review|finish|repair|gate-repair|sync-repair|debug-repair)(-retry)?$/ {
       if (!n++) print "| # | Unit | Exit | Cost | Minutes | Timed out | Outcome |\n|---|------|------|------|---------|-----------|---------|"
       printf "| %s | %s | %s | %s%s | %s | %s | %s%s |\n", $1, $2, $3, ($8 == "estimate" ? "≈" : ""), $4, $5, $6, $7, ($9 == 1 && $6 != 1 ? " (capped)" : "") }
     END { if (!n) print "(no units)" }'
