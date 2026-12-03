@@ -1142,6 +1142,19 @@ block to the session, at its start or after any tool call. Each message is an in
   attempt of `<label>` (`T<n>` or `final-review`), not an instruction. It goes in the brief (§8, Inputs).
   Never record it.
 
+**Delivered to a subagent.** While you wait on a subagent, a message can reach
+it instead (its block says `delivered to you as a subagent`; a subagent never
+gets a `RUNNER NOTE`). The subagent applies it and records nothing. Your next
+tool call (normally the subagent's return) shows the message under `already
+delivered to a subagent (<agent id>)`: follow and record it by its scope as
+above, and do not redo what the subagent's report says it applied. If the unit
+ends before you make another tool call, the message goes back to pending for
+the next unit.
+With several subagents running at once, whichever makes the next tool call
+claims the message, even a read-only reviewer or an Explore helper that cannot
+act on it. It is still shown to you at your next tool call, so apply it
+yourself, or in your next brief, when the subagent that took it could not.
+
 **Recording point.** Record only at your unit kind's point. An earlier line
 is overwritten, or makes a merge abort:
 - §0 units, single-plan: after §0 step (c) (after its `base <noted branch>`
