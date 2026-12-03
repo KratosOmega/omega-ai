@@ -8,7 +8,18 @@
 # job leaves running when it ends (in its group, or under its job dir) is killed then. A job is
 # red on a non-zero exit, a missing or failing summary line, no status or a timeout; a suite
 # is red when it wrote no run_tests row, a listed test did not run exactly once (finals once
-# per partition), or its assertions are below its floor in the table below.
+# per partition), or its floor count differs from its floor in the table below (floors are
+# exact), or, in a full run, it has no table row. A suite's floor count is the sum, over its
+# listed tests, of each test's assertions (a final counts once; assertions outside a test do
+# not count), so it is the same serial or parallel and for any shard split.
+#
+#   sh tests/run_all.sh --update-floors   runs no suites: rewrites the floor column of each
+#                     suite in the last run's counts file (and adds a row for a suite that has
+#                     none), then exits 0. It refuses (exit 2) with no counts file, with counts
+#                     from another tree (HEAD or the work tree changed since; tests/run_all.sh
+#                     aside), or when a listed suite was red for a reason other than its floor.
+#                     Every run that reaches its checks (not TESTS_ONLY, not a test-only table
+#                     or suites dir) writes the counts file <git dir>/run-all-counts.tsv.
 #
 #   TEST_JOBS         concurrent jobs; default max(1, ncpu - 2). 1 = serial mode: today's
 #                     gate (each suite whole, in name order, output streamed; no perl)
@@ -38,6 +49,7 @@ SELF_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 SDIR="${RUN_ALL_SUITES_DIR:-$SELF_DIR}"
 TEST_SH="${TEST_SH:-sh}"; TEST_SLOWEST="${TEST_SLOWEST:-20}"; TIMEOUT="${TEST_JOB_TIMEOUT:-7200}"
 unset TEST_PHASE TEST_SHARD TEST_TIMING_LOG
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR   # run_all's own git calls use git -C "$SELF_DIR"
 
 die2() { printf 'run_all: %s\n' "$*" >&2; exit 2; }
 posint() { case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac; }
@@ -126,10 +138,12 @@ ncpu() {
   echo "$_c"
 }
 
-# The suite table: shard counts and assertion floors (each suite's count on origin/main).
-# A floor is the serial (TEST_JOBS=1) count, the lowest any TEST_JOBS gives: sharded,
-# a suite's TESTS_FINAL tests run once per partition and add their assertions each time.
-# Heaviest first: this is also the launch order. A suite with no row runs as one job, floor 1.
+# The suite table: shard counts and floors (each suite's exact floor count; rewrite the floor
+# column with --update-floors, never by hand). A floor count is the same at any TEST_JOBS: it
+# sums each listed test's assertions once, so a TESTS_FINAL test that runs once per partition
+# when sharded counts once, as in a serial (TEST_JOBS=1) run. Heaviest first: this is also the
+# launch order. A suite with no row runs as one job; a full run is red until --update-floors
+# adds its row.
 table() {
   if [ -n "${RUN_ALL_TABLE:-}" ]; then cat "$RUN_ALL_TABLE"; return; fi
   cat <<'EOF'
@@ -176,6 +190,66 @@ pointer_skills_execute_test  1       32
 pointer_skills_plan_test     1       6
 EOF
 }
+
+# counts_path — <absolute git dir>/run-all-counts.tsv; fails outside a git work tree.
+counts_path() {
+  _cp_g="$(git -C "$SELF_DIR" rev-parse --absolute-git-dir 2>/dev/null)" && [ -n "$_cp_g" ] \
+    && printf '%s/run-all-counts.tsv\n' "$_cp_g"
+}
+# tree_id — the work tree's content now (tracked, modified, untracked; ignored files aside),
+# tests/run_all.sh left out, as a git tree sha written from a scratch copy of the index (never
+# the real one). "-" on failure. A cksum of `git status` would miss a second edit of a file
+# that is already modified.
+tree_id() {
+  _ti_top="$(git -C "$SELF_DIR" rev-parse --show-toplevel 2>/dev/null)" || { echo -; return 0; }
+  _ti_self="${SELF_DIR#"$_ti_top"/}/$(basename "$0")"
+  _ti_d="$(mktemp -d "${TMPDIR:-/tmp}/run_all.idx.XXXXXX" 2>/dev/null)" || { echo -; return 0; }
+  _ti_ix="$(git -C "$_ti_top" rev-parse --path-format=absolute --git-path index 2>/dev/null)"
+  [ -z "$_ti_ix" ] || [ ! -f "$_ti_ix" ] || cp "$_ti_ix" "$_ti_d/index" 2>/dev/null
+  _ti_t="$( GIT_INDEX_FILE="$_ti_d/index"; export GIT_INDEX_FILE
+    git -C "$_ti_top" add -A -- . >/dev/null 2>&1 \
+      && git -C "$_ti_top" rm -q --cached --ignore-unmatch -- "$_ti_self" >/dev/null 2>&1 \
+      && git -C "$_ti_top" write-tree 2>/dev/null )" || _ti_t=""
+  rm -rf "$_ti_d"; printf '%s\n' "${_ti_t:--}"
+}
+# update_floors — --update-floors (header). The table is rewritten into a new file that
+# replaces this one (mv swaps the inode, so a running shell keeps reading the old file).
+update_floors() {
+  [ -z "${RUN_ALL_TABLE:-}" ] || die2 "--update-floors rewrites the built-in table; unset RUN_ALL_TABLE"
+  _uf_c="$(counts_path)" || die2 "--update-floors needs a git work tree"
+  [ -f "$_uf_c" ] || die2 "no counts file ($_uf_c) — run the suites first: sh tests/run_all.sh, or TEST_SUITES=…"
+  _uf_hd="$(sed -n '1s/^# run-all-counts v1 head=\([^ ]*\) tree=\([^ ]*\) .*$/\1 \2/p' "$_uf_c")"
+  [ -n "$_uf_hd" ] || die2 "$_uf_c is not a run-all-counts v1 file"
+  _uf_t="$(tree_id)"; [ "$_uf_t" != - ] || die2 "cannot read the work tree"
+  _uf_h="$(git -C "$SELF_DIR" rev-parse -q --verify HEAD 2>/dev/null)" || _uf_h=-
+  [ "$_uf_hd" = "$_uf_h $_uf_t" ] || die2 "counts are from another tree — re-run the suites"
+  _uf_red="$(awk -F'\t' 'NR > 1 && $3 != "ok" { printf " %s", $1 }' "$_uf_c")"
+  [ -z "$_uf_red" ] || die2 "red in the last run:$_uf_red — fix and re-run before --update-floors"
+  _uf_f="$SELF_DIR/$(basename "$0")"; _uf_n="$_uf_f.new.$$"; _uf_x="$_uf_f.chg.$$"
+  cp -p "$_uf_f" "$_uf_n" && : > "$_uf_x" || die2 "cannot write next to $_uf_f"
+  awk -v chg="$_uf_x" '
+    NR == FNR { if (FNR > 1) { want[$1] = $2; ord[++n] = $1 }; next }
+    /^table\(\) \{/ { intab = 1 }
+    intab && !inh && /^  cat <<\047EOF\047$/ { inh = 1; print; next }
+    inh && /^EOF$/ {
+      for (i = 1; i <= n; i++) if (!(ord[i] in seen)) {
+        printf "%-29s%-8s%s\n", ord[i], 1, want[ord[i]]; print ord[i] ": none → " want[ord[i]] > chg }
+      inh = 0; intab = 0; print; next }
+    inh && $0 !~ /^[ \t]*(#|$)/ {
+      seen[$1] = 1
+      if (($1 in want) && $3 != want[$1]) {
+        l = $0; sub(/[0-9]+[ \t]*$/, want[$1], l); print $1 ": " $3 " → " want[$1] > chg; print l; next } }
+    { print }' FS='\t' "$_uf_c" FS=' ' "$_uf_f" > "$_uf_n" || { rm -f "$_uf_n" "$_uf_x"; die2 "cannot rewrite the table"; }
+  if [ ! -s "$_uf_x" ]; then rm -f "$_uf_n" "$_uf_x"; echo "run_all: floors already match the last run"; exit 0; fi
+  cat "$_uf_x"; rm -f "$_uf_x"
+  mv "$_uf_n" "$_uf_f" || die2 "cannot replace $_uf_f"
+  exit 0
+}
+case "${1:-}" in
+  --update-floors) [ $# = 1 ] || die2 "usage: sh tests/run_all.sh [--update-floors]"; update_floors ;;
+  '') ;;
+  *) die2 "usage: sh tests/run_all.sh [--update-floors]" ;;
+esac
 
 [ -n "${TEST_JOBS:-}" ] || { TEST_JOBS=$(( $(ncpu) - 2 )); [ "$TEST_JOBS" -ge 1 ] || TEST_JOBS=1; }
 posint "$TEST_JOBS" || die2 "TEST_JOBS must be a positive integer, got '$TEST_JOBS'"
@@ -241,8 +315,20 @@ else
   OWN_LOG=1
 fi
 : > "$LOGDIR/timing.tsv"; : > "$LOGDIR/summary.tsv"; : > "$LOGDIR/floors.tsv"
-for _s in $ORDER; do printf '%s\t%s\n' "$_s" "$(row_of "$_s" 3)" >> "$LOGDIR/floors.tsv"; done
-for _s in $NOROW; do echo "run_all: $_s has no table row: one job, floor 1"; done
+for _s in $ORDER; do
+  if in_list "$_s" "$NOROW"; then printf '%s\t-\n' "$_s"; else printf '%s\t%s\n' "$_s" "$(row_of "$_s" 3)"; fi
+done >> "$LOGDIR/floors.tsv"
+[ "$PARTIAL" = 0 ] || for _s in $NOROW; do echo "run_all: $_s has no table row: one job, no floor check"; done
+# The counts file (header): this run's floor counts, keyed to HEAD and the work tree's content.
+COUNTS=""; RUN_HEAD=-; RUN_TREE=-
+if [ -z "${RUN_ALL_TABLE:-}" ] && [ -z "${RUN_ALL_SUITES_DIR:-}" ] && [ -z "${TESTS_ONLY:-}" ] && COUNTS="$(counts_path)"; then
+  RUN_TREE="$(tree_id)"; RUN_HEAD="$(git -C "$SELF_DIR" rev-parse -q --verify HEAD 2>/dev/null)" || RUN_HEAD=-
+  [ "$RUN_TREE" != - ] || { COUNTS=""; echo "run_all: cannot read the work tree — no counts file"; }
+fi
+write_counts() {
+  { printf '# run-all-counts v1 head=%s tree=%s sh=%s\n' "$RUN_HEAD" "$RUN_TREE" "$TEST_SH"
+    sort "$LOGDIR/counts.body"; } > "$COUNTS.$$" && mv "$COUNTS.$$" "$COUNTS" || rm -f "$COUNTS.$$"
+}
 
 LIVE=""; QUEUE=""; RED=0; XSECS=0; SUITE_RED=""; T_START=$(date +%s)
 # RUNID tags this run's rc files (line 2), so an rc left by an earlier run into a reused
@@ -385,26 +471,35 @@ serial_mode() {
   done
 }
 # checks — one line per red suite: no L row, differing listed counts, a test not run exactly
-# once (finals once per partition), or assertions below the floor.
+# once (finals once per partition), a floor count that differs from the table's floor, or (full
+# runs) no table row. Writes counts.body: suite, floor count, ok|red (red: a job not green or a
+# check other than the floor's).
 checks() {
-  awk -F'\t' '
+  : > "$LOGDIR/counts.body"
+  awk -F'\t' -v partial="$PARTIAL" -v cf="$LOGDIR/counts.body" '
     FILENAME ~ /floors\.tsv$/ { floor[$1] = $2; next }
-    FILENAME ~ /summary\.tsv$/ { ran[$1] = 1; asum[$1] += $5; next }
+    FILENAME ~ /summary\.tsv$/ { ran[$1] = 1; if ($7 != "green") bad[$1] = 1; next }
     $1 == "L" { if (($2 in nl) && listed[$2] != $4) diff[$2] = 1
                 nl[$2]++; listed[$2] = $4; fin[$2] = $5; next }
-    $1 == "T" { k = $2 SUBSEP $4; cnt[k]++; name[k] = $5; next }
+    $1 == "T" { k = $2 SUBSEP $4; cnt[k]++; name[k] = $5
+                if (!(k in ta) || $7 + 0 > ta[k]) ta[k] = $7 + 0; next }
     END {
       for (s in ran) {
-        if (!(s in nl)) { print s ": no run_tests row"; continue }
-        if (s in diff) print s ": listed counts differ across partitions"
-        split("", isf)
-        if (fin[s] != "-") { n = split(fin[s], fa, ","); for (i = 1; i <= n; i++) isf[fa[i]] = 1 }
-        for (i = 1; i <= listed[s]; i++) {
-          k = s SUBSEP i; want = (i in isf) ? nl[s] : 1; got = cnt[k] + 0
-          if (got == 0) print s ": test " i " never ran"
-          else if (got != want) print s ": test " i " (" name[k] ") ran " got " times"
+        n = 0
+        if (!(s in nl)) { print s ": no run_tests row"; bad[s] = 1 }
+        else {
+          if (s in diff) { print s ": listed counts differ across partitions"; bad[s] = 1 }
+          split("", isf)
+          if (fin[s] != "-") { m = split(fin[s], fa, ","); for (i = 1; i <= m; i++) isf[fa[i]] = 1 }
+          for (i = 1; i <= listed[s]; i++) {
+            k = s SUBSEP i; want = (i in isf) ? nl[s] : 1; got = cnt[k] + 0; n += ta[k] + 0
+            if (got == 0) { print s ": test " i " never ran"; bad[s] = 1 }
+            else if (got != want) { print s ": test " i " (" name[k] ") ran " got " times"; bad[s] = 1 }
+          }
         }
-        if (asum[s] < floor[s]) print s ": " asum[s] " assertions, below its floor " floor[s]
+        if (floor[s] == "-") { if (partial == 0) print s ": no floors row — run --update-floors" }
+        else if (n != floor[s] + 0) print s ": " n " assertions, floor " floor[s] " (floors are exact — run sh tests/run_all.sh --update-floors after a deliberate change)"
+        printf "%s\t%d\t%s\n", s, n, ((s in bad) ? "red" : "ok") > cf
       }
     }' "$LOGDIR/floors.tsv" "$LOGDIR/summary.tsv" "$LOGDIR/timing.tsv" | sort
 }
@@ -455,6 +550,7 @@ if [ -n "${TESTS_ONLY:-}" ]; then
   echo "run_all: TESTS_ONLY is set — suite checks skipped (a partial run is not a gate)"
 else
   SUITE_RED="$(checks)"; [ -z "$SUITE_RED" ] || RED=1
+  [ -z "$COUNTS" ] || write_counts
 fi
 summary
 [ "$PARTIAL" = 0 ] || echo "run_all: partial run (TEST_SUITES) — not the merge gate"

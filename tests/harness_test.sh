@@ -546,9 +546,9 @@ guard_knobs_named() {
     STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_DETACH_WAIT_SECONDS
   _need "overnight-lanes.sh" "$(cat "$_bin/overnight-lanes.sh")" STUDIO_OVERNIGHT_REAP_POLL_SECONDS
   _need "assert.sh header" "$(sed -n '1,30p' "$REPO_ROOT/tests/assert.sh")" TEST_PHASE TEST_SHARD TEST_TIMING_LOG
-  _need "run_all.sh header" "$(sed -n '1,45p' "$REPO_ROOT/tests/run_all.sh")" TEST_JOBS TEST_SUITES TEST_LOG_DIR \
+  _need "run_all.sh header" "$(sed -n '1,60p' "$REPO_ROOT/tests/run_all.sh")" TEST_JOBS TEST_SUITES TEST_LOG_DIR \
     TEST_SLOWEST TEST_JOB_TIMEOUT TEST_SH RUN_ALL_SUITES_DIR RUN_ALL_TABLE \
-    TEST_NO_LOCK TEST_LOCK_LABEL RUN_ALL_LOCK_POLL RUN_ALL_LOCK_NOTE
+    TEST_NO_LOCK TEST_LOCK_LABEL RUN_ALL_LOCK_POLL RUN_ALL_LOCK_NOTE --update-floors
   _need "overnight_lanes_test.sh" "$(cat "$1/overnight_lanes_test.sh")" LANES_FIXTURE_TEMPLATES
   _need "overnight_test.sh" "$(cat "$1/overnight_test.sh")" OVERNIGHT_FIXTURE_TEMPLATES
 }
