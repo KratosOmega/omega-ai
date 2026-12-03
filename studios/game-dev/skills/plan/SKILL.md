@@ -191,6 +191,8 @@ result, run it now, before the approval stop:
 A probe that cannot run unattended at plan time (it needs a person or the
 Godot MCP) stays a run task, and the plan states what happens for each
 possible outcome. A windowed run through `studio-gate godot -- …` is unattended: it runs at plan time.
+A windowed timing or pixel series runs as `studio-gate --windowed godot -- …`: it takes every
+machine slot while it runs, so the plan never says "wait for load < 2".
 
 **Go/no-go spikes.** A spike is a check that decides whether the spec is
 right. Its acceptance criterion makes a failure a BLOCK, or sends the story
@@ -228,7 +230,8 @@ each task, estimate its verify time from `Verify:` and its steps: each
 full-suite run × the `studio-test` median in the main checkout's
 `.studio/gate.times` (its `studio-test` rows with rc 0, field 3 in seconds; no rows: `session_minutes / 4`), plus each windowed
 or probe series × its count (repeated windowed series add up: a parity
-series run per light, per remap and per repeat is one series each), plus
+series run per light, per remap and per repeat is one series each; a `--windowed`
+series first waits for the machine's heavy runs to finish), plus
 each fix round × its re-run, plus each expected review pass (at most two,
 execute §4a: a reviewer dispatch, 20 min, then a fix round and its re-run). A task over
 `session_minutes / 2`, or with an unbounded loop ("until 0", "every

@@ -1525,7 +1525,7 @@ lanes_end_sessions() {
   done
   _es_r=""
   for _es_k in "$@"; do
-    rm -f "$RUN_DIR/lanes/$_es_k/cpid" "$RUN_DIR/lanes/$_es_k/unit.now"
+    rm -f "$RUN_DIR/lanes/$_es_k/cpid" "$RUN_DIR/lanes/$_es_k/unit.now" "$RUN_DIR/lanes/$_es_k/unit.tag"
     # The gates the ended session left behind (run_unit never got to reap them).
     _es_t="$(cat "$RUN_DIR/lanes/$_es_k/utag" 2>/dev/null)"
     if [ -n "$_es_t" ]; then unit_reap "$_es_t" & _es_r="$_es_r $!"; fi
@@ -2441,6 +2441,7 @@ lanes_run() {
   _L="$_nch"
   [ "$MAX_LANES" -eq 0 ] || [ "$MAX_LANES" -ge "$_nch" ] || _L="$MAX_LANES"
   run_event run_started "mode=$MF_MODE" "max_lanes:=$_L" "hold_minutes:=$HOLD_MINUTES"
+  reg_lanes "$_L"
   for _id in $(awk -F'\t' '!seen[$1]++ { print $1 }' "$MF_ROWS"); do
     run_event story_listed "story=$_id" "chain:=$(chain_of "$_id")" "depends[]=$(row_field "$_id" deps)"
   done

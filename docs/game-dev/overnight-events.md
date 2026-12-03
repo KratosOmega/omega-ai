@@ -36,6 +36,10 @@ Story #27 defines it; #28 (the Multica bridge) builds on it. Spec:
   A single-plan entry also holds `spec=<spec>` (the run's spec, #42 AC38),
   after `origin=`; manifest runs and runs started before #42 have none.
 
+  Then `session_minutes=<N>` and, once the run knows its lane count,
+  `lanes=<N>` (#115; `start` names other live runs with both). Entries
+  written before #115 have neither.
+
   The run dir's basename is the run's name. Every verb's `--run <run>` takes
   it. Inside the run's project, `--run` also takes the run's slug
   (`<slug|run dir basename>`). Outside a project, the channel verbs and
@@ -79,7 +83,9 @@ envelope, in this order:
   `"story":"-"`; the final step's units do too.
 - Optional fields: `why` appears only for `held`, `stopped` and `skipped`;
   `until` only for `held`; `usd_est` (`true`) only on a `unit_ended` whose
-  `usd` is an estimate. `story_synced` carries either `refs` and `sha`,
+  `usd` is an estimate; `gate_wait_s` (number, #115) only on a `unit_ended` whose
+  unit waited for the gate (the `wait s` of its `gate.times` rows: the project
+  lane and the machine slot). `story_synced` carries either `refs` and `sha`,
   or `skipped`, or `failed`. No other field is optional, except that a line
   carrying `"cut":true` may be missing any trailing field, so a reader
   tolerates that.
@@ -112,7 +118,7 @@ envelope, in this order:
 | `story_state` | `story`, `state`, `why`, `until` | `state`: `queued`, `waiting`, `running`, `repair`, `gate-repair`, `sync-repair`, `debug-repair`, `held`, `landing`, `landed`, `stopped`, `skipped`; `why` only for held, stopped, skipped; `until` only for held (ISO-8601 UTC) |
 | `story_synced` | `story`, `refs`, `sha`, `skipped`, `failed` | merged: `refs` (array, in merge order) and `sha` (the new head); `skipped`: `no-worktree`, `dirty`, `ahead`; `failed`: `fetch`, `merge-tree`, `merge`, `push`; no event when every ref is already merged; a merged line comes before a later `failed` one |
 | `unit_started` | `story`, `unit`, `label`, `model` | `unit` is the unit tag; `label` is for example `repair`, without the story id |
-| `unit_ended` | `story`, `unit`, `label`, `outcome`, `usd`, `usd_est` | `outcome`: `progress`, `partial` (a capped unit with one or more of its own commits pushed; #114: an uncapped one, not stalled or orphaned, that pushed commits of its own or moved its task's checkpoint), `done`, `stop`, `noprog`, `timed out`, `stalled`, `orphaned`; `usd` is a number: the session's result cost, or, when it left no result event (killed at its cap), an estimate from its transcript, calibrated per model; `usd_est` is `true` on an estimate and absent otherwise (the Multica mirror shows it as `≈$x.xx`); logs written before estimates may hold `usd` `null` |
+| `unit_ended` | `story`, `unit`, `label`, `outcome`, `usd`, `usd_est`, `gate_wait_s` | `outcome`: `progress`, `partial` (a capped unit with one or more of its own commits pushed; #114: an uncapped one, not stalled or orphaned, that pushed commits of its own or moved its task's checkpoint), `done`, `stop`, `noprog`, `timed out`, `stalled`, `orphaned`; `usd` is a number: the session's result cost, or, when it left no result event (killed at its cap), an estimate from its transcript, calibrated per model; `usd_est` is `true` on an estimate and absent otherwise (the Multica mirror shows it as `≈$x.xx`); logs written before estimates may hold `usd` `null` |
 | `unit_stalled` | `story`, `unit`, `label`, `idle_min`, `command` | `idle_min` is a number (overnight.idle_minutes); `command` is the newest open tool call, rendered as the status activity is and cut to 120 chars, or `-`; written before that unit's `unit_ended`, whose outcome is `stalled` unless the unit moved the state or recorded a stop |
 | `session_wait` | `lane`, `story`, `since` | `lane` is the lane number or `final`; `story` is `-` for a final-step unit; `since` is ISO-8601 UTC; once per wait, when the first slot request fails; the unit's own `unit_started` follows when it gets a slot |
 | `message_queued` | `story`, `id`, `scope`, `task` (scope `task` only) | `id` is a number; `scope`: `story`, `unit`, `task`, `retire`, `note` (the runner's carry-over note); `task` is `T<n>`, the task a `say --task` message lasts until |

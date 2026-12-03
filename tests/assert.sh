@@ -7,7 +7,9 @@
 # autopilot unit's or a repo's context). TESTS_ONLY and TEST_* are kept. Then
 # exports STUDIO_OVERNIGHT_RUNNER_CHECK=0: no suite's start or --dry-run
 # fetches the real runner checkout's origin (test_preflight_runner_behind_warns
-# unsets it).
+# unsets it), and STUDIO_MACHINE_DIR (#115): studio-gate's machine slots live in
+# a scratch dir, never under ~/.claude-gamedev (${TMPDIR:-/tmp}/studio-machine.<pid>
+# until mk_tmp moves it to <TMP>/.machine).
 # Environment (empty = unset):
 #   TESTS_ONLY="a b"  run only these (intersected with the partition)
 #   TEST_PHASE        unset: every test in listed order · parallel: this shard,
@@ -21,6 +23,7 @@ for __rt_v in $(env | sed -nE 's/^(CLAUDECODE|AI_AGENT|CLAUDE_[A-Za-z0-9_]*|OMEG
   unset "$__rt_v"
 done
 STUDIO_OVERNIGHT_RUNNER_CHECK=0; export STUDIO_OVERNIGHT_RUNNER_CHECK
+STUDIO_MACHINE_DIR="${TMPDIR:-/tmp}/studio-machine.$$"; export STUDIO_MACHINE_DIR
 
 TESTS_RUN=0
 TESTS_FAILED=0
@@ -147,6 +150,7 @@ mk_tmp() {
       exit 1
     }
   TMP="$__rt_mt"; __rt_made="$__rt_mt"
+  STUDIO_MACHINE_DIR="$TMP/.machine"; export STUDIO_MACHINE_DIR
 }
 # rm_tmp DIR — rm -rf DIR (gone already: nothing to do). When DIR is the dir mk_tmp made and the
 # cwd is inside it (a test cd'd there: test functions run in the main shell), it first cd's back
