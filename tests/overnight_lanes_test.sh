@@ -82,13 +82,16 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #   cost <usd>      the result event's total_cost_usd (default 1)
 #   nocost          no result event (the runner estimates the unit's cost)
 #   sleep <s>       sleep s seconds
-#   waitfor <path>  poll up to 60 s for <path> to exist and be non-empty
+#   waitfor <path>  poll up to 180 s (by the clock) for <path> to exist and be non-empty
 #                   (e.g. a peer run's landed.tsv); the unit then goes on
 #   waitexist <path> as waitfor, but an empty file counts (a stop file, a
 #                   release file). In waitfor, waitafter and waitexist paths
 #                   @RUN@ stands for $STUDIO_RUN_DIR. A wait that reaches its
-#                   ceiling (STUB_WAIT_TICKS, default 600 ticks of 0.1 s)
-#                   appends its path to $CALLS/wait.timeout.
+#                   ceiling (STUB_WAIT_SECONDS, default 180, an epoch deadline;
+#                   STUB_WAIT_TICKS=n is an alias for (n + 9) / 10 seconds when
+#                   STUB_WAIT_SECONDS is unset) appends its path to
+#                   $CALLS/wait.timeout. bggate's wait for its pid file uses
+#                   the same ceiling.
 #   gate <s>        studio-gate studio-test around a sleep of s seconds,
 #                   logging `s|e <story> <epoch>` lines to $CALLS/gate.iv
 #   bggate <s>      studio-gate studio-test around a sleep of s seconds,
@@ -191,6 +194,11 @@ if [ "${1:-}" = "--version" ]; then
   echo "2.1.287 (Claude Code)"; exit 0
 fi
 id="${STUDIO_STORY:-}"; prompt="${2:-}"
+# The ceiling of every wait below, in seconds of wall clock (an epoch deadline, not a tick count).
+if [ -n "${STUB_WAIT_SECONDS:-}" ]; then _sws="$STUB_WAIT_SECONDS"
+elif [ -n "${STUB_WAIT_TICKS:-}" ]; then _sws=$(( (STUB_WAIT_TICKS + 9) / 10 )); else _sws=180; fi
+# swait TEST PATH — poll every 0.1 s until `[ TEST PATH ]` holds or the ceiling passes.
+swait() { _wd=$(( $(date +%s) + _sws )); while [ ! "$1" "$2" ] && [ "$(date +%s)" -le "$_wd" ]; do sleep 0.1; done; }
 case "$prompt" in
   *--gate-repair*) kind="$id.gate" ;;
   *--land*) case "${STUDIO_REPAIR:-}" in sync:*) kind="$id.sync" ;; *) kind="$id.land" ;; esac ;;
@@ -205,7 +213,8 @@ rmdir "$CALLS/n.lock"
 # #39: live-session counter. live/<pid> while this session runs; max holds the
 # largest count seen (updated under n.lock).
 mkdir -p "$CALLS/live"; : > "$CALLS/live/$$"
-trap 'rm -f "$CALLS/live/$$"' EXIT; trap 'rm -f "$CALLS/live/$$"; exit 143' TERM
+# A TERM (the session cap) also ends a `sleep` action's child, so it never outlives the session.
+_sl=""; trap 'rm -f "$CALLS/live/$$"' EXIT; trap 'rm -f "$CALLS/live/$$"; [ -z "$_sl" ] || kill "$_sl" 2>/dev/null; exit 143' TERM
 while ! mkdir "$CALLS/n.lock" 2>/dev/null; do sleep 0.1; done
 _lv="$(ls "$CALLS/live" | grep -c .)"; _mx="$(cat "$CALLS/max" 2>/dev/null || echo 0)"
 [ "$_lv" -le "$_mx" ] || echo "$_lv" > "$CALLS/max"
@@ -345,12 +354,12 @@ for act in "$@"; do
     "conflict "*)     conflict="${act#conflict }" ;;
     "cost "*)         cost="${act#cost }" ;;
     nocost)           cost="" ;;
-    "sleep "*)        sleep "${act#sleep }" ;;
-    "waitfor "*)      _wf="$(printf '%s' "${act#waitfor }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -s "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "sleep "*)        sleep "${act#sleep }" & _sl=$!; wait "$_sl"; _sl="" ;;
+    "waitfor "*)      _wf="$(printf '%s' "${act#waitfor }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -s "$_wf"
                       [ -s "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
-    "waitexist "*)    _wf="$(printf '%s' "${act#waitexist }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -e "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "waitexist "*)    _wf="$(printf '%s' "${act#waitexist }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -e "$_wf"
                       [ -e "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
     "gate "*)         s="${act#gate }"
                       sh "$(dirname "$STUB_STATE_BIN")/studio-gate" studio-test -- sh -c \
@@ -361,7 +370,7 @@ for act in "$@"; do
                       # shells are), left running when the session ends.
                       perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh "$(dirname "$STUB_STATE_BIN")/studio-gate" studio-test -- \
                         sh -c "echo \$\$ > '$CALLS/bggate.pid'; sleep $s" < /dev/null > /dev/null 2>&1 &
-                      _bi=0; while [ ! -s "$CALLS/bggate.pid" ] && [ "$_bi" -lt 600 ]; do sleep 0.1; _bi=$((_bi + 1)); done ;;
+                      swait -s "$CALLS/bggate.pid" ;;
     "emit "*)         cat "${act#emit }" ;;
     "stop "*)         terminal=1; w="$(story_wt)"
                       ( [ -z "$w" ] || cd "$w"; st ledger "Stop: ${act#stop }" ) ;;
@@ -439,8 +448,8 @@ for act in "$@"; do
     "push_ref "*)     _pr="${act#push_ref }"; push_to "${_pr%% *}" "${_pr#* }" ;;
     "dirty "*)        w="$(story_wt)"; : > "$w/${act#dirty }" ;;
     "mark "*)         echo 1 > "${act#mark }" ;;
-    "waitafter "*)    _wf="$(printf '%s' "${act#waitafter }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"; _wi=0
-                      while [ ! -s "$_wf" ] && [ "$_wi" -lt "${STUB_WAIT_TICKS:-600}" ]; do sleep 0.1; _wi=$((_wi + 1)); done
+    "waitafter "*)    _wf="$(printf '%s' "${act#waitafter }" | sed "s|@RUN@|${STUDIO_RUN_DIR:-@RUN@}|g")"
+                      swait -s "$_wf"
                       [ -s "$_wf" ] || echo "$_wf" >> "$CALLS/wait.timeout" ;;
     localcommit)      w="$(story_wt)"; git -C "$w" commit -q --allow-empty -m "local: not pushed" ;;
     rmwt)             w="$(story_wt)"; git worktree remove --force "$w" ;;
@@ -657,10 +666,7 @@ lanes_fixture() {
   if [ "$LANES_FIXTURE_TEMPLATES" = 0 ]; then
     lf_build "$P" "$TMP/$_lf_name.git" "$_lf_mode" "$@" || lf_failed
   else
-    # The key is the whole tuple the build reads (mode, rows, every LANES_* input, the stub path).
-    # The date is in the key: ledger lines carry the build day, so a run crossing midnight rebuilds.
-    _lf_t="$TMP/tpl/l-$(printf '%s|' "$(date +%Y-%m-%d)" "$_lf_mode" "$@" "${LANES_CONFIG:-}" "${LANES_CELLS:-}" "${LANES_PROGRESS:-}" \
-      "${LANES_MAIN_MOVES:-}" "${LANES_TASKS:-}" "${LANES_MAIN_PRE:-}" "$(lf_pre_sum)" "$FAKE" | cksum | tr ' ' -)"
+    _lf_t="$TMP/tpl/l-$(lf_key "$_lf_mode" "$@")"
     if [ ! -f "$_lf_t/ok" ]; then
       if lf_build "$_lf_t/p" "$_lf_t/p.git" "$_lf_mode" "$@"; then : > "$_lf_t/ok"; else rm -rf "$_lf_t"; fi
     fi
@@ -668,6 +674,13 @@ lanes_fixture() {
          && git -C "$P" remote set-url origin "$TMP/$_lf_name.git"; then :; else lf_failed; fi
   fi
   unset LANES_CONFIG LANES_CELLS LANES_PROGRESS LANES_MAIN_MOVES LANES_TASKS LANES_MAIN_PRE
+}
+# lf_key MODE ROW… — the template key (the text after l-): the whole tuple the build reads
+# (mode, rows, every LANES_* input, MAIN_PRE's file sums, the stub path). The date is in the
+# key: ledger lines carry the build day, so a run crossing midnight rebuilds (#64 item 9).
+lf_key() {
+  printf '%s|' "$(date +%Y-%m-%d)" "$@" "${LANES_CONFIG:-}" "${LANES_CELLS:-}" "${LANES_PROGRESS:-}" \
+    "${LANES_MAIN_MOVES:-}" "${LANES_TASKS:-}" "${LANES_MAIN_PRE:-}" "$(lf_pre_sum)" "$FAKE" | cksum | tr ' ' -
 }
 # lf_pre_sum — LANES_MAIN_PRE's files and their contents, for the template key (empty when unset).
 lf_pre_sum() {
@@ -2880,7 +2893,7 @@ test_lanes_status_per_story() {
   wait_for 'chain_unit_now 1 && [ -s "$(last_lanes_dir)/claims/2/lane" ]' 60
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/st.out"; st=$?
   : > "$SCEN/release-stat"
-  wait_pid_or_fail "$RPID" 60 "the run ends"
+  wait_pid_or_fail "$RPID" 180 "the run ends"   # a hang guard: release to exit takes 30-65 s under load (#78)
   assert_eq 0 "$st" "status exits 0 during a run"
   # The run's block follows the project's sessions line (#39 AC10, D15).
   assert_eq "A B C" "$(awk '!/^ / && !/^progress:/ && !/^sessions:/ { if (++r > 3) exit; printf "%s%s", s, $1; s=" " }' "$TMP/st.out")" "stories in manifest order"
@@ -3428,10 +3441,8 @@ status_from() { ST_RC=0; ( cd "$1" && sh "$RUNNER" status ) > "$TMP/st.out" 2>&1
 # and no gate outlives its unit.
 test_lanes_left_gate_reaped() {
   lanes_fixture orphan integration A:-
-  printf 'bggate 100; noop\ngate 1\n' > "$SCEN/A"
-  _t0="$(date +%s)"
+  printf 'bggate 600; noop\ngate 1\n' > "$SCEN/A"
   run_lanes start "$MFP"
-  _secs=$(( $(date +%s) - _t0 ))
   _gp="$(cat "$CALLS/bggate.pid" 2>/dev/null)"
   assert_eq 0 "$LS_STATUS" "A lands after its left-behind gate is ended"
   assert_status 1 "the left-behind gate's command is gone" -- kill -0 "${_gp:-999999}"
@@ -3440,7 +3451,12 @@ test_lanes_left_gate_reaped() {
   assert_missing "$P/.studio/gate.units" "every unit's gate registry is cleared"
   assert_contains "$LS_ERR" "left a gate running after it ended (pid [0-9]*) — ended it" "the runner says it ended the gate"
   assert_eq 1 "$(grep -c '^s A ' "$CALLS/gate.iv" 2>/dev/null)" "the retry's own gate ran"
-  assert_eq yes "$([ "$_secs" -lt 60 ] && echo yes || echo "no ($_secs s)")" "the retry never waited behind the 100 s gate"
+  # The retry's own gate (gate.times: epoch who hold rc wait lane class unit) is the
+  # green row tagged with the retry unit; its wait column says it never queued behind
+  # the left-behind gate. The whole run's wall time is not asserted: load stretches it (#78).
+  _rw="$(awk '$8 ~ /-A-T1-retry$/ && $4 == 0 { print $5 }' "$P/.studio/gate.times" 2>/dev/null)"
+  assert_eq 1 "$(printf '%s\n' "$_rw" | grep -c .)" "exactly one green gate row of the retry"
+  assert_eq 1 "$([ "${_rw:-x}" -lt 30 ] 2>/dev/null && echo 1 || echo 0)" "the retry's own gate queued below the 30-second bound (wait $_rw)"
   assert_contains "$(last_lanes_dir)/lanes/1/units.tsv" "	A-T1	0	[^	]*	[^	]*	0	noprog	" "the unit that left the gate made no progress"
   assert_contains "$CALLS/1.fullenv" "^STUDIO_UNIT_TAG=overnight-demo-[0-9-]*-1-1-A-T1$" "each session carries its unit tag"
 }
@@ -5011,10 +5027,10 @@ test_lanes_status_run_not_live() {
 }
 test_lanes_manifest_refuses_live_single() {
   lanes_fixture msingle integration A:-
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T21:00:00Z\n' "$_d" "$P/.studio/reports/overnight-20261004-210000" > "$P/.studio/overnight.lock"
   run_lanes start "$MFP"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$LS_STATUS" "a manifest start refuses while a single-plan run is live (AC5)"
   assert_contains "$LS_ERR" "a run is live" "names it"
 }
@@ -5025,9 +5041,9 @@ test_lanes_lock_race_single_vs_manifest() {
   bg_lanes m "$P" start "$MFP"; unset STUDIO_OVERNIGHT_LOCK_HOOK
   sleep 0.5
   # The single-plan start passed its preflight before the manifest run locked; the re-check catches it.
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-04T21:00:00Z\n' "$_d" "$P/.studio/reports/overnight-20261004-210000" > "$P/.studio/overnight.lock"
-  bg_wait m; kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  bg_wait m; end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$BG_STATUS" "the manifest start that re-checks after a single-plan lock appears loses"
   assert_missing "$P/.studio/runs/demo/lock" "the loser leaves no lock"
   assert_eq "" "$(ls -d "$P"/.studio/reports/overnight-demo-* 2>/dev/null)" "and no run dir"
@@ -5035,20 +5051,23 @@ test_lanes_lock_race_single_vs_manifest() {
 test_lanes_reg_write_keeps_live_sibling() {
   lanes_fixture reg integration A:-
   mkdir -p "$HOME/.claude-gamedev/runs"
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'root=%s\nstart=%s\nrun=/x/overnight-sib\npid=%s\n' "$P" "$P" "$_d" > "$HOME/.claude-gamedev/runs/overnight-sib-$_d"
   printf 'root=%s\nstart=%s\nrun=/x/overnight-dead\npid=999999\n' "$P" "$P" > "$HOME/.claude-gamedev/runs/overnight-dead-999999"
   run_lanes start "$MFP"
   assert_file "$HOME/.claude-gamedev/runs/overnight-sib-$_d" "a live sibling's entry is kept (AC6)"
   assert_missing "$HOME/.claude-gamedev/runs/overnight-dead-999999" "a dead one is dropped"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$HOME"/.claude-gamedev/runs/overnight-sib-*
+  end_dummy "$_d"; rm -f "$HOME"/.claude-gamedev/runs/overnight-sib-*
 }
 test_lanes_detach_with_other_run_live() {
   lanes_fixture det integration A:-
   lanes_add_run alpha integration S1:-
   printf 'hang\n' > "$SCEN/S1"; bg_lanes alpha "$RW" start "$RMF"
-  _i=0; while [ ! -f "$P/.studio/runs/alpha/lock" ] && [ "$_i" -lt 600 ]; do sleep 0.1; _i=$((_i + 1)); done
+  # A hang guard, not a speed bound: under load alpha's lock (with its pid line) can take
+  # longer than a minute to appear, and an empty pid failed three later assertions.
+  wait_for "grep -q '^pid=[0-9]' '$P/.studio/runs/alpha/lock' 2>/dev/null" 180
   _ap="$(sed -n 's/^pid=//p' "$P/.studio/runs/alpha/lock")"
+  assert_eq 1 "$([ -n "$_ap" ] && echo 1 || echo 0)" "alpha's lock names its runner"
   printf 'hang\n' > "$SCEN/A"
   run_lanes start --detach "$MFP"
   assert_eq 0 "$LS_STATUS" "detach succeeds with another run live (waits on its own lock and status --run)"
@@ -5113,10 +5132,10 @@ test_lanes_reap_resume_line_run_worktree() {
 test_lanes_old_lock_counts_live() {
   lanes_fixture oldlive integration A:-
   _od="$P/.studio/reports/overnight-old-20261003-210000"; mkdir -p "$_od"; printf '# Run: old\n' > "$_od/manifest.md"
-  sh -c 'sleep 30; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-03T21:00:00Z\n' "$_d" "$_od" > "$P/.studio/overnight.lock"
   ( cd "$P" && sh "$RUNNER" status ) > "$TMP/out" 2>&1; _st=$?
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 0 "$_st" "an old-style manifest run on overnight.lock is live (AC31)"
 }
 test_lanes_old_lock_reaped_by_start() {
@@ -5164,14 +5183,14 @@ test_lanes_preflight_refuses_live_old_style_run() {
   _od="$P/.studio/reports/overnight-old-20261003-210000"; mkdir -p "$_od"
   printf '# Run: old\n\nMode: integration\nTarget: integration/old\n' > "$_od/manifest.md"
   printf 'A\tA-b\tA\t-\t-\t\n' > "$_od/rows.tsv"
-  sh -c 'sleep 60; :' studio-overnight >/dev/null 2>&1 & _d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _d=$!
   printf 'pid=%s\nrun=%s\nstarted=2026-10-03T21:00:00Z\nstart=%s\n' "$_d" "$_od" "$P" > "$P/.studio/overnight.lock"
   run_lanes start --dry-run "$MFP"
   _st="$LS_STATUS"; _er="$TMP/pfold1.err"; cp "$LS_ERR" "$_er"
   sed 's/^# Run: demo/# Run: old/' "$P/$MFP" > "$P/docs/runs/os.md"
   run_lanes start --dry-run docs/runs/os.md
   _st2="$LS_STATUS"; _er2="$LS_ERR"
-  kill "$_d"; wait "$_d" 2>/dev/null; rm -f "$P/.studio/overnight.lock"
+  end_dummy "$_d"; rm -f "$P/.studio/overnight.lock"
   assert_eq 2 "$_st" "a story shared with a live old-style run refuses (AC8, AC31)"
   assert_contains "$_er" "story A is used by live run old ($_od, pid $_d)" "names the old-style run"
   assert_eq 2 "$_st2" "a slug shared with a live old-style run refuses"
@@ -5182,7 +5201,7 @@ test_lanes_preflight_refuses_live_old_style_run() {
 # in the re-check, and still name the other run (#39 final review, known #2).
 test_lanes_conflicts_lock_without_start() {
   _cs_p="$TMP/cs"; mkdir -p "$_cs_p/.studio/runs/demo" "$_cs_p/.studio/runs/alpha"
-  sh -c 'sleep 60; :' studio-overnight >/dev/null 2>&1 & _cs_d=$!
+  sh -c 'sleep 600; :' studio-overnight >/dev/null 2>&1 & _cs_d=$!
   for _cs_s in demo alpha; do
     _cs_r="$_cs_p/.studio/reports/overnight-$_cs_s-20261004-210000"; mkdir -p "$_cs_r"
     printf '# Run: %s\n\nMode: integration\nTarget: integration/%s\n' "$_cs_s" "$_cs_s" > "$_cs_r/manifest.md"
@@ -5198,7 +5217,7 @@ test_lanes_conflicts_lock_without_start() {
     printf 'recheck:\n'; mf_conflicts 1
     printf 'S9\tS9-b\tS9\t-\t-\t\n' >> "$MF_ROWS"; printf 'other:\n'; mf_conflicts 1
   ) 2>&1)"
-  kill "$_cs_d"; wait "$_cs_d" 2>/dev/null
+  end_dummy "$_cs_d"
   assert_eq "recheck:
 other:
 story S9 is used by live run alpha ($_cs_p/.studio/reports/overnight-alpha-20261004-210000, pid $_cs_d) — stop it ('$BIN/studio-overnight' stop --run alpha) or pick another id
@@ -5670,7 +5689,7 @@ test_lanes_slot_wait_not_in_session_minutes() {
   STUDIO_OVERNIGHT_SESSION_SECONDS=5; export STUDIO_OVERNIGHT_SESSION_SECONDS
   run_lanes start "$MFP"
   unset STUDIO_OVERNIGHT_SESSION_SECONDS STUDIO_OVERNIGHT_SLOT_POLL_SECONDS
-  kill "$_hold" 2>/dev/null; wait "$_hold" 2>/dev/null
+  end_dummy "$_hold"
   R="$(last_lanes_dir)"
   assert_eq 0 "$LS_STATUS" "B lands after its wait"
   assert_contains "$R/events.jsonl" '"event":"session_wait".*"story":"B"' "B waited for the slot"
@@ -5969,11 +5988,16 @@ test_stub_waitexist_and_run_token() {
   assert_eq 1 "$([ $(( $(date +%s) - _sw_t0 )) -lt 5 ] && echo 1 || echo 0)" "waitexist on an existing empty file returns at once"
   assert_missing "$_sw/calls/wait.timeout" "an existing empty file is no timeout"
   printf 'waitexist @RUN@/gone; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/gone" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "a missing path hits its ceiling and is recorded, @RUN@ expanded"
+  # STUB_WAIT_TICKS stays an alias (ticks / 10, rounded up, in seconds) while no STUB_WAIT_SECONDS is set.
+  printf 'waitexist @RUN@/gone2; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
+  ( cd "$_sw" && STUB_WAIT_TICKS=5 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+      sh "$FAKE/claude" -p go ) > /dev/null 2>&1
+  assert_eq "$_sw/run/gone2" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "the STUB_WAIT_TICKS alias still sets the ceiling"
   printf 'waitfor @RUN@/x; noop\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/x" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "waitfor still needs a non-empty file; an empty one is recorded at its ceiling"
   printf 'noop; waitafter @RUN@/y\n' > "$_sw/scen/A"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"; echo done > "$_sw/run/y"
@@ -5981,7 +6005,7 @@ test_stub_waitexist_and_run_token() {
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_missing "$_sw/calls/wait.timeout" "waitafter on a non-empty file (@RUN@ expanded) is no timeout"
   rm -f "$_sw/run/y"; rm -rf "$_sw/calls"; mkdir -p "$_sw/calls"
-  ( cd "$_sw" && STUB_WAIT_TICKS=10 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
+  ( cd "$_sw" && STUB_WAIT_SECONDS=1 CALLS="$_sw/calls" SCEN="$_sw/scen" STUDIO_RUN_DIR="$_sw/run" STUDIO_STORY=A STUDIO_RUN=/dev/null \
       sh "$FAKE/claude" -p go ) > /dev/null 2>&1
   assert_eq "$_sw/run/y" "$(cat "$_sw/calls/wait.timeout" 2>/dev/null)" "waitafter on a missing file hits its ceiling and is recorded, @RUN@ expanded"
 }
@@ -6040,6 +6064,48 @@ test_lanes_fixture_copy_equals_build() {
   assert_eq '{"b":2}' "$(cat "$TMP/eqX/.studio/config.json")" "a second fixture of the same name carries the new config"
   assert_missing "$TMP/eqX/eqX" "and does not nest the copy inside the old project"
 }
+# #64 item 9: lf_key is the key lanes_fixture builds its template under (anti-vacuous: the
+# template it names is the one the fixture built).
+test_lanes_fixture_lf_key_names_template() {
+  _lk_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=1
+  LANES_CONFIG='{"lk": 1}'; export LANES_CONFIG; _lk="$(lf_key integration A:-)"
+  lanes_fixture lk1 integration A:-
+  LANES_FIXTURE_TEMPLATES="$_lk_save"
+  assert_file "$TMP/tpl/l-$_lk/ok" "lf_key names the template lanes_fixture built"
+  assert_eq 1 "$(ls -d "$TMP"/tpl/l-* | xargs -n1 basename | grep -cx "l-$_lk")" "one template dir for the key"
+}
+# #64 item 8: the same name and tuple twice (templates on) is a fresh copy: nothing left
+# by the first one's run survives, in the project or in its bare origin.
+test_lanes_fixture_same_name_twice() {
+  _sn_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=1
+  LANES_CONFIG='{"sn": 1}'; export LANES_CONFIG; lanes_fixture sn integration A:-
+  _sn_tip="$(git -C "$P" rev-parse origin/run/demo)"
+  : > "$P/stray.txt"
+  ( cd "$P" && git switch -q run/demo && git commit -q --allow-empty -m moved && git push -q origin run/demo \
+      && git push -q origin HEAD:refs/heads/x ) >/dev/null 2>&1
+  assert_eq 1 "$(git -C "$TMP/sn.git" for-each-ref refs/heads/x | grep -c .)" "the branch reached origin (the check below is not vacuous)"
+  LANES_CONFIG='{"sn": 1}'; export LANES_CONFIG; lanes_fixture sn integration A:-
+  LANES_FIXTURE_TEMPLATES="$_sn_save"
+  assert_missing "$P/stray.txt" "the first copy's stray file is gone"
+  assert_missing "$P/sn" "the copy is not nested in the old project"
+  assert_eq "" "$(git -C "$TMP/sn.git" for-each-ref refs/heads/x)" "the first copy's pushed branch is gone from origin"
+  assert_eq "$_sn_tip" "$(git -C "$TMP/sn.git" rev-parse run/demo)" "origin's run/demo is the template's again"
+  assert_eq "" "$(git -C "$P" status --porcelain)" "a clean tree"
+  _sn_k="$(LANES_CONFIG='{"sn": 1}' lf_key integration A:-)"
+  assert_eq 1 "$(ls -d "$TMP"/tpl/l-* | xargs -n1 basename | grep -cx "l-$_sn_k")" "one template for the tuple"
+}
+# #64 item 8: with templates off, a reused name gets a fresh bare origin.
+test_lanes_fixture_bare_origin_fresh() {
+  _bo_save="$LANES_FIXTURE_TEMPLATES"; LANES_FIXTURE_TEMPLATES=0
+  lanes_fixture bo integration A:-
+  ( cd "$P" && git push -q origin HEAD:refs/heads/x ) >/dev/null 2>&1
+  assert_eq 1 "$(git -C "$TMP/bo.git" for-each-ref refs/heads/x | grep -c .)" "the branch reached origin (the check below is not vacuous)"
+  lanes_fixture bo integration A:-
+  LANES_FIXTURE_TEMPLATES="$_bo_save"
+  assert_eq "" "$(git -C "$TMP/bo.git" for-each-ref refs/heads/x)" "the second fixture's origin is fresh"
+  assert_eq "$TMP/bo.git" "$(git -C "$P" remote get-url origin)" "the project's origin is its own bare repo"
+  assert_eq "" "$(git -C "$P" status --porcelain)" "a clean tree"
+}
 test_fixture_template_failed_build_not_reused() {
   mkdir -p "$TMP/fbbin"; _fb_real="$(command -v git)"
   cat > "$TMP/fbbin/git" <<'FAKEGIT'
@@ -6054,10 +6120,9 @@ FAKEGIT
   FB_COUNT="$TMP/fb.count"; FB_REAL="$_fb_real"; export FB_COUNT FB_REAL
   PATH="$TMP/fbbin:$PATH"
   _fb_cfg='{"fb": 1}'   # a tuple no other test builds, so its template is built here
-  # lanes_fixture's key: date, mode, rows, CONFIG, CELLS, PROGRESS, MAIN_MOVES, TASKS, MAIN_PRE, its sum, stub path.
-  _fb_key="$(printf '%s|' "$(date +%Y-%m-%d)" integration A:- "$_fb_cfg" "" "" "" "" "" "" "$FAKE" | cksum | tr ' ' -)"
-  _fb_before="$TESTS_FAILED"
   LANES_CONFIG="$_fb_cfg"; export LANES_CONFIG
+  _fb_key="$(lf_key integration A:-)"
+  _fb_before="$TESTS_FAILED"
   lanes_fixture fb1 integration A:- > "$TMP/fb1.out"
   PATH="$_fb_path"; unset FB_COUNT FB_REAL
   assert_contains "$TMP/fb1.out" "lanes_fixture fb1: setup failed" "a failed build is reported"
@@ -6147,7 +6212,7 @@ before_each() {
          STUDIO_OVERNIGHT_DETACH_POLL_SECONDS STUDIO_OVERNIGHT_POLL_SECONDS
 }
 
-run_tests test_stub_waitexist_and_run_token test_lanes_setup_preflight_refuses_linked_only test_lanes_setup_preflight_pass_launches \
+run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_template test_lanes_fixture_same_name_twice test_lanes_fixture_bare_origin_fresh test_lanes_setup_preflight_refuses_linked_only test_lanes_setup_preflight_pass_launches \
   test_lanes_setup_preflight_unset_silent test_lanes_setup_preflight_dry_run_skips \
   test_lanes_setup_preflight_interrupt_cleans test_lanes_setup_preflight_sweeps_stale \
   test_lanes_setup_preflight_bad_config test_lanes_setup_preflight_timeout \

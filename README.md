@@ -537,7 +537,14 @@ floor. The summary lists the slowest tests; `TEST_SLOWEST` sets how many.
   `TESTS_ONLY` skips the completeness checks; `TEST_SUITES` runs them on the selected
   suites only. Neither is the merge gate.
 - `TEST_SH=dash` runs every suite under dash (the portability check).
-- Two gates on one machine slow each other's exclusive phase; lower `TEST_JOBS`.
+- Full runs on one machine take turns. A full run takes `<git common dir>/heavy-suite.lock`
+  itself; while another full run holds it, the run waits and names the holder (label, pid,
+  start, host). A holder on this host whose pid is gone, or was reused by a process that
+  started after the lock, is taken over; a lock with no owner file, a hand-made one, another
+  host's, or a live holder that cannot be dated is waited on. Never `mkdir` it by
+  hand. A session that still holds a hand-made lock runs `TEST_NO_LOCK=1 sh tests/run_all.sh`.
+  Partial runs (`TEST_SUITES`) and `run_affected.sh` never take it; `TEST_LOCK_LABEL` names
+  the holder.
 
 While you work, `sh tests/run_affected.sh [--base REF] [--list]` runs only the suites
 your change can reach (default base `origin/main`, never fetched). It is a quick check,

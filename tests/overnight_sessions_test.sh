@@ -4,7 +4,7 @@
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$REPO_ROOT/tests/assert.sh"
-mk_tmp overnight_sessions_test; trap '{ kill $DUMMIES; wait; } 2>/dev/null; rm_tmp "$TMP"' EXIT
+mk_tmp overnight_sessions_test; trap '{ for _d in $DUMMIES; do end_dummy "$_d"; done; wait; } 2>/dev/null; rm_tmp "$TMP"' EXIT
 HOME="$TMP/home"; export HOME; mkdir -p "$HOME"
 DUMMIES=""
 . "$REPO_ROOT/studios/game-dev/bin/overnight-runs.sh"
