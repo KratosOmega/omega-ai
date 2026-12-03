@@ -1041,7 +1041,7 @@ test_overnight_lock() {
   assert_eq 1 "$(grep -c . "$RS_ERR")" "live lock: one line"
   assert_eq 0 "$(calls)" "live lock: no session"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY\$" "live lock: the lock still holds the live pid"
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   # A stale lock: the pid is dead. The run proceeds with a warning
   # (one no-progress-free session: it ships).
   scenario "stage execute; ledger shipped https://x/pull/1; stage idle; task -"
@@ -1067,7 +1067,7 @@ test_overnight_reclaim_race() {
   export STUDIO_OVERNIGHT_RACE_HOOK
   run_start
   unset STUDIO_OVERNIGHT_RACE_HOOK
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   assert_eq 2 "$RS_STATUS" "a lock retaken mid-reclaim exits 2"
   assert_contains "$RS_ERR" "lock taken by another start" "the loser says so"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY$" "the other start's lock is not removed"
@@ -1082,7 +1082,7 @@ test_overnight_reclaim_finds_live_lock() {
   export STUDIO_OVERNIGHT_RACE_HOOK
   run_start
   unset STUDIO_OVERNIGHT_RACE_HOOK
-  kill "$DUMMY" 2>/dev/null; wait "$DUMMY" 2>/dev/null
+  end_dummy "$DUMMY"
   assert_eq 2 "$RS_STATUS" "a live lock found mid-reclaim exits 2"
   assert_contains "$RS_ERR" "a run is live: single-plan (z, pid $DUMMY)" "the refusal names the live run and its pid"
   assert_contains "$P/.studio/overnight.lock" "^pid=$DUMMY$" "the live lock is put back unchanged"

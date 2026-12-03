@@ -171,6 +171,8 @@ echo "run_affected: in-progress check only — the merge gate is sh tests/run_al
 SUITES=$(cut -f1 "$WORK/final" | tr '\n' ' ' | sed 's/ $//')
 ALL=$(tr '\n' ' ' < "$WORK/all" | sed 's/ $//')
 rm -rf "$WORK"; trap - EXIT
+# An in-progress check never takes run_all's heavy-suite lock, not even when it selects every suite.
+TEST_NO_LOCK=1; export TEST_NO_LOCK
 if [ "$SUITES" = "$ALL" ]; then
   unset TEST_SUITES   # "all" means all, not an inherited selection
   exec sh tests/run_all.sh

@@ -267,6 +267,63 @@ test_exclusive_scan_ignores_comments_and_top_level() {
     "comment lines and lines after a test's closing brace create no flag; code with a trailing comment still does"
 }
 
+# gen_scan_fixture3 FILE — heredocs inside tests (#64 item 1): a column-0 "}" in a body is text.
+# test_i's <<- body lines carry literal tabs (printf). test_l is the "$(cat <<'EOF'" golden form;
+# test_m and test_n hold a "<<" inside quotes, which opens nothing; test_k's heredoc never ends.
+gen_scan_fixture3() {
+  sed 's/^|//' > "$1" <<'FIX'
+|test_h() {
+|  cat > x <<'EOF'
+|}
+|EOF
+|  kill -TERM "$p"
+|}
+|test_i() {
+|  cat <<-X
+FIX
+  printf '\t}\n\tX\n' >> "$1"
+  sed 's/^|//' >> "$1" <<'FIX'
+|  run --seconds 2
+|}
+|test_j() {
+|  cat <<Y
+|}
+|Y
+|  sleep 0.1
+|}
+|test_l() {
+|  assert_eq "$(cat <<'EOF'
+|}
+|EOF
+|)" "$x" "golden"
+|  kill -TERM "$p"
+|}
+|test_m() {
+|  c='cat > n.md <<EOF\nx\nEOF'
+|  c='cat > n.md <<\"EOF\"\nx'
+|  kill -INT "$p"
+|}
+|test_n() {
+|  awk 'BEGIN { printf "data <<EOF\nn\nEOF\n" }' | cat
+|  echo "a <<EOF b"
+|  x=$((1<<2)); cat <<<"$x"; cat <<<"y"
+|  kill -HUP "$p"
+|}
+|test_k() {
+|  cat <<'NEVER'
+|  kill -INT "$p"
+|}
+FIX
+}
+test_exclusive_scan_heredoc_brace() {
+  gen_scan_fixture3 "$TMP/scan3_test.sh"
+  assert_eq "test_h b|test_i d|test_l b|test_m b|test_n b|test_k (unterminated heredoc NEVER) H" \
+    "$(awk -f "$REPO_ROOT/tests/exclusive_scan.awk" "$TMP/scan3_test.sh" | awk -F'\t' '{ printf "%s%s %s", s, $2, $3; s = "|" }')" \
+    "a column-0 } inside a heredoc does not end the test; <<'X', <<X, <<-X and \"\$(cat <<'X'\" bodies are skipped; a quoted << opens nothing; an unterminated one is loud"
+  assert_eq 0 "$(awk -f "$REPO_ROOT/tests/exclusive_scan.awk" "$(GUARD_DIR)"/*_test.sh | grep -c 'unterminated heredoc')" \
+    "no real suite has an unterminated heredoc"
+}
+
 # ---- static guards (spec R2.5, R5, R7). Each takes the tests dir as its parameter; the tests
 # below pass ${GUARD_TESTS_DIR:-tests}. Every offender is printed as file:line.
 GUARD_DIR() { printf '%s' "${GUARD_TESTS_DIR:-$REPO_ROOT/tests}"; }
@@ -489,8 +546,9 @@ guard_knobs_named() {
     STUDIO_OVERNIGHT_IDLE_SECONDS STUDIO_OVERNIGHT_IDLE_POLL_SECONDS STUDIO_OVERNIGHT_DETACH_WAIT_SECONDS
   _need "overnight-lanes.sh" "$(cat "$_bin/overnight-lanes.sh")" STUDIO_OVERNIGHT_REAP_POLL_SECONDS
   _need "assert.sh header" "$(sed -n '1,30p' "$REPO_ROOT/tests/assert.sh")" TEST_PHASE TEST_SHARD TEST_TIMING_LOG
-  _need "run_all.sh header" "$(sed -n '1,30p' "$REPO_ROOT/tests/run_all.sh")" TEST_JOBS TEST_SUITES TEST_LOG_DIR \
-    TEST_SLOWEST TEST_JOB_TIMEOUT TEST_SH RUN_ALL_SUITES_DIR RUN_ALL_TABLE
+  _need "run_all.sh header" "$(sed -n '1,45p' "$REPO_ROOT/tests/run_all.sh")" TEST_JOBS TEST_SUITES TEST_LOG_DIR \
+    TEST_SLOWEST TEST_JOB_TIMEOUT TEST_SH RUN_ALL_SUITES_DIR RUN_ALL_TABLE \
+    TEST_NO_LOCK TEST_LOCK_LABEL RUN_ALL_LOCK_POLL RUN_ALL_LOCK_NOTE
   _need "overnight_lanes_test.sh" "$(cat "$1/overnight_lanes_test.sh")" LANES_FIXTURE_TEMPLATES
   _need "overnight_test.sh" "$(cat "$1/overnight_test.sh")" OVERNIGHT_FIXTURE_TEMPLATES
 }
@@ -510,6 +568,7 @@ run_tests test_shards_cover_every_test_once test_no_phase_runs_all_in_order \
   test_timing_log_l_row_for_empty_partition test_env_scrub test_own_group_gives_group_and_int \
   test_mk_msleep test_next_second test_harness_private_names_unused \
   test_exclusive_scan_flags_fixture test_exclusive_scan_ignores_comments_and_top_level \
+  test_exclusive_scan_heredoc_brace \
   test_no_unscoped_process_scans test_mktemp_uses_tmpdir_template test_suite_tmp_under_tmpdir \
   test_suites_fail_closed_without_tmpdir test_mk_tmp_rejects_bad_dirs test_rm_tmp_refuses_cwd_and_ancestors \
   test_rm_tmp_cleans_after_cd_into_tmp test_suites_use_mk_tmp_and_rm_tmp \
