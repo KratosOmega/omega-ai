@@ -47,6 +47,7 @@ printf '%s %s\n' "${STUDIO_UNIT_TAG:-unset}" "${STUDIO_RUN_DIR:-unset}" > "$CALL
 printf '%s\n' "${OMEGA_AUTOPILOT:-unset}" > "$CALLS/$n.env"
 printf '%s\n' "${STUDIO_SUITE_EVERY:-unset}" > "$CALLS/$n.suite"
 printf '%s %s %s\n' "${BASH_DEFAULT_TIMEOUT_MS:-unset}" "${BASH_MAX_TIMEOUT_MS:-unset}" "${STUDIO_GATE_MINUTES:-unset}" > "$CALLS/$n.caps"
+printf '%s\n' "${STUDIO_GATE_SECONDS:-unset}" > "$CALLS/$n.gsecs"
 root="$(sh "$STUB_STATE_BIN" root)"
 cp "$root/.studio/overnight.lock" "$CALLS/$n.lock" 2>/dev/null
 [ -f "$CALLS/caffeinate.pid" ] && kill -0 "$(cat "$CALLS/caffeinate.pid")" 2>/dev/null && echo alive > "$CALLS/$n.caf"
@@ -135,6 +136,9 @@ for act in "$@"; do
     "say "*)      sh "$STUB_RUNNER" say - -- "${act#say }" > /dev/null 2>&1 ;;
     # saytask T<n> TEXT: a task-scoped directive (say --task T<n>).
     "saytask "*)  _stk="${act#saytask }"; sh "$STUB_RUNNER" say - --task "${_stk%% *}" -- "${_stk#* }" > /dev/null 2>&1 ;;
+    # sayenv T<n> KEY=VALUE…: an env directive (say --task T<n> --env KEY=VALUE…, no text; #131).
+    "sayenv "*)   _sev="${act#sayenv }"; _sevt="${_sev%% *}"; _seva="$(printf '%s' "${_sev#* }" | sed 's/[^ ][^ ]*/--env &/g')"
+                  set -f; sh "$STUB_RUNNER" say - --task "$_sevt" $_seva > /dev/null 2>&1; set +f ;;
     # sayfile PATH: say --file PATH (the text multi-line, verbatim).
     "sayfile "*)  sh "$STUB_RUNNER" say - --file "${act#sayfile }" > /dev/null 2>&1 ;;
     # said NAME: the said listing into $CALLS/<n>.said.NAME.
@@ -2584,6 +2588,135 @@ test_channel_say_stdin() {
   assert_eq 2 "$V_STATUS" "- with -- text is usage"
   fake_run_end
 }
+# ---- say --env (#131): an env set the runner exports into every unit of the task ----
+test_say_env_writes_set() {
+  fixture sev; ( cd "$P" && sh "$STATE_BIN" set stage execute && sh "$STATE_BIN" set task 8/12 ) >/dev/null 2>&1
+  fake_run overnight-sev-1 single
+  verb say - --task T9 --env STUDIO_GATE_SECONDS=3600
+  assert_eq 0 "$V_STATUS" "say --task T9 --env with no text exits 0"
+  assert_eq 1 "$(cat "$V_OUT")" "it prints the directive's id"
+  assert_eq "task: T9|STUDIO_GATE_SECONDS=3600" "$(tr '\n' '|' < "$FR_DIR/inbox/-/env/1.env" | sed 's/|$//')" "the env set: its task, then KEY=VALUE"
+  M="$FR_DIR/inbox/-/1.msg"
+  assert_contains "$M" "^scope: task$" "the directive is a task message"
+  assert_contains "$M" "^task: T9$" "for T9"
+  assert_eq "[runner] From the next unit of T9 on, retries included, until T9 is done, the runner starts every unit with STUDIO_GATE_SECONDS=3600 in its environment. A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_SECONDS=3600." \
+    "$(body "$M")" "with no text, the runner writes it: from the next unit on, and a unit already running prefixes"
+  assert_eq "" "$(cat "$V_ERR")" "STUDIO_GATE_SECONDS: no note"
+  assert_contains "$FR_DIR/events.jsonl" '"event":"message_queued","story":"-","id":1,"scope":"task","task":"T9"}$' "message_queued, as any task message"
+  verb say - --task --env STUDIO_GATE_MINUTES=90 --env STUDIO_GATE_SECONDS=5400 -- run the R9 boards
+  assert_eq 0 "$V_STATUS" "a bare --task, two --env and text"
+  assert_eq "task: T9|STUDIO_GATE_MINUTES=90|STUDIO_GATE_SECONDS=5400" "$(tr '\n' '|' < "$FR_DIR/inbox/-/env/2.env" | sed 's/|$//')" "both, in order, for the current task"
+  assert_eq "run the R9 boards
+[runner] From the next unit of T9 on, retries included, until T9 is done, the runner starts every unit with STUDIO_GATE_MINUTES=90 STUDIO_GATE_SECONDS=5400 in its environment. A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_MINUTES=90 STUDIO_GATE_SECONDS=5400." \
+    "$(body "$FR_DIR/inbox/-/2.msg")" "the text, then the runner's line"
+  assert_eq "" "$(cat "$V_ERR")" "STUDIO_GATE_MINUTES beside STUDIO_GATE_SECONDS: no note"
+  # #134 review: STUDIO_GATE_MINUTES alone sets the flat cap; a learned cap still applies.
+  verb say - --task T9 --env STUDIO_GATE_MINUTES=90
+  assert_eq 0 "$V_STATUS" "STUDIO_GATE_MINUTES alone still succeeds"
+  assert_eq "studio-overnight: say: STUDIO_GATE_MINUTES sets the flat cap only; a learned cap still applies — use STUDIO_GATE_SECONDS=<n> to override it" \
+    "$(cat "$V_ERR")" "with one stderr note"
+  assert_eq "[runner] From the next unit of T9 on, retries included, until T9 is done, the runner starts every unit with STUDIO_GATE_MINUTES=90 in its environment. A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_MINUTES=90. STUDIO_GATE_MINUTES sets the flat cap only: a learned cap still applies; STUDIO_GATE_SECONDS overrides it." \
+    "$(body "$FR_DIR/inbox/-/3.msg")" "and the runner's line says so"
+  verb said -
+  assert_contains "$V_OUT" '^1  pending (T9)  \[runner\] From the next unit of T9 on' "said lists it as a task directive"
+  assert_eq "1.env 2.env 3.env" "$(ls -A "$FR_DIR/inbox/-/env" | tr '\n' ' ' | sed 's/ $//')" "no temp file left"
+  fake_run_end
+}
+test_say_env_refusals() {
+  fixture ser; ( cd "$P" && sh "$STATE_BIN" set stage execute && sh "$STATE_BIN" set task 8/12 ) >/dev/null 2>&1
+  fake_run overnight-ser-1 single
+  verb say - --task T9 --env PATH=/tmp
+  assert_eq 2 "$V_STATUS" "a key outside the allowlist: exit 2"
+  assert_eq "studio-overnight: say: --env takes STUDIO_GATE_SECONDS=<n> or STUDIO_GATE_MINUTES=<n> (n 1-999999), got PATH=/tmp" "$(cat "$V_ERR")" "one line names the allowlist"
+  for _w in STUDIO_GATE_SECONDS=abc STUDIO_GATE_SECONDS=0 STUDIO_GATE_SECONDS=0360 STUDIO_GATE_SECONDS=1234567 STUDIO_GATE_SECONDS \
+            'STUDIO_GATE_SECONDS=36 0' 'STUDIO_GATE_SECONDS=$(id)' STUDIO_GATE_CAP_FACTOR=4 LD_PRELOAD=x; do
+    verb say - --task T9 --env "$_w"
+    assert_eq 2 "$V_STATUS" "--env $_w: exit 2"
+    assert_eq 1 "$(grep -c . "$V_ERR")" "--env $_w: one stderr line"
+  done
+  verb say - --task T9 --env STUDIO_GATE_SECONDS=3600 --env HOME=/x -- y
+  assert_eq 2 "$V_STATUS" "one bad --env among good ones refuses the whole say"
+  verb say - --env STUDIO_GATE_SECONDS=3600 -- x
+  assert_eq 2 "$V_STATUS" "--env without --task: exit 2"
+  assert_eq "studio-overnight: say: --env needs --task [T<n>]" "$(cat "$V_ERR")" "one line says so"
+  verb say - --unit --env STUDIO_GATE_SECONDS=3600 -- x
+  assert_eq 2 "$V_STATUS" "--env with --unit: exit 2"
+  verb say - --task T9 --env;        assert_eq 2 "$V_STATUS" "--env needs a value"
+  verb said - --env STUDIO_GATE_SECONDS=60; assert_eq 2 "$V_STATUS" "--env belongs to say only"
+  assert_missing "$FR_DIR/inbox/-/1.msg" "no refusal wrote a message"
+  assert_missing "$FR_DIR/inbox/-/env" "nor an env set"
+  fake_run_end
+  verb say - --task T9 --env PATH=/tmp
+  assert_eq 2 "$V_STATUS" "a bad key is refused even with no live run"
+}
+test_say_env_unsay_removes() {
+  fixture seu; ( cd "$P" && sh "$STATE_BIN" set stage execute && sh "$STATE_BIN" set task 8/12 ) >/dev/null 2>&1
+  fake_run overnight-seu-1 single
+  verb say - --task T9 --env STUDIO_GATE_SECONDS=3600
+  mkdir -p "$FR_DIR/inbox/-/delivered/tagx"; mv "$FR_DIR/inbox/-/1.msg" "$FR_DIR/inbox/-/delivered/tagx/"
+  verb unsay - 1
+  assert_eq 0 "$V_STATUS" "unsay of a delivered env directive queues its retire"
+  assert_missing "$FR_DIR/inbox/-/env/1.env" "and drops its env set at once"
+  verb say - --task T9 --env STUDIO_GATE_SECONDS=3600
+  assert_eq 3 "$(cat "$V_OUT")" "the next id passes the retire's"
+  assert_file "$FR_DIR/inbox/-/env/3.env" "a new env set"
+  verb unsay - 3
+  assert_contains "$V_OUT" "removed message 3" "a pending one is removed"
+  assert_missing "$FR_DIR/inbox/-/env/3.env" "with its env set"
+  verb say - --task T9 --env STUDIO_GATE_SECONDS=60
+  assert_eq 3 "$(cat "$V_OUT")" "an env set counts toward the next id like its message"
+  rm -f "$FR_DIR/inbox/-/3.msg"
+  verb say - --task T9 -- plain
+  assert_eq 4 "$(cat "$V_OUT")" "an env set left without its message still holds its id"
+  fake_run_end
+}
+# #131's acceptance: after `say --task T1 --env STUDIO_GATE_SECONDS=3600`, every later unit of T1
+# — the retry included — runs with it, with nothing copied onto a command; T2 does not.
+test_overnight_env_directive_reaches_retry() {
+  fixture edr
+  scenario "stage execute; branch feat; task 0/2; sayenv T1 STUDIO_GATE_SECONDS=3600" \
+           "inbox; record" \
+           "inbox; task 1/2; wtledger T1 complete a..b" \
+           "task 2/2; wtledger T2 complete b..c" \
+           "wtledger final review done" "wtledger shipped https://x/pull/8; stage idle; task -"
+  run_start; R="$(last_run_dir)"
+  assert_eq 0 "$RS_STATUS" "done"
+  assert_eq "T1 T1 T1-retry T2 final-review finish" \
+    "$(sed -n 's/.*"event":"unit_started",.*"label":"\([^"]*\)".*/\1/p' "$R/events.jsonl" | tr '\n' ' ' | sed 's/ $//')" "the units"
+  assert_eq "unset 3600 3600 unset unset unset" \
+    "$(for _i in 1 2 3 4 5 6; do cat "$CALLS/$_i.gsecs"; done | tr '\n' ' ' | sed 's/ $//')" \
+    "STUDIO_GATE_SECONDS reaches T1's later units, the retry included, and not T2's or later"
+  assert_eq "45 45 45 45 45 45" "$(for _i in 1 2 3 4 5 6; do awk '{ print $3 }' "$CALLS/$_i.caps"; done | tr '\n' ' ' | sed 's/ $//')" "the run cap stays the runner's"
+  assert_contains "$RS_ERR" "^studio-overnight: T1-retry · env: STUDIO_GATE_SECONDS=3600 (directive 1)$" "the runner says it applied it"
+  assert_contains "$CALLS/2.inbox" "A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_SECONDS=3600" "the unit is told"
+}
+# #131 option 2: a retry of a task (a later unit of a task an earlier unit of the run was for) with
+# a recorded, unfinished task directive gets its full text at session start (the delivered
+# message's body, not the ledger's shorter line); a retired one and another task's are not
+# shown, and a task's first unit gets none (its directives arrive as messages).
+test_overnight_task_directive_reshown() {
+  fixture tdr
+  scenario "stage execute; branch feat; task 0/2; saytask T1 cap the boards, every R9 board runs as STUDIO_GATE_SECONDS=3600 studio-gate godot; saytask T1 drop me; saytask T2 later; saytask T1 retire me soon" \
+           "inbox; wtledger Directive 1 T1: cap the boards; wtledger Directive 2 T1: drop me; wtledger Directive 2 retired; wtledger Directive 3 T2: later; wtledger Directive 4 T1: retire me soon; wtledger Directive 5 T2: as Directive 7 T1: said, not a directive line; wtledger Directive 7 T1: from an older run; unsay 4" \
+           "inbox; record; task 1/2; wtledger T1 complete a..b" \
+           "inbox; task 2/2; wtledger T2 complete b..c" \
+           "wtledger final review done" "wtledger shipped https://x/pull/9; stage idle; task -"
+  run_start; R="$(last_run_dir)"
+  assert_eq 0 "$RS_STATUS" "done"
+  assert_not_contains "$CALLS/2.inbox" "Operator directives in force" "nothing recorded yet: no re-show"
+  assert_contains "$CALLS/3.inbox" "^RUNNER NOTE (previous attempt of T1)$" "the retry's session start has a runner note"
+  assert_eq 1 "$(grep -c '^Operator directives in force for T1' "$CALLS/3.inbox")" "one re-show"
+  assert_contains "$CALLS/3.inbox" "^\[1\] cap the boards, every R9 board runs as STUDIO_GATE_SECONDS=3600 studio-gate godot$" "directive 1's full text, from its message"
+  assert_contains "$CALLS/3.inbox" "^\[7\] from an older run$" "a directive with no message here: its ledger text"
+  assert_not_contains "$CALLS/3.inbox" "drop me" "a retired directive is not shown"
+  assert_not_contains "$CALLS/3.inbox" '^\[4\] retire me soon' "nor one whose retire is queued but not yet recorded (#134 review)"
+  assert_contains "$CALLS/3.inbox" '^\[retire 4\]$' "the retire itself is delivered"
+  assert_not_contains "$CALLS/3.inbox" "not a directive line" "directive 7's ledger text is its own line's, not a line that quotes it (#134 review)"
+  assert_not_contains "$CALLS/3.inbox" '^\[3\] later' "nor another task's"
+  assert_not_contains "$CALLS/4.inbox" "Operator directives in force" "T2's first unit: no re-show (and T1's is done)"
+  assert_not_contains "$R/events.jsonl" '"event":"message_requeued"' "every directive was recorded"
+}
+
 # requeue_check: a task directive is recorded as `Directive <id> T<n>:`; one
 # whose task completed in the unit is retired, not requeued; an open one is.
 test_requeue_task_directive_recorded() {
@@ -4308,6 +4441,8 @@ run_tests test_overnight_setup_preflight_single test_help_final_base_and_direct_
   test_single_plan_from_story_worktree test_single_plan_in_place_keeps_main_pointer \
   test_channel_say_task_scope_retires test_channel_say_task_bare_resolves_current test_channel_say_task_refusals \
   test_channel_say_file_verbatim test_channel_say_stdin test_requeue_task_directive_recorded \
+  test_say_env_writes_set test_say_env_refusals test_say_env_unsay_removes test_overnight_env_directive_reaches_retry \
+  test_overnight_task_directive_reshown \
   test_requeue_note_never_requeued test_requeue_multiline_left_one_line test_queue_note_writes_runner_note test_requeue_stale_task_not_delivered \
   test_channel_ledger_follows_story test_status_reads_persisted_spec \
   test_single_plan_follows_adopted_legacy_story test_single_plan_legacybranch_in_unit_follows \

@@ -400,6 +400,14 @@ stories as parallel lanes of dependency chains:
   message (`--unit` for this unit only; `--task [T<n>]` until that task
   completes; `--file <path>` or `-` for a long or multi-line text, delivered
   verbatim; `said`, `unsay <story> <id>`), and
+  `say <story> --task [T<n>] --env STUDIO_GATE_SECONDS=<n>` (text optional;
+  `unsay` drops it) has the runner export it into every unit of that task it
+  starts from then on, retries included, until the task is done, so those
+  units need no prefix; a unit already running when it arrives prefixes its
+  gated commands (#131). `STUDIO_GATE_SECONDS` replaces the cap, learned or
+  not; `STUDIO_GATE_MINUTES`, the only other key, sets only the flat cap, so a
+  command's learned cap still applies (say prints a note). A retry of a task
+  is shown its recorded task directives again, in full, in a runner note. And
   `hold`, `resume` and `stop <story>` steer one story (`-` in a single-plan
   run; `--run <run>` names the run from anywhere). A message reaches the
   story's session at its start or its next tool call, or the next tool call

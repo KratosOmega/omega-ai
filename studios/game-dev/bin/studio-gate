@@ -11,7 +11,9 @@
 #   STUDIO_GATE_POLL_SECONDS (1, 0.5, 0.2 or 0.1; default 1) — the lock
 #     wait's poll; the waiting message stays every 60 s.
 #   STUDIO_GATE_SECONDS (default: STUDIO_GATE_MINUTES x 60) — the run cap in
-#     seconds; it applies only while STUDIO_GATE_MINUTES caps the run.
+#     seconds; it applies only while STUDIO_GATE_MINUTES caps the run. Also the
+#     operator's override: `studio-overnight say … --task T<n> --env
+#     STUDIO_GATE_SECONDS=<n>` has the runner export it into T<n>'s units (#131).
 #   STUDIO_GATE_SHORT_SECONDS (default 300) — the short slot's cap in seconds
 #     (a non-digit value reads as 300).
 #   STUDIO_GATE_LEARNED_FLOOR_SECONDS (default 900) — the learned cap's floor in
