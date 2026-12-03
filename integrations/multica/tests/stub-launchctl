@@ -92,7 +92,7 @@ def main(argv):
         env = dict(pl.get("EnvironmentVariables", {}))
         env.update({k: v for k, v in os.environ.items() if k.startswith(("OMEGA_MULTICA_", "STUB_"))})
         try:
-            subprocess.run(pl["ProgramArguments"][:-1] + ["selftest"], env=env, timeout=20,
+            subprocess.run(pl["ProgramArguments"][:-1] + ["selftest"], env=env, timeout=120,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             pass
