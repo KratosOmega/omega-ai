@@ -266,19 +266,44 @@ test_gate_cmd_key_normalises() {
   _o="$(key /Users/x/proj-lane20 Godot --headless --path /Users/x/proj-lane2 --fixed-fps 60 --script res://t/g3/r9_sort_lift.gd -- repel_r2)"
   [ "$_o" != "$_a" ]; assert_eq 0 $? "a worktree path is replaced only whole (proj-lane20 is not proj-lane2)"
   assert_eq "$(key "$W" sh -c "godot -s a.gd > /tmp/gate.12345.log 2>&1")" "$(key "$W" sh -c "godot -s a.gd > /tmp/gate.67890.log 2>&1")" \
-    "a /tmp path inside a sh -c string is one temp path"
+    "a /tmp file inside a sh -c string is one file (its pid is a run of digits)"
   assert_eq "$(key "$W" run --out /private/var/folders/ab/xyz/T/tmp.AbCd/out.json)" "$(key "$W" run --out /var/folders/zz/qq/T/tmp.Q1w2/out.json)" \
-    "a /var/folders path (with or without /private) is one temp path"
+    "a /var/folders file (with or without /private) is one file whatever its directory"
   assert_eq "$( TMPDIR=/scratch/me/; export TMPDIR; key "$W" run --out /scratch/me/a1/x.json )" \
-    "$( TMPDIR=/scratch/me/; export TMPDIR; key "$W" run --out /scratch/me/b2/y.json )" "a path under \$TMPDIR is one temp path"
+    "$( TMPDIR=/scratch/me/; export TMPDIR; key "$W" run --out /scratch/me/b2/x.json )" "a file under \$TMPDIR is one file whatever its directory"
   _o="$(key "$W" run --out build/tmp/x.json)"
   [ "$_o" != "$(key "$W" run --out build/tmp/y.json)" ]; assert_eq 0 $? "a relative path that holds /tmp/ is not a temp path"
-  assert_eq "$(key "$W" run --log out.12345.txt --since 1764633600)" "$(key "$W" run --log out.99999.txt --since 1764644400)" \
-    "runs of 4 or more digits (a pid, an epoch) are one"
+  assert_eq "$(key "$W" run --log out.12345.txt)" "$(key "$W" run --log out.99999.txt)" \
+    "4 or more digits inside a name (a pid, an epoch) are one"
   assert_eq "$(key "$W" sh /Users/x/.claude/plugins/cache/omega/game-dev/1.2.3/bin/studio-dispatch test)" \
     "$(key "$W" sh /opt/other/bin/studio-dispatch test)" "an absolute path word is its basename (a reinstall keeps the key)"
   assert_eq "$(key "$W" ./tools/m5_lift.sh order)" "$(key "$W" m5_lift.sh order)" "the first word is its basename"
   assert_eq "" "$(key "$W")" "no command: no key"
+}
+# #133 review: a collision (two commands, one key) is the #130 bug itself, a split (one command,
+# two keys) only falls back to the flat cap. So a temp path keeps its file name, a word that is a
+# number keeps it, and the worktree root ends at any shell separator.
+test_gate_cmd_key_no_collisions() {
+  W=/wt/proj
+  _a="$(key "$W" godot --headless --script /tmp/probe_a.gd)"
+  [ "$_a" != "$(key "$W" godot --headless --script /tmp/board_long.gd)" ]; assert_eq 0 $? "two temp scripts are two commands"
+  assert_eq "$_a" "$(key "$W" godot --headless --script /private/tmp/claude-501/x/scratchpad/probe_a.gd)" "one temp script in any temp dir is one command"
+  _a="$(key "$W" /tmp/x.sh go)"
+  [ "$_a" != "$(key "$W" /tmp/y.sh go)" ]; assert_eq 0 $? "two temp scripts as the first word are two commands"
+  assert_eq "$_a" "$(key "$W" /private/tmp/other/x.sh go)" "one temp script as the first word, from another temp dir, is one"
+  assert_eq "$(key "$W" sh -c "x > /tmp/a1/out.log; y")" "$(key "$W" sh -c "x > /tmp/b2/out.log; y")" "a temp path ends at ;"
+  _a="$(key "$W" godot --quit-after 3000 -s a.gd)"
+  [ "$_a" != "$(key "$W" godot --quit-after 300000 -s a.gd)" ]; assert_eq 0 $? "a word that is a number keeps it (3000 is not 300000)"
+  _a="$(key "$W" godot --quit-after=3000 -s a.gd)"
+  [ "$_a" != "$(key "$W" godot --quit-after=300000 -s a.gd)" ]; assert_eq 0 $? "so does a number after ="
+  _a="$(key "$W" sh -c "godot --quit-after 3000 -s a.gd")"
+  [ "$_a" != "$(key "$W" sh -c "godot --quit-after 300000 -s a.gd")" ]; assert_eq 0 $? "and a number word inside a sh -c string"
+  assert_eq "$(key "$W" sh -c "cd /wt/proj; godot -s a.gd")" "$(key "$W" sh -c "cd .; godot -s a.gd")" "the worktree root ends at ;"
+  assert_eq "$(key "$W" env PATH=/wt/proj:/usr/bin x)" "$(key "$W" env PATH=.:/usr/bin x)" "and at :"
+  assert_eq "$(key "$W" sh -c "(cd /wt/proj) && x")" "$(key "$W" sh -c "(cd .) && x")" "and at )"
+  assert_eq "$(key "$W" sh -c "cd /wt/proj&& x|y")" "$(key "$W" sh -c "cd .&& x|y")" "and at &"
+  assert_eq "$(key "$W" sh -c "cd /wt/proj|x")" "$(key "$W" sh -c "cd .|x")" "and at |"
+  assert_eq "$(key "$W" run a,/wt/proj,b)" "$(key "$W" run a,.,b)" "and at ,"
 }
 test_gate_key_verb() {
   gate_proj kv
@@ -331,5 +356,5 @@ run_tests test_gt_rows_rejects_wrong_rc test_gate_times_row_shape test_gate_time
   test_gate_times_concurrent_no_loss test_gate_times_mutex_fallback \
   test_gate_times_holds_filters_and_orders test_learned_cap_needs_five_rows test_learned_cap_median_and_clamp \
   test_learned_cap_skips_bad_rows test_learned_cap_factor_zero test_gate_median \
-  test_gate_times_retention_per_key test_gate_cmd_key_normalises test_gate_key_verb test_gate_times_keyed_holds \
+  test_gate_times_retention_per_key test_gate_cmd_key_normalises test_gate_cmd_key_no_collisions test_gate_key_verb test_gate_times_keyed_holds \
   test_learned_cap_per_command
