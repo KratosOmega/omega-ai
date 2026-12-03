@@ -2618,7 +2618,7 @@ test_say_env_writes_set() {
   assert_eq "[runner] From the next unit of T9 on, retries included, until T9 is done, the runner starts every unit with STUDIO_GATE_MINUTES=90 in its environment. A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_MINUTES=90. STUDIO_GATE_MINUTES sets the flat cap only: a learned cap still applies; STUDIO_GATE_SECONDS overrides it." \
     "$(body "$FR_DIR/inbox/-/3.msg")" "and the runner's line says so"
   verb said -
-  assert_contains "$V_OUT" '^1  pending (T9)  \[runner\] Every unit of T9' "said lists it as a task directive"
+  assert_contains "$V_OUT" '^1  pending (T9)  \[runner\] From the next unit of T9 on' "said lists it as a task directive"
   assert_eq "1.env 2.env 3.env" "$(ls -A "$FR_DIR/inbox/-/env" | tr '\n' ' ' | sed 's/ $//')" "no temp file left"
   fake_run_end
 }
