@@ -13,7 +13,8 @@ from . import multica_cli as mc
 from . import notice, state, studio
 
 STATUS = {"queued": "todo", "waiting": "todo", "running": "in_progress", "repair": "in_progress",
-          "gate-repair": "in_progress", "sync-repair": "in_progress", "landing": "in_progress", "held": "blocked",
+          "gate-repair": "in_progress", "sync-repair": "in_progress", "debug-repair": "in_progress",
+          "landing": "in_progress", "held": "blocked",
           "landed": "done", "stopped": "cancelled", "skipped": "cancelled"}
 TERMINAL_STATUS = ("done", "cancelled")
 TERMINAL_CATEGORIES = ("done", "cancelled", "closed")          # R14: with TERMINAL_STATUS, what counts as closed

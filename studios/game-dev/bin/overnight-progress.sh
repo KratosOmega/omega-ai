@@ -9,7 +9,7 @@ unset LC_ALL; LC_COLLATE=C
 #
 # Units. A story's planned units are the units it has done plus the ones it
 # still owes: the tasks left (its `task k/N`), 1 final review and 1 finish, and
-# 1 more for a repair or gate-repair unit that is running, so the bar may step
+# 1 more for a repair, gate-repair or debug-repair unit that is running, so the bar may step
 # back a little when one starts. A unit is done when its units.tsv row has
 # outcome `progress` or `done`. A story that landed, stopped or was skipped is
 # fully done; the run's final step is 1 more unit (final/units.tsv).
