@@ -63,7 +63,7 @@ test_setup_runs_under_lock_and_logs() {
   assert_eq 1 "$(ls "$P"/.studio/reports/setup-*.log | wc -l | tr -d ' ')" "one setup log"
   assert_contains "$P/.studio/reports/.gitignore" '^\*$' "reports are git-ignored"
   assert_eq 1 "$(gt_rows "$P/.studio/gate.times" setup 0)" "gate.times has the setup line"
-  assert_contains "$P/.studio/gate.times" '^[0-9][0-9]* setup [0-9][0-9]* 0 [0-9][0-9]* [a-z][a-z:-]* [a-z][a-z]* [^ ][^ ]*$' "the row has all 8 fields"
+  assert_contains "$P/.studio/gate.times" '^[0-9][0-9]* setup [0-9][0-9]* 0 [0-9][0-9]* [a-z][a-z:-]* [a-z][a-z]* [^ ][^ ]* k[0-9][0-9]*$' "the row has all 9 fields (the 9th the command's key)"
 }
 test_setup_marker_skip_and_rerun() {
   proj mk '{ "worktree_setup": "echo ran >> ran.txt" }'
@@ -123,7 +123,7 @@ test_setup_gate_green_and_red() {
   assert_eq 0 "$SU_STATUS" "green gate_command exits 0"
   assert_contains "$TMP/su.out" '^gate_command: green — log \.studio/reports/gate-[0-9-]*\.log$' "names the log"
   assert_eq 1 "$(gt_rows "$P/.studio/gate.times" gate 0)" "runs as who=gate"
-  assert_contains "$P/.studio/gate.times" '^[0-9][0-9]* gate [0-9][0-9]* 0 [0-9][0-9]* [a-z][a-z:-]* [a-z][a-z]* [^ ][^ ]*$' "the row has all 8 fields"
+  assert_contains "$P/.studio/gate.times" '^[0-9][0-9]* gate [0-9][0-9]* 0 [0-9][0-9]* [a-z][a-z:-]* [a-z][a-z]* [^ ][^ ]* k[0-9][0-9]*$' "the row has all 9 fields (the 9th the command's key)"
   proj gr '{ "gate_command": "echo FAIL one; exit 3" }'
   setup "$P" gate
   assert_eq 3 "$SU_STATUS" "red exits with the command's status"
