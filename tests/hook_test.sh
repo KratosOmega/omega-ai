@@ -737,11 +737,18 @@ test_inbox_relay_and_claim_one_block() {
 }
 # Review Focus 1 and 5: a marker is shown once; another unit's markers are not shown.
 test_inbox_relay_once_and_own_tag() {
-  ib_fresh single; put_msg "$IS" 1 story "use the bus"
-  inbox_run none "$PTU_SUB"
-  inbox_run none "$PTU" "$TMP/ib1.out" & _p1=$!
-  inbox_run none "$PTU" "$TMP/ib2.out"; wait "$_p1"
-  assert_eq 1 "$(cat "$TMP/ib1.out" "$TMP/ib2.out" | grep -c 'already delivered to a subagent')" "two racing main calls: shown once"
+  # Twenty rounds: the race is rare, so one round can pass by luck (a plain rm let both win).
+  _rr=0; _rbad=""
+  while [ "$_rr" -lt 20 ]; do
+    _rr=$((_rr + 1)); ib_fresh single; put_msg "$IS" 1 story "use the bus"
+    inbox_run none "$PTU_SUB"
+    inbox_run none "$PTU" "$TMP/ib1.out" & _p1=$!
+    inbox_run none "$PTU" "$TMP/ib2.out" & _p2=$!
+    wait "$_p1"; wait "$_p2"
+    _rn="$(cat "$TMP/ib1.out" "$TMP/ib2.out" | grep -c 'already delivered to a subagent')"
+    [ "$_rn" = 1 ] || _rbad="$_rbad round $_rr: $_rn;"
+  done
+  assert_eq "" "$_rbad" "two racing main calls: shown once, in every one of 20 rounds"
   ib_fresh single; put_msg "$IS" 1 story "use the bus"
   TG=tagB inbox_run none "$PTU_SUB"
   inbox_run none "$PTU"

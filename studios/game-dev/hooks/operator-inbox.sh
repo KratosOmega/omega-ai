@@ -16,7 +16,7 @@
 # claims a runner note, and its block says to apply the message, not record
 # it. Each message it claims leaves a relay marker
 # inbox/<story>/relay/<unit tag>/<id>.msg (the agent id): the main session's
-# next claim takes each marker once (rm; a lost race skips it) and shows
+# next claim takes each marker once (mv; a lost race skips it) and shows
 # those messages as already delivered to a subagent, with the usual record
 # instructions. message_delivered is logged once per message, at the claim.
 # compact: re-show what this unit tag already claimed, claiming nothing.
@@ -183,8 +183,10 @@ if [ "$MODE" = claim ]; then
   if [ "$AGENT" = 0 ]; then
     # Messages a subagent of this unit claimed: shown here once (#116).
     for m in $(list "$RL"); do
-      _who="$(cat "$RL/$m" 2>/dev/null)"
-      rm "$RL/$m" 2>/dev/null || continue   # another hook showed it first
+      # Take the marker by mv to a name of this hook alone, as messages are claimed:
+      # a rename has one winner; two racing plain rm calls could both report success.
+      mv "$RL/$m" "$RL/.taken.$$.$m" 2>/dev/null || continue   # another hook showed it first
+      _who="$(cat "$RL/.taken.$$.$m" 2>/dev/null)"; rm -f "$RL/.taken.$$.$m"
       [ -f "$DL/$m" ] || continue           # requeued since: it is pending again
       RELAY="$RELAY $m"
       case " $RWHO " in *" ${_who:-x} "*) ;; *) RWHO="${RWHO:+$RWHO }${_who:-x}" ;; esac
