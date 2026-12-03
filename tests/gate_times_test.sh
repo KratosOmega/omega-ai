@@ -293,9 +293,10 @@ lkey_rows() {
   _lk_f="$1"; _lk_w="$2"; _lk_k="$3"; shift 3
   for _lk_s in "$@"; do printf '1000 %s %s 0 0 main exclusive - %s\n' "$_lk_w" "$_lk_s" "$_lk_k" >> "$_lk_f"; done
 }
-kholds() { sh -c '. "$1/gate-times.sh"; gate_times_holds "$2" "$3" "$4"' sh "$BIN" "$1" "$2" "$3"; }
-kcap() { sh -c '. "$1/gate-times.sh"; gate_learned_cap "$2" "$3" "$4" "$5" "$6"' sh "$BIN" "$1" "$2" "$3" "$4" "$5"; }
-kmedian() { sh -c '. "$1/gate-times.sh"; gate_median "$2" "$3" "$4"' sh "$BIN" "$1" "$2" "$3"; }
+# kholds / kcap / kmedian ARGS… — the reader with exactly ARGS (a missing KEY is no key; an empty one is a key).
+kholds() { sh -c '. "$1/gate-times.sh"; shift; gate_times_holds "$@"' sh "$BIN" "$@"; }
+kcap() { sh -c '. "$1/gate-times.sh"; shift; gate_learned_cap "$@"' sh "$BIN" "$@"; }
+kmedian() { sh -c '. "$1/gate-times.sh"; shift; gate_median "$@"' sh "$BIN" "$@"; }
 test_gate_times_keyed_holds() {
   F="$TMP/kh.times"; : > "$F"
   lcap_rows "$F" godot main 0 5 6
