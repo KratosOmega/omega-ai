@@ -2599,18 +2599,27 @@ test_say_env_writes_set() {
   M="$FR_DIR/inbox/-/1.msg"
   assert_contains "$M" "^scope: task$" "the directive is a task message"
   assert_contains "$M" "^task: T9$" "for T9"
-  assert_eq "[runner] Every unit of T9, retries included, runs with STUDIO_GATE_SECONDS=3600 in its environment until T9 is done; no command prefix is needed." \
-    "$(body "$M")" "with no text, the runner writes it"
+  assert_eq "[runner] From the next unit of T9 on, retries included, until T9 is done, the runner starts every unit with STUDIO_GATE_SECONDS=3600 in its environment. A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_SECONDS=3600." \
+    "$(body "$M")" "with no text, the runner writes it: from the next unit on, and a unit already running prefixes"
+  assert_eq "" "$(cat "$V_ERR")" "STUDIO_GATE_SECONDS: no note"
   assert_contains "$FR_DIR/events.jsonl" '"event":"message_queued","story":"-","id":1,"scope":"task","task":"T9"}$' "message_queued, as any task message"
   verb say - --task --env STUDIO_GATE_MINUTES=90 --env STUDIO_GATE_SECONDS=5400 -- run the R9 boards
   assert_eq 0 "$V_STATUS" "a bare --task, two --env and text"
   assert_eq "task: T9|STUDIO_GATE_MINUTES=90|STUDIO_GATE_SECONDS=5400" "$(tr '\n' '|' < "$FR_DIR/inbox/-/env/2.env" | sed 's/|$//')" "both, in order, for the current task"
   assert_eq "run the R9 boards
-[runner] Every unit of T9, retries included, runs with STUDIO_GATE_MINUTES=90 STUDIO_GATE_SECONDS=5400 in its environment until T9 is done; no command prefix is needed." \
+[runner] From the next unit of T9 on, retries included, until T9 is done, the runner starts every unit with STUDIO_GATE_MINUTES=90 STUDIO_GATE_SECONDS=5400 in its environment. A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_MINUTES=90 STUDIO_GATE_SECONDS=5400." \
     "$(body "$FR_DIR/inbox/-/2.msg")" "the text, then the runner's line"
+  assert_eq "" "$(cat "$V_ERR")" "STUDIO_GATE_MINUTES beside STUDIO_GATE_SECONDS: no note"
+  # #134 review: STUDIO_GATE_MINUTES alone sets the flat cap; a learned cap still applies.
+  verb say - --task T9 --env STUDIO_GATE_MINUTES=90
+  assert_eq 0 "$V_STATUS" "STUDIO_GATE_MINUTES alone still succeeds"
+  assert_eq "studio-overnight: say: STUDIO_GATE_MINUTES sets the flat cap only; a learned cap still applies — use STUDIO_GATE_SECONDS=<n> to override it" \
+    "$(cat "$V_ERR")" "with one stderr note"
+  assert_eq "[runner] From the next unit of T9 on, retries included, until T9 is done, the runner starts every unit with STUDIO_GATE_MINUTES=90 in its environment. A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_MINUTES=90. STUDIO_GATE_MINUTES sets the flat cap only: a learned cap still applies; STUDIO_GATE_SECONDS overrides it." \
+    "$(body "$FR_DIR/inbox/-/3.msg")" "and the runner's line says so"
   verb said -
   assert_contains "$V_OUT" '^1  pending (T9)  \[runner\] Every unit of T9' "said lists it as a task directive"
-  assert_eq "1.env 2.env" "$(ls -A "$FR_DIR/inbox/-/env" | tr '\n' ' ' | sed 's/ $//')" "no temp file left"
+  assert_eq "1.env 2.env 3.env" "$(ls -A "$FR_DIR/inbox/-/env" | tr '\n' ' ' | sed 's/ $//')" "no temp file left"
   fake_run_end
 }
 test_say_env_refusals() {
@@ -2679,7 +2688,7 @@ test_overnight_env_directive_reaches_retry() {
     "STUDIO_GATE_SECONDS reaches T1's later units, the retry included, and not T2's or later"
   assert_eq "45 45 45 45 45 45" "$(for _i in 1 2 3 4 5 6; do awk '{ print $3 }' "$CALLS/$_i.caps"; done | tr '\n' ' ' | sed 's/ $//')" "the run cap stays the runner's"
   assert_contains "$RS_ERR" "^studio-overnight: T1-retry · env: STUDIO_GATE_SECONDS=3600 (directive 1)$" "the runner says it applied it"
-  assert_contains "$CALLS/2.inbox" "STUDIO_GATE_SECONDS=3600 in its environment until T1 is done" "the unit is told"
+  assert_contains "$CALLS/2.inbox" "A unit already running when this arrives prefixes its gated commands with STUDIO_GATE_SECONDS=3600" "the unit is told"
 }
 # #131 option 2: a retry of a task (a later unit of a task an earlier unit of the run was for) with
 # a recorded, unfinished task directive gets its full text at session start (the delivered
@@ -2687,9 +2696,9 @@ test_overnight_env_directive_reaches_retry() {
 # shown, and a task's first unit gets none (its directives arrive as messages).
 test_overnight_task_directive_reshown() {
   fixture tdr
-  scenario "stage execute; branch feat; task 0/2; saytask T1 cap the boards, every R9 board runs as STUDIO_GATE_SECONDS=3600 studio-gate godot; saytask T1 drop me; saytask T2 later" \
-           "inbox; wtledger Directive 1 T1: cap the boards; wtledger Directive 2 T1: drop me; wtledger Directive 2 retired; wtledger Directive 3 T2: later; wtledger Directive 7 T1: from an older run" \
-           "inbox; task 1/2; wtledger T1 complete a..b" \
+  scenario "stage execute; branch feat; task 0/2; saytask T1 cap the boards, every R9 board runs as STUDIO_GATE_SECONDS=3600 studio-gate godot; saytask T1 drop me; saytask T2 later; saytask T1 retire me soon" \
+           "inbox; wtledger Directive 1 T1: cap the boards; wtledger Directive 2 T1: drop me; wtledger Directive 2 retired; wtledger Directive 3 T2: later; wtledger Directive 4 T1: retire me soon; wtledger Directive 5 T2: as Directive 7 T1: said, not a directive line; wtledger Directive 7 T1: from an older run; unsay 4" \
+           "inbox; record; task 1/2; wtledger T1 complete a..b" \
            "inbox; task 2/2; wtledger T2 complete b..c" \
            "wtledger final review done" "wtledger shipped https://x/pull/9; stage idle; task -"
   run_start; R="$(last_run_dir)"
@@ -2700,6 +2709,9 @@ test_overnight_task_directive_reshown() {
   assert_contains "$CALLS/3.inbox" "^\[1\] cap the boards, every R9 board runs as STUDIO_GATE_SECONDS=3600 studio-gate godot$" "directive 1's full text, from its message"
   assert_contains "$CALLS/3.inbox" "^\[7\] from an older run$" "a directive with no message here: its ledger text"
   assert_not_contains "$CALLS/3.inbox" "drop me" "a retired directive is not shown"
+  assert_not_contains "$CALLS/3.inbox" '^\[4\] retire me soon' "nor one whose retire is queued but not yet recorded (#134 review)"
+  assert_contains "$CALLS/3.inbox" '^\[retire 4\]$' "the retire itself is delivered"
+  assert_not_contains "$CALLS/3.inbox" "not a directive line" "directive 7's ledger text is its own line's, not a line that quotes it (#134 review)"
   assert_not_contains "$CALLS/3.inbox" '^\[3\] later' "nor another task's"
   assert_not_contains "$CALLS/4.inbox" "Operator directives in force" "T2's first unit: no re-show (and T1's is done)"
   assert_not_contains "$R/events.jsonl" '"event":"message_requeued"' "every directive was recorded"
