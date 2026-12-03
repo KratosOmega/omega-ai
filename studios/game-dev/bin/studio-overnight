@@ -497,7 +497,8 @@ Config: .studio/config.json "overnight" (defaults, ranges):
                                     whose median x 1.2 is past the gate cap stops before it
                                     starts (exit 124)
   retries              1     0-3      retries of an unchanged unit (an uncapped one: ended
-                                    before its wrap-up time without finishing its task)
+                                    before its wrap-up time without finishing its task, with
+                                    no pushed commit of its own and no new checkpoint)
   task_timeouts        2     1-5      capped units of one task (killed at the session cap, or
                                     ended past its wrap-up time without finishing the task)
                                     before the story holds with the task's checkpoint
@@ -505,6 +506,15 @@ Config: .studio/config.json "overnight" (defaults, ranges):
                                     units) — checkpoint: …\`); after a resume the next
                                     capped unit holds again. A capped unit that pushed
                                     commits of its own (one is enough) is \`partial\` progress
+  max_units_per_task   6     1-20     units of one task, whatever their outcome (retries,
+                                    capped, partial), before the story holds with its
+                                    checkpoint (\`no finish on T<n> after <k> units —
+                                    checkpoint: …\`); after a resume the next unit holds
+                                    again. An uncapped task or final-review unit is
+                                    \`partial\` when it pushed commits of its own or wrote a
+                                    checkpoint that differs from the one it started with; a
+                                    stalled or orphaned unit never is, capped or not; the
+                                    next unit's runner note leads with that checkpoint
   gate_cap_factor      4     0-10     a gate run is stopped at this factor x the median of the last 50
                                     main-lane passes of the same command in .studio/gate.times
                                     (STUDIO_GATE_CAP_FACTOR; at least 15 min, never past the cap
@@ -826,6 +836,7 @@ preflight() {
   runner_behind_warn
   cfg retries 1 0 3 int
   cfg task_timeouts 2 1 5 int
+  cfg max_units_per_task 6 1 20 int
   cfg gate_repairs 2 0 3 int
   cfg gate_cap_factor 4 0 10 int auto
   # node_workers is a top-level key read by studio-vitest through gate-class.sh:
@@ -1445,7 +1456,9 @@ isolated() { [ "${FEATURE_DIR:-$START_DIR}" != "$START_DIR" ]; }
 # never with holds off; `held by operator` always; a `stop:` only when it is
 # the feature-only Stop take_new_stop saw, or origin_check's (#91); the rest
 # only after isolation. `timed out on …` is the task_timeouts bound's ending
-# (spec §4), checkpoint included: a resume buys one more capped unit.
+# (spec §4), checkpoint included: a resume buys one more capped unit; `no
+# finish on …` is max_units_per_task's (#114): a resume buys one more
+# partial unit.
 holdable() {
   [ "$HOLD_ON" = 1 ] || return 1
   ! stop_requested || return 1
@@ -1456,7 +1469,7 @@ holdable() {
     "held by operator") return 0 ;;
     "stop: push not on origin — "*) isolated; return $? ;;
     "stop: "*) [ "$_h_e" = "${STOP_ENDING:-}" ] && [ "${STOP_SRC:-}" = feature ] && isolated; return $? ;;
-    "no progress on "*|"timed out on "*|"directive "*" not recorded"|"gate red after "*|"gate repair made no progress"|"gate repair made no progress ("*|"gate repair timed out"*|"stalled on "*|"gate repair stalled"*)
+    "no progress on "*|"timed out on "*|"no finish on "*|"directive "*" not recorded"|"gate red after "*|"gate repair made no progress"|"gate repair made no progress ("*|"gate repair timed out"*|"stalled on "*|"gate repair stalled"*)
       isolated; return $? ;;
   esac
   return 1
@@ -1529,13 +1542,14 @@ hhmm_local() {
   fi
 }
 # hold_hint WHY ID — what the operator can do for story ID held for WHY:
-# `say / resume / stop ID`; for a task the bound held (`timed out on T<n> (`,
-# spec §4), `say ID --task T<n> -- '<done/left/next>' · resume ID`.
+# `say / resume / stop ID`; for a task a bound held (`timed out on T<n> (`,
+# spec §4; `no finish on T<n> after `, #114), `say ID --task T<n> --
+# '<done/left/next>' · resume ID`.
 hold_hint() {
   # The deny lead (#113) never hides the ending under it.
   _hi_e="$1"; case "$_hi_e" in "stop: permission denied — "*"; ending: "*) _hi_e="${_hi_e#*; ending: }" ;; esac
   case "$_hi_e" in
-    "timed out on T"[0-9]*" ("*) _hi_t="${_hi_e#timed out on }"
+    "timed out on T"[0-9]*" ("*|"no finish on T"[0-9]*" after "*) _hi_t="${_hi_e#timed out on }"; _hi_t="${_hi_t#no finish on }"
       printf "say %s --task %s -- '<done/left/next>' · resume %s\n" "$2" "${_hi_t%% *}" "$2" ;;
     *) printf 'say / resume / stop %s\n' "$2" ;;
   esac
@@ -2146,11 +2160,14 @@ unit_pushed() {
 }
 # ckpt_awk OUT LABEL — checkpoint.awk (shared with studio-brief) over the
 # ledger lines on stdin: OUT text (the newest `<LABEL> checkpoint:` text after
-# the label's start, escapes undone, on one line, cut to 600 bytes) or count.
+# the label's start, escapes undone, on one line, cut to 600 bytes), full (the
+# same, never cut) or count.
 ckpt_awk() { LC_ALL=C awk -v out="$1" -v lb="$2" -f "$SELF_DIR/checkpoint.awk"; }
 # checkpoint_of LABEL — the feature ledger's newest LABEL checkpoint text;
 # empty when none.
 checkpoint_of() { ledger_of "$FEATURE_DIR" | ckpt_awk text "$1"; }
+# ckpt_full LABEL — checkpoint_of's text, never cut (ckpt_moved).
+ckpt_full() { ledger_of "$FEATURE_DIR" | ckpt_awk full "$1"; }
 # ckpt_count LABEL — how many LABEL checkpoint lines the feature ledger holds
 # after the label's start.
 ckpt_count() { ledger_of "$FEATURE_DIR" | ckpt_awk count "$1"; }
@@ -2162,24 +2179,55 @@ ckpt_base() {
   _cb="$(story_branch)"; case "$_cb" in ''|-) return 0 ;; esac
   git -C "$START_DIR" rev-parse -q --verify "refs/remotes/origin/$_cb^{commit}" 2>/dev/null || true
 }
+# ckpt_ledger0 — when the unit just ended changed its feature checkout: the
+# ledger file at _su_l0 (ckpt_base) as the new checkout's git has it, the
+# ledger the unit's own checkout started from; nothing when _su_l0 is empty.
+ckpt_ledger0() {
+  [ -n "$_su_l0" ] || return 0
+  _cw_n="$( (cd "$FEATURE_DIR" && sh "$STATE_BIN" show 2>/dev/null) | sed -n 's/^## Feature ledger: //p' | head -n 1)"
+  git -C "$FEATURE_DIR" show "$_su_l0:.studio/ledger/$_cw_n.md" 2>/dev/null
+}
 # ckpt_wrote LABEL — 1 when the unit just ended wrote a LABEL checkpoint line,
 # else 0: the feature ledger's count is above the count before the unit,
 # read from the same ledger — the working copy (_su_ck0) when the feature
-# checkout did not change (_su_fd0), else the ledger file at _su_l0
-# (ckpt_base; 0 when empty).
+# checkout did not change (_su_fd0), else ckpt_ledger0 (0 when empty).
 ckpt_wrote() {
   if [ "$FEATURE_DIR" = "$_su_fd0" ]; then _cw0="$_su_ck0"
-  elif [ -n "$_su_l0" ]; then
-    _cw_n="$( (cd "$FEATURE_DIR" && sh "$STATE_BIN" show 2>/dev/null) | sed -n 's/^## Feature ledger: //p' | head -n 1)"
-    _cw0="$(git -C "$FEATURE_DIR" show "$_su_l0:.studio/ledger/$_cw_n.md" 2>/dev/null | ckpt_awk count "$1")"
-  else _cw0=0; fi
+  else _cw0="$(ckpt_ledger0 | ckpt_awk count "$1")"; fi
   if [ "$(ckpt_count "$1")" -gt "${_cw0:-0}" ]; then echo 1; else echo 0; fi
 }
+# ws_norm — stdin with each run of white space one space, trimmed.
+ws_norm() { awk '{ $1 = $1; printf "%s%s", (NR > 1 && $0 != "" ? " " : ""), $0 } END { print "" }'; }
+# ckpt_moved LABEL — #114: 0 when the unit just ended leaves LABEL a
+# checkpoint whose whole text (ckpt_full: never cut, so a change past the
+# display cut counts; white space normalised) differs from the one it started
+# with: _su_cpt0, read before the unit, when the feature checkout did not
+# change, else ckpt_ledger0's. 1 for none, or the same.
+ckpt_moved() {
+  _cm1="$(ckpt_full "$1" | ws_norm)"; [ -n "$_cm1" ] || return 1
+  if [ "$FEATURE_DIR" = "$_su_fd0" ]; then _cm0="$_su_cpt0"
+  else _cm0="$(ckpt_ledger0 | ckpt_awk full "$1")"; fi
+  [ "$_cm1" != "$(printf '%s\n' "$_cm0" | ws_norm)" ]
+}
 # capped_count LABEL — §4: this run's capped units (units.tsv column 9 is 1)
-# of LABEL's task, retries included.
-capped_count() {
+# of LABEL's task, retries included, counted apart for the units that ran at
+# stage plan and the rest (round 3, 3a): the set the unit just ended is in.
+capped_count() { task_rows 9 1 "$1" "$( [ "${_stage:-}" = plan ] && echo plan || echo exec)"; }
+# task_units LABEL — #114: this run's units of LABEL's task, whatever their
+# outcome (partial, noprog, capped, stalled, orphaned; retries included; a
+# repair unit has a label of its own), for max_units_per_task; the units
+# that ran at stage plan (plan.units: number and label) left out.
+task_units() { task_rows "" "" "$1" exec; }
+# task_rows COL VALUE LABEL SET — this run's units.tsv rows of LABEL's task
+# (LABEL or LABEL-retry, ID- prefixed in a lane) whose column COL is VALUE
+# (every row of the task when COL is empty), among the units that ran at
+# stage plan (SET plan: plan.units, number and label) or the rest (exec).
+task_rows() {
   [ -f "$UNIT_DIR/units.tsv" ] || { echo 0; return 0; }
-  awk -F'\t' -v l="${CUR_ID:+$CUR_ID-}$1" '$9 == 1 && ($2 == l || $2 == l "-retry") { k++ } END { print k + 0 }' "$UNIT_DIR/units.tsv"
+  awk -F'\t' -v c="$1" -v v="$2" -v l="${CUR_ID:+$CUR_ID-}$3" -v set="$4" -v pf="$UNIT_DIR/plan.units" '
+    BEGIN { while ((getline x < pf) > 0) { split(x, a, "\t"); pl[a[1] "\t" a[2]] = 1 } }
+    (c == "" || $c == v) && ($2 == l || $2 == l "-retry") && ((($1 "\t" $2) in pl) == (set == "plan")) { k++ }
+    END { print k + 0 }' "$UNIT_DIR/units.tsv"
 }
 # last_words JSONL — the session's last top-level assistant text (a subagent's
 # lines carry a parent_tool_use_id and are left out), escapes undone enough to
@@ -2197,13 +2245,18 @@ last_words() {
     END { print w }' "$1" 2>/dev/null)"
   [ -z "$_lw" ] || printf '%s\n' "$_lw" | cut_utf8 1500
 }
-# carry_note WROTE — §2's runner fallback for the unit just ended, one line:
-# `uncommitted: <git status --short, 20 lines at most>; unpushed: <commits not
-# on origin, 10 at most>` from the feature checkout (`none` for each without
-# a story checkout), then, when WROTE is 0 (the unit wrote no checkpoint
-# line), `; last words: <last_words, or none>`.
+# carry_note WROTE LABEL — §2's runner fallback for the unit just ended, one
+# line: when LABEL has a checkpoint (checkpoint_of; #114: the successor of a
+# partial unit continues from it), `checkpoint (done: …; left: … — continue
+# from it, do not redo the done steps): <text>; ` first; then `uncommitted:
+# <git status --short, 20 lines at most>; unpushed: <commits not on origin,
+# 10 at most>` from the feature checkout (`none` for each without a story
+# checkout), then, when WROTE is 0 (the unit wrote no checkpoint line),
+# `; last words: <last_words, or none>`.
 carry_note() {
   _cn_u=""; _cn_p=""
+  _cn_c="$(checkpoint_of "$2")"
+  [ -z "$_cn_c" ] || printf 'checkpoint (done: …; left: … — continue from it, do not redo the done steps): %s; ' "$_cn_c"
   if story_checkout; then
     _cn_u="$(git -C "$FEATURE_DIR" status --short 2>/dev/null | head -n 20 | awk '{ sub(/^ +/, ""); printf "%s%s", (NR > 1 ? ", " : ""), $0 }')"
     _cn_p="$(git -C "$FEATURE_DIR" log --format='%h %s' HEAD --not --remotes=origin 2>/dev/null | head -n 10 | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 }')"
@@ -2224,7 +2277,7 @@ carry_queue() {
 carry_hold() {
   holdable || return 0
   [ "$(ckpt_wrote "$1")" = 0 ] || return 0
-  carry_queue "$1" "$(carry_note 0)"
+  carry_queue "$1" "$(carry_note 0 "$1")"
 }
 # write_report REASON — the morning report: how it ended, what it cost, the
 # rulings to check, what to play, the PR, and how to resume. A capped unit
@@ -2334,13 +2387,23 @@ on_exit() {
 # timed out on <label> (session_minutes N; <k> capped units) — checkpoint:
 # <text> (the task_timeouts bound; <text> the label's checkpoint, else the
 # head of the runner's fallback note) ·
+# no finish on <label> after <k> units — checkpoint: <text> (#114: the
+# max_units_per_task bound on every unit of the task; <text> as for timed out) ·
 # stalled on <label> (no output for <N> min: <command>) ·
 # stop: unexpected stage <s> · unit_pre's (lanes: sync repair: <reason>, or
 # the halt reason). A unit that changed nothing and did not stop is capped
 # (C1) or not: a capped one is `partial` when it pushed commits of its own
 # (unit_commits, unit_pushed: one pushed is enough), counts toward
-# task_timeouts and never toward retries; an uncapped one counts toward
-# retries. After a task or final-review unit that
+# task_timeouts and never toward retries; an uncapped one (#114, narrowing
+# #106's D2) is `partial` when it pushed commits of its own or moved its
+# label's checkpoint (ckpt_moved), else it counts toward retries. Only a
+# task or final-review unit that began at stage execute is ever `partial`:
+# a check, finish or plan-stage unit stays under retries (capped: its
+# task_timeouts count; a plan-stage unit's capped units are counted apart),
+# and a stalled or orphaned unit, capped or not, keeps its outcome. A
+# `partial` unit resets retries. Every unit of a task or the final review
+# that ran at stage execute counts toward max_units_per_task; on one unit
+# the task_timeouts ending wins (C2), then a spent retry's own ending. After a task or final-review unit that
 # did not finish its task, the runner's fallback note (carry_note) is queued
 # for the next unit: always before a retry, and on a holdable ending (a Stop:,
 # origin_check's stop, a directive not recorded, no progress, the bound)
@@ -2364,8 +2427,11 @@ story_units() {
     _base="${STUDIO_OVERNIGHT_LABEL:-$(label_for)}"
     unit_pre "$_base" || return 0
     _before="$SIG"; _su_h0="$(head0)"; _su_l0="$(ckpt_base)"; _su_fd0="$FEATURE_DIR"; _su_ck0="$(ckpt_count "$_base")"
+    _su_cpt0="$(ckpt_full "$_base")"
     n=$((n + 1)); run_unit "$n" "$_base$suffix"
     [ "$UNIT_HALTED" = 0 ] || { ENDING="$(halt_reason)"; return 0; }   # halted waiting for a slot (D22)
+    # Round 2, fix 6a: a plan-stage unit (label_for's T1) is no unit of T1.
+    [ "$_stage" != plan ] || printf '%s\t%s\n' "$n" "${CUR_ID:+$CUR_ID-}$_base$suffix" >> "$UNIT_DIR/plan.units"
     snapshot "$UNIT_DIR/stops.after"
     # C1: capped — killed at the cap (run_unit's UNIT_CAPPED), or ended at or
     # past its wrap-up time with its label's task not done. An idle-watchdog
@@ -2392,19 +2458,41 @@ story_units() {
     if [ "$SIG" != "$_before" ]; then row "$n" "$_base$suffix" progress; noprog=0; suffix=""; continue; fi
     # Spec §3-§4, C1: a capped unit feeds only the task_timeouts bound, and
     # with commits of its own (C4), one or more of them pushed (unit_pushed),
-    # it is partial progress (noprog 0); an uncapped one is no progress,
-    # pushed commits or not.
-    if [ "$UNIT_CAPPED" = 1 ] && [ "$(unit_commits "$_su_h0")" -gt 0 ] && unit_pushed "$_su_h0"; then _out=partial; noprog=0
-    elif [ "$UNIT_CAPPED" = 1 ]; then _out="$(unit_outcome)"
-    else _out="$(unit_outcome)"; noprog=$((noprog + 1)); fi
+    # it is partial progress (noprog 0). #114: an uncapped one is partial
+    # too when it pushed commits of its own or moved its checkpoint; else it
+    # is no progress.
+    # A stalled or orphaned unit is never partial, capped or not (review
+    # fixes 2, 5): it keeps its outcome and names its cause. Nor is a unit
+    # that began at stage plan (round 3; label_for names it T1): it stays
+    # under retries (uncapped) or its own capped count. The uncapped rule
+    # holds only for a task or the final review (round 2, fix 1): a check or
+    # finish unit stays under retries.
+    _su_pw=0; if [ "$(unit_commits "$_su_h0")" -gt 0 ] && unit_pushed "$_su_h0"; then _su_pw=1; fi
+    _out="$(unit_outcome)"
+    if [ "$UNIT_CAPPED" = 1 ]; then
+      case "$_out:$_stage" in stalled:*|orphaned:*|*:plan) ;; *) [ "$_su_pw" = 0 ] || { _out=partial; noprog=0; } ;; esac
+    else
+      case "$_out:$_stage:$_base" in
+        stalled:*|orphaned:*|*:plan:*) noprog=$((noprog + 1)) ;;
+        *:T[0-9]*|*:final-review)
+          if [ "$_su_pw" = 1 ] || ckpt_moved "$_base"; then _out=partial; noprog=0; else noprog=$((noprog + 1)); fi ;;
+        *) noprog=$((noprog + 1)) ;;
+      esac
+    fi
     row "$n" "$_base$suffix" "$_out"
-    _su_note="$(carry_note "$(ckpt_wrote "$_base")")"
+    _su_note="$(carry_note "$(ckpt_wrote "$_base")" "$_base")"
     _su_cp="$(checkpoint_of "$_base")"
     _su_k=0; [ "$UNIT_CAPPED" = 0 ] || _su_k="$(capped_count "$_base")"
-    # C2: the bound's ending wins, with the checkpoint (else the fallback's head).
+    # #114: every unit of a task or the final review counts toward max_units_per_task.
+    _su_p=0; case "$_base" in T[0-9]*|final-review) _su_p="$(task_units "$_base")" ;; esac
+    # C2: the bound's ending wins, with the checkpoint (else the fallback's head):
+    # task_timeouts first; then, when retries are spent anyway, the stall or
+    # no-progress ending keeps its cause; else max_units_per_task (#114).
     if [ "$UNIT_CAPPED" = 1 ] && [ "$_su_k" -ge "$TASK_TIMEOUTS" ]; then
       ENDING="$(dl)timed out on $_base (session_minutes $SESSION_MINUTES; $_su_k capped units) — checkpoint: ${_su_cp:-$(printf '%s\n' "$_su_note" | cut_utf8 300)}$UNIT_DENY_NOTE"
-    elif [ "$noprog" -le "$RETRIES" ]; then suffix="-retry"; carry_queue "$_base" "$_su_note"; continue
+    elif [ "$noprog" -le "$RETRIES" ] && [ "$_su_p" -lt "$MAX_UNITS_PER_TASK" ]; then suffix="-retry"; carry_queue "$_base" "$_su_note"; continue
+    elif [ "$noprog" -le "$RETRIES" ]; then
+      ENDING="$(dl)no finish on $_base after $_su_p units — checkpoint: ${_su_cp:-$(printf '%s\n' "$_su_note" | cut_utf8 300)}$UNIT_DENY_NOTE"
     elif [ "$_out" = stalled ]; then ENDING="$(dl)stalled on $_base$(stall_note)$UNIT_DENY_NOTE"
     else ENDING="$(dl)no progress on $_base$(orphan_note "$_out")${_su_cp:+ — checkpoint: $_su_cp}$UNIT_DENY_NOTE"; fi
     # The note waits for the unit a resume runs; an ending that does not hold has none.

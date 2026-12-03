@@ -13,8 +13,9 @@ from .state import parse_ts
 NOTICE_TAIL = "Notify only: reply with one short line. Run no command; never resume, stop, say to or hold a story."
 # The runner's hold-expiry stop: `<why> (held <h>h<m>m, no reply)`, at the very end of the why.
 _EXPIRY = re.compile(r" \(held \d+h\d+m, no reply\)\Z")
-# A task-bounded hold (spec §4): `timed out on T<n> (session_minutes N; <k> capped units) — checkpoint: …`.
-_TIMED_OUT = re.compile(r"timed out on (T[0-9]+) ")
+# A task-bounded hold (spec §4): `timed out on T<n> (session_minutes N; <k> capped units) — checkpoint: …`,
+# or (#114) `no finish on T<n> after <k> units — checkpoint: …`.
+_TIMED_OUT = re.compile(r"(?:timed out|no finish) on (T[0-9]+) ")
 
 
 def until_line(until) -> str:

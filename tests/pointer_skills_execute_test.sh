@@ -76,6 +76,14 @@ test_skill_execute_operator_scopes() {
   sec_has '### Operator messages' '## 9\. ' 'RUNNER NOTE' "the note block is named"
 }
 
+# #114: the two-pass review ceiling holds across units, and the checkpoint records the pass.
+test_skill_execute_review_ceiling_across_units() {
+  sec_has '## 4a\. ' '## 5\. ' 'Passes count across units' "§4a rule 4: passes count across units"
+  sec_has '## 4a\. ' '## 5\. ' '`review pass <k>`' "an earlier unit's pass is read from its checkpoint"
+  sec_has '## 4a\. ' '## 5\. ' 'starts no third review' "a unit continuing after pass 2 starts no review"
+  sec_has '## 8\. ' '## 9\. ' 'names `review pass <k>` in its done' "§8 Wrap-up: the checkpoint records the review pass"
+}
+
 run_tests test_skill_execute_handoff_at_isolation test_skill_execute_resume_via_stories \
   test_skill_execute_deadline test_skill_execute_checkpoint test_skill_execute_direct_finish_gate \
-  test_skill_execute_operator_scopes
+  test_skill_execute_operator_scopes test_skill_execute_review_ceiling_across_units
