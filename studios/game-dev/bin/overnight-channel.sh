@@ -394,7 +394,10 @@ chan_task_scope() {
 # prints the id. With --env (#131, task scope only), the env set
 # env/<id>.env (`task: T<n>`, then one KEY=VALUE line each) is written first,
 # and the message's text gains the runner's line (it is the whole text when
-# TEXT is blank); the runner exports the set into every unit of T<n>. The cap counts active, pending and delivered directives,
+# TEXT is blank): the runner exports the set into every unit of T<n> it starts
+# from then on, and a unit already running prefixes its gated commands. With
+# STUDIO_GATE_MINUTES and no STUDIO_GATE_SECONDS, one stderr note (and the line)
+# says a learned cap still applies (studio-gate lifts it only for SECONDS). The cap counts active, pending and delivered directives,
 # not retiring or retired ones (nor unit messages or the runner's notes): a
 # queued retire is irrevocable and is delivered before any later message
 # (lowest id first), so a held story can swap a stale directive for a new
@@ -405,7 +408,15 @@ chan_say() {
   CH_TASKN=""; [ "$_cs_sc" != task ] || chan_task_scope
   # #131: an env directive's text is the operator's (when any) then the runner's line.
   if [ -n "$A_ENV" ]; then
-    _cs_rl="[runner] Every unit of $CH_TASKN, retries included, runs with $A_ENV in its environment until $CH_TASKN is done; no command prefix is needed."
+    # The runner exports a set only when it starts a unit: a unit already
+    # running (it reads this at its next tool call) must prefix (#134 review).
+    _cs_rl="[runner] From the next unit of $CH_TASKN on, retries included, until $CH_TASKN is done, the runner starts every unit with $A_ENV in its environment. A unit already running when this arrives prefixes its gated commands with $A_ENV."
+    # studio-gate lifts a learned cap only for STUDIO_GATE_SECONDS.
+    case " $A_ENV" in
+      *" STUDIO_GATE_SECONDS="*) ;;
+      *) _cs_rl="$_cs_rl STUDIO_GATE_MINUTES sets the flat cap only: a learned cap still applies; STUDIO_GATE_SECONDS overrides it."
+         say "say: STUDIO_GATE_MINUTES sets the flat cap only; a learned cap still applies — use STUDIO_GATE_SECONDS=<n> to override it" ;;
+    esac
     case "$1" in *[![:space:]]*) set -- "$1
 $_cs_rl" ;; *) set -- "$_cs_rl" ;; esac
   fi
