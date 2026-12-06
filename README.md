@@ -602,8 +602,8 @@ This is the merge gate. It runs in parallel: each suite (or shard of a big one) 
 job in its own process group, `TEST_JOBS` at a time (default: CPUs minus 2). Each job
 gets its own `TMPDIR` and log, and whatever it leaves running is killed when it ends.
 Then the tests a suite marks exclusive run alone. A run is red if a job fails or times
-out, a listed test did not run exactly once, or a suite's assertion count is below its
-floor. The summary lists the slowest tests; `TEST_SLOWEST` sets how many.
+out, a listed test did not run exactly once, or a suite's floor count differs from its
+floor (floors are exact), or, in a full run, a suite has no table row. The summary lists the slowest tests; `TEST_SLOWEST` sets how many.
 
 - `TEST_JOBS=1` is the old serial gate: each suite whole, in name order, no perl.
 - `TEST_SUITES="state_test hook_test"` and `TESTS_ONLY="test_a test_b"` narrow a run.
@@ -634,8 +634,14 @@ Writing a suite (`tests/assert.sh` has the full contract):
   to start a process in its own group. Scope `pgrep`/`pkill` to your `$TMP`; a line that
   is safe anyway carries `# scan-ok: <reason>`.
 - Use `mktemp "${TMPDIR:-/tmp}/..."`, never a bare `/tmp`.
-- Assertion floors and shard counts live in the table in `tests/run_all.sh`; raise a
-  floor when a suite grows.
+- Floors and shard counts live in the table in `tests/run_all.sh`. A floor is the suite's
+  exact floor count: the sum of its listed tests' assertions (a final test once; assertions
+  outside a test do not count). After a deliberate change, run the affected suites through
+  run_all (`TEST_SUITES=…`, or a full run), then `sh tests/run_all.sh --update-floors`, and
+  commit the table. It rewrites only the floors of the suites in the last run's counts file
+  (`<git dir>/run-all-counts.tsv`), adds a row for a new suite, and refuses counts from
+  another tree or from a red run. Never hand-edit a floor; on a merge conflict in the table,
+  take the other side's file and run the suites and `--update-floors` again.
 - Test-only knobs (`STUDIO_SETUP_TIMEOUT_SECONDS`, `STUDIO_SETUP_POLL_SECONDS`,
   `STUDIO_GATE_POLL_SECONDS`, `STUDIO_OVERNIGHT_REAP_POLL_SECONDS`,
   `STUDIO_OVERNIGHT_DETACH_POLL_SECONDS`, `STUDIO_GATE_SHORT_SECONDS`,
