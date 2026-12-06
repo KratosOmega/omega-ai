@@ -150,7 +150,7 @@ table() {
 # suite                      shards  floor
 overnight_lanes_test         8       1864
 overnight_test               4       1979
-gate_lanes_test              1       453
+gate_lanes_test              1       458
 isolate_test                 1       131
 toolkit_test                 1       429
 studio_adopt_test            1       313
