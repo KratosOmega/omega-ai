@@ -148,46 +148,46 @@ table() {
   if [ -n "${RUN_ALL_TABLE:-}" ]; then cat "$RUN_ALL_TABLE"; return; fi
   cat <<'EOF'
 # suite                      shards  floor
-overnight_lanes_test         8       1711
-overnight_test               4       1851
-gate_lanes_test              1       226
+overnight_lanes_test         8       1864
+overnight_test               4       1979
+gate_lanes_test              1       439
 isolate_test                 1       131
-toolkit_test                 1       351
-studio_adopt_test            1       311
+toolkit_test                 1       429
+studio_adopt_test            1       313
 overnight_ids_test           1       91
-gate_times_test              1       22
-install_test                 1       475
-studio_setup_test            1       61
-hook_test                    1       726
-run_all_test                 1       163
-studio_test                  1       862
+gate_times_test              1       93
+install_test                 1       477
+studio_setup_test            1       94
+hook_test                    1       2664
+run_all_test                 1       200
+studio_test                  1       946
 state_test                   1       245
-gate_class_test              1       102
-omega_test                   1       543
+gate_class_test              1       122
+omega_test                   1       617
 run_affected_test            1       36
 harness_test                 1       117
 state_move_test              1       244
 state_pointer_test           1       179
-studio_brief_test            1       223
+studio_brief_test            1       292
 lib_test                     1       112
 state_stories_test           1       105
 overnight_progress_test      1       41
-sdd_script_test              1       22
+sdd_script_test              1       62
 studio_env_test              1       43
 overnight_runs_test          1       71
-overnight_cleanup_test       1       173
+overnight_cleanup_test       1       180
 state_guard_test             1       66
 studio_peers_test            1       23
 studio_deadline_test         1       39
 docs_sync_test               1       25
-studio_event_test            1       41
-locale_guard_test            1       42
+studio_event_test            1       42
+locale_guard_test            1       48
 overnight_sessions_test      1       23
 sync_test                    1       8
 pointer_skills_route_test    1       15
 pointer_skills_omega_test    1       16
-pointer_skills_execute_test  1       32
-pointer_skills_plan_test     1       6
+pointer_skills_execute_test  1       36
+pointer_skills_plan_test     1       11
 EOF
 }
 
