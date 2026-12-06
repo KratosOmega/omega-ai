@@ -38,7 +38,8 @@
 # leading its own process group, with STUDIO_GATE_HELD=<this pid> and
 # STUDIO_GATE_LANE=main|short (in the slot also STUDIO_GATE_DEMOTE=<file>) in
 # its environment only; a nested studio-gate that sees STUDIO_GATE_HELD naming
-# the live holder of either lane execs the command without locking.
+# the live holder of either lane execs the command without locking, as does one
+# whose live ancestor gate further up holds a lane of this project (#132).
 # Machine slots (#115): one budget for heavy gate work across every project and
 # run on the machine, under ${STUDIO_MACHINE_DIR:-$HOME/.claude-gamedev/state/machine},
 # entered after the project lane (always that order, so there is no cycle) and
@@ -93,7 +94,9 @@
 # are running commands: they end unless one of them in turn waits, through its
 # own nested gate, on the lane this gate's parent holds. That lane-nesting cycle
 # (H holds P1's lane and nests into P2, whose running holder R2 nests back into
-# P1) predates #115 and the machine slots; it is not handled here. E6-E8 never
+# P1) predates #115 and the machine slots; #132 breaks it: the cycle's newest
+# nested waiter stops with 124 (Lane-nesting cycles, below), and a gate nested
+# back into a project its own ancestor holds re-enters that hold. E6-E8 never
 # point to a later `since` (E7, E8 strictly earlier), so a machine cycle needs
 # an E2 edge; E2 leaves only a shut-out waiter, and no E7 edge enters one (the
 # invariant), E6 and E8 enter windowed callers, E2 exclusive ones: no cycle
@@ -179,7 +182,8 @@
 # exclusive under load … (busy at <t>) — stopped` and exits 124.
 # Exit: the command's status · 2 usage · 128+n when TERM/INT/HUP ended it (one
 # landing after the command ended keeps its status and row) · 124 when
-# STUDIO_GATE_MINUTES stopped the run (twice, when it was retried).
+# STUDIO_GATE_MINUTES stopped the run (twice, when it was retried), or when a
+# nested gate stopped before it started to break a lane-nesting deadlock (#132).
 # With no .studio/ project there is nothing to protect: the command just runs.
 
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
@@ -245,6 +249,8 @@ SLOTWAIT="$ROOT/.studio/gate.slotwait"
 # RUNMARK: written when the command starts (both locks held), removed on exit:
 # studio-setup's timed_gate starts its budget at it, never during a wait.
 RUNMARK="$ROOT/.studio/gate.run.$$"
+# LWAIT: lane.waits/<pid>, a nested gate's record while it waits for a lane (#132).
+LWAIT="$MACH/lane.waits"
 
 # The gate's files (.studio/gate.lock, .mutex, .times, .units) are runtime
 # state: keep them out of git through the repository's info/exclude, which
@@ -272,10 +278,44 @@ live_gate() {
   return 1
 }
 
-# Re-entry: the caller holds either lane through us.
+# ANC: this gate's ancestor pids (a ppid walk from $$, at most 64 steps), read
+# once, on demand. An empty ppid read of a live pid is retried 3 times; still
+# empty, the walk stops there: a short list only ever means "not an ancestor"
+# (no re-entry, no cycle), never a false one.
+ANC=""; ANC_READ=0
+anc_list() {
+  [ "$ANC_READ" = 0 ] || return 0
+  ANC_READ=1; _al="$$"; _ai=0
+  while [ "$_ai" -lt 64 ]; do
+    _ap="$_al"; _ar=0
+    _al="$(ps -o ppid= -p "$_ap" 2>/dev/null | tr -d ' ')"
+    while [ -z "$_al" ] && [ "$_ar" -lt 3 ] && kill -0 "$_ap" 2>/dev/null; do
+      sleep 0.1; _ar=$((_ar + 1))
+      _al="$(ps -o ppid= -p "$_ap" 2>/dev/null | tr -d ' ')"
+    done
+    case "$_al" in ''|0|1) return 0 ;; esac
+    ANC="$ANC $_al"; _ai=$((_ai + 1))
+  done
+}
+anc_has() { anc_list; case "$ANC " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# Re-entry: the caller holds either lane through us. #132: so does any ancestor
+# gate further up the chain (A -> B -> A: the grandchild runs under its
+# grandparent's hold of A, as a direct re-entry would, instead of waiting on it
+# for ever); only a nested gate (STUDIO_GATE_HELD or STUDIO_GATE_MACH_HELD set)
+# looks, and only at a live studio-gate that is a real ancestor.
+REENTER_BY=""
 if [ -n "${STUDIO_GATE_HELD:-}" ] && alive "$STUDIO_GATE_HELD" \
    && { [ "$(lock_pid)" = "$STUDIO_GATE_HELD" ] || [ "$(rd "$SLOT" pid)" = "$STUDIO_GATE_HELD" ]; }; then
-  [ "$WINDOWED" = 0 ] || printf "gate: windowed: nested under pid %s's gate — no window of its own\n" "$STUDIO_GATE_HELD" >&2
+  REENTER_BY="$STUDIO_GATE_HELD"
+elif [ -n "${STUDIO_GATE_HELD:-}${STUDIO_GATE_MACH_HELD:-}" ]; then
+  for _rb in "$(lock_pid)" "$(rd "$SLOT" pid)"; do
+    [ -n "$_rb" ] && [ "$_rb" != "$$" ] || continue
+    if live_gate "$_rb" && anc_has "$_rb"; then REENTER_BY="$_rb"; break; fi
+  done
+fi
+if [ -n "$REENTER_BY" ]; then
+  [ "$WINDOWED" = 0 ] || printf "gate: windowed: nested under pid %s's gate — no window of its own\n" "$REENTER_BY" >&2
   # A launcher's nonce (studio-setup under a short-lane parent, review 6): this
   # pid runs the command now, so its run marker says so before the exec.
   if [ -n "${STUDIO_GATE_RUN_NONCE:-}" ]; then
@@ -837,8 +877,107 @@ lane_release() {
   OWNED=0; OWN_DIR=""
 }
 release() {
-  lane_release; rm -f "$WANTX/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK" "$WAITERS/$$"
+  lane_release; rm -f "$WANTX/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK" "$WAITERS/$$" "$LWAIT/$$"
   if [ -n "$REG" ]; then rm -f "$REG/$$"; rmdir "$REG" 2>/dev/null; fi
+}
+
+# ---- Lane-nesting cycles (#132) -------------------------------------------
+# H holds project P1's lane and its command nests a gate into P2, whose lane R2
+# holds while R2's command nests a gate back into P1: each nested gate waits on
+# a lane its peer's parent holds, and neither parent can end. The wait-for graph:
+# a waiting gate -> the lane holder it waits on; a lane holder -> every waiting
+# gate that descends from it (its command cannot end before them). A cycle needs
+# a waiter with a gate ancestor, so only a nested gate (STUDIO_GATE_HELD or
+# STUDIO_GATE_MACH_HELD set) keeps a record while it waits for a project lane:
+# $LWAIT/<pid>, line 1 `<since> <holder pid> <project>` (the lane it waits on,
+# rewritten when the holder changes), line 2 its ancestor pids. On every
+# evaluated poll it walks the graph from its own holder: a holder that is one of
+# its own ancestors closes a cycle. An edge counts only for a live studio-gate
+# waiter whose holder still holds that project's lane (dead records are
+# dropped). The cycle's newest waiter (the latest `since`, then the higher pid)
+# stops, once the same cycle has stood for 3 s (so a run ending between two reads
+# is never one): one `gate: <who> would wait for … — a lane-nesting deadlock —
+# stopped before it started` line and exit 124, before its command ever ran (no
+# row). Its caller then ends, its lane frees, and the others run. The others say
+# once that they wait for it. A machine dir that cannot be written keeps no
+# record: no check, the wait is today's.
+LW_SINCE=""; LW_HOLDER=""; CYC_AT=""; CYC_SAID=""; CYC_WS=""
+lw_clear() { [ -z "$LW_SINCE" ] || rm -f "$LWAIT/$$"; LW_SINCE=""; LW_HOLDER=""; CYC_AT=""; CYC_SAID=""; }
+# lw_record HOLDER — write (or rewrite) this gate's record; 1 when it cannot.
+lw_record() {
+  [ -n "$LW_SINCE" ] || LW_SINCE="$(date +%s)"
+  [ "$LW_HOLDER" != "$1" ] || [ ! -f "$LWAIT/$$" ] || return 0
+  anc_list
+  mkdir -p "$LWAIT" 2>/dev/null || return 1
+  ( printf '%s %s %s\n%s\n' "$LW_SINCE" "$1" "$ROOT" "$ANC" > "$LWAIT/.$$.tmp" \
+    && mv -f "$LWAIT/.$$.tmp" "$LWAIT/$$" ) 2>/dev/null || { rm -f "$LWAIT/.$$.tmp" 2>/dev/null; return 1; }
+  LW_HOLDER="$1"
+}
+# cycle_find HOLDER — 0 when the walk from HOLDER comes back to one of this
+# gate's ancestors; CYC_WS then lists the other waiters on that cycle as
+# `<pid>:<since>`, as their records read during this walk (a waiter that stops
+# and drops its record meanwhile must not change the choice). Paths are
+# `<holder>|<waiters so far>` lines, breadth first, at most 64 expanded.
+cycle_find() {
+  _cq="$1|"; _cn=0; CYC_WS=""
+  while [ -n "$_cq" ] && [ "$_cn" -lt 64 ]; do
+    _ce="${_cq%%"
+"*}"
+    case "$_cq" in *"
+"*) _cq="${_cq#*"
+"}" ;; *) _cq="" ;; esac
+    _cn=$((_cn + 1)); _cx="${_ce%%|*}"; _cw="${_ce#*|}"
+    if anc_has "$_cx"; then CYC_WS="$_cw"; return 0; fi
+    for _cf in "$LWAIT"/*; do
+      [ -f "$_cf" ] || continue
+      _cp="${_cf##*/}"
+      case "$_cp" in *[!0-9]*) continue ;; esac
+      [ "$_cp" != "$$" ] || continue
+      case "$_cw " in *" $_cp:"*) continue ;; esac
+      if ! live_gate "$_cp"; then rm -f "$_cf"; continue; fi
+      _cl1=""; _cl2=""
+      { IFS= read -r _cl1; IFS= read -r _cl2; } 2>/dev/null < "$_cf"
+      case "$_cl2 " in *" $_cx "*) ;; *) continue ;; esac
+      _cs="${_cl1%% *}"; _cb="$(printf '%s' "$_cl1" | cut -d' ' -f2)"; _cr="$(printf '%s' "$_cl1" | cut -d' ' -f3-)"
+      case "$_cs" in ''|*[!0-9]*) continue ;; esac
+      [ -n "$_cb" ] && [ -n "$_cr" ] || continue
+      [ "$(rd "$_cr/.studio/gate.lock" pid)" = "$_cb" ] || [ "$(rd "$_cr/.studio/gate.short" pid)" = "$_cb" ] || continue
+      _cq="${_cq:+$_cq
+}$_cb|$_cw $_cp:$_cs"
+    done
+  done
+  return 1
+}
+# cycle_victim — the newest waiter on the cycle: this gate (0) or another (1,
+# CYC_VICTIM names it).
+cycle_victim() {
+  _vs="$LW_SINCE"; _vp="$$"; CYC_VICTIM="$$"
+  for _vx in $CYC_WS; do
+    _vw="${_vx%%:*}"; _vt="${_vx#*:}"
+    if [ "$_vt" -gt "$_vs" ] || { [ "$_vt" = "$_vs" ] && [ "$_vw" -gt "$_vp" ]; }; then
+      _vs="$_vt"; _vp="$_vw"; CYC_VICTIM="$_vw"
+    fi
+  done
+  [ "$CYC_VICTIM" = "$$" ]
+}
+# cycle_poll — after an evaluated, refused poll: record the wait and look for a
+# cycle; the newest waiter of a cycle that has stood for 3 s stops here.
+cycle_poll() {
+  [ -n "${STUDIO_GATE_HELD:-}${STUDIO_GATE_MACH_HELD:-}" ] || return 0
+  [ -n "$BLK_PID" ] && [ "$BLK_NOTE" != ", reserved" ] || { CYC_AT=""; return 0; }
+  lw_record "$BLK_PID" || return 0
+  if ! cycle_find "$BLK_PID"; then CYC_AT=""; return 0; fi
+  [ -n "$CYC_AT" ] || CYC_AT="$(date +%s)"
+  [ $(( $(date +%s) - CYC_AT )) -ge 3 ] || return 0
+  if cycle_victim; then
+    printf "gate: %s would wait for %s (pid %s) in %s, whose run waits back on a lane this gate's caller holds — a lane-nesting deadlock — stopped before it started\n" \
+      "$WHO" "$BLK_WHO" "$BLK_PID" "${ROOT##*/}" >&2
+    release; exit 124
+  fi
+  if [ "$CYC_SAID" != "$CYC_VICTIM" ]; then
+    printf 'gate: a lane-nesting deadlock: pid %s stops so this gate can run — still waiting\n' "$CYC_VICTIM" >&2
+    CYC_SAID="$CYC_VICTIM"
+  fi
 }
 
 # The unit tag: only [A-Za-z0-9._-], so it is one safe path component.
@@ -1186,8 +1325,10 @@ while :; do
           "${REASON:+; short lane: $REASON}" >&2
         [ -z "$REASON" ] || SAID=1
       fi
+      [ "$_ta" != 1 ] || cycle_poll
       waited=$((waited + 1)); sleep "$GATE_POLL"
     done
+    lw_clear
     # Preflight F11: a short caller in the main lane records the refusal of the
     # poll that admitted it.
     [ "$LANE" = short ] || [ "$CLS" != short ] || [ "$DEMOTED" = 1 ] || LAST_REASON="$REASON"
