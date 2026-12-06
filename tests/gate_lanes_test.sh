@@ -23,7 +23,7 @@ mk_tmp gate_lanes_test
 trap 'rm_tmp "$TMP"' EXIT
 . "$REPO_ROOT/tests/gate_lanes_fixture.sh"
 
-before_each() { lanes_init; }
+before_each() { lanes_init; rm -f "$TMP"/nest-go-*; }
 
 # gtf — the project's gate.times.
 gtf() { printf '%s\n' "$LR/.studio/gate.times"; }
@@ -1719,6 +1719,33 @@ test_lanes_nesting_reentry_passes_the_holders_env() {
   assert_eq "$(cat "$TMP/pid.g") main none" "$(cat "$TMP/env-out" 2>/dev/null)" "it sees the grandparent's hold: its pid, the main lane, no demote file"
 }
 
+# Review 1, round 2: a short check refused for `same worktree` (the main holder
+# x runs in its worktree) has no other way in: a real cycle through it is still
+# caught. x (a suite in A's checkout) nests into B, held by y; y nests a GUT
+# check back into A's checkout.
+test_lanes_nesting_cycle_through_a_same_worktree_short_waiter() {
+  lanes_repo sw; PA="$LR"; : > "$PA/override.cfg"
+  lanes_repo swb; PB="$LR"
+  lanes_go y; lanes_go x
+  lanes_bg y "$PB" -- sh "$LANES_GATE" outer -- sh -c '
+    printf "o %s\n" "$LANES_TAG" >> "$LANES_MARKS"
+    i=0; while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    cd "$2" && exec sh "$3" --file tests/unit/a.gd' sh "$TMP/nest-go-y" "$PA" "$BIN/studio-test"
+  lanes_wait_mark '^o y$'
+  lanes_bg x "$PA" -- env LANES_NEST_IN="$PB" sh "$BIN/studio-test"
+  lanes_wait_err x '^gate: waiting for outer'
+  : > "$TMP/nest-go-y"
+  # x's stub ignores its nested gate's status, so x ends 0 either way; y's GUT
+  # check is y's command, so y ends 124 exactly when that check is the one stopped.
+  _rx="$(lanes_done x)"; _ry="$(lanes_done y)"
+  case "$_rx $_ry" in *timeout*) _end=hung ;; *) _end=ended ;; esac
+  assert_eq ended "$_end" "the cycle breaks: both sides end (x=$_rx y=$_ry)"
+  assert_contains "$TMP/err.y" 'short lane: same worktree' "the short check was refused for the shared worktree"
+  assert_eq 1 "$(cat "$TMP/err.x" "$TMP/err.y" | grep -c 'a lane-nesting deadlock — stopped before it started$')" "exactly one gate stopped"
+  _ys=0; grep -q 'a lane-nesting deadlock — stopped before it started$' "$TMP/err.y" && _ys=124
+  assert_eq "0 $_ys" "$_rx $_ry" "x ends 0; y ends 124 only when its check was the one stopped"
+}
+
 run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lanes_drain_and_no_starvation \
   test_lanes_three_way_never_overlaps_exclusive test_lanes_same_worktree_gut_goes_main \
   test_lanes_node_beside_suite_same_worktree test_lanes_second_node_same_worktree_waits \
@@ -1755,4 +1782,5 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_starved_window_drops_its_reservation test_machine_untakeable_slot_fails_open_and_nests test_machine_mach_held_needs_an_ancestor \
   test_machine_ancestor_check_survives_empty_ps test_machine_unremovable_window_marker_fails_open \
   test_lanes_nesting_cycle_stops_one_side test_lanes_nesting_back_into_own_project_reenters test_lanes_nested_wait_without_cycle_still_waits \
-  test_lanes_nesting_short_waiter_with_a_way_in_never_stops test_lanes_nesting_reentry_passes_the_holders_env
+  test_lanes_nesting_short_waiter_with_a_way_in_never_stops test_lanes_nesting_reentry_passes_the_holders_env \
+  test_lanes_nesting_cycle_through_a_same_worktree_short_waiter
