@@ -830,13 +830,13 @@ try_admit() {
   # reservation's owner waits for (a slot, the window), so waiting on it closes
   # a cycle parent -> nested gate -> owner -> parent.
   [ -z "$NESTED_BY" ] || _xw=""
-  _mp="$(rd "$LOCK" pid)"; _sp="$(rd "$SLOT" pid)"; _mc=""; _same=0
+  _mp="$(rd "$LOCK" pid)"; _sp="$(rd "$SLOT" pid)"; _mc=""; _same=0; SAME_BY=""
   if [ -n "$_mp" ]; then
     _mc="$(rd "$LOCK" class)"; _mc="${_mc:-exclusive}"            # D11
-    [ "$(rd "$LOCK" wt)" != "$WT" ] || [ "$(rd "$LOCK" kind)" != "$KIND" ] || _same=1
+    [ "$(rd "$LOCK" wt)" != "$WT" ] || [ "$(rd "$LOCK" kind)" != "$KIND" ] || { _same=1; SAME_BY="$_mp"; }
   fi
   if [ -n "$_sp" ]; then
-    [ "$(rd "$SLOT" wt)" != "$WT" ] || [ "$(rd "$SLOT" kind)" != "$KIND" ] || _same=1
+    [ "$(rd "$SLOT" wt)" != "$WT" ] || [ "$(rd "$SLOT" kind)" != "$KIND" ] || { _same=1; SAME_BY="${SAME_BY:-$_sp}"; }
   fi
   _lane=""
   if [ "$CLS" = exclusive ]; then
@@ -908,8 +908,8 @@ release() {
 # dropped). The cycle's newest waiter (the latest `since`, then the higher pid)
 # stops, once the same cycle has stood for 3 s (so a run ending between two reads
 # is never one; a short caller refused the slot for a reason that can pass on its
-# own, `slot busy`, `load …`, `same worktree` or a reservation, has a second way
-# in and checks nothing): one `gate: <who> would wait for … — a lane-nesting deadlock —
+# own, `slot busy`, `load …` or a reservation, has a second way in and checks
+# nothing; `same worktree` follows the holder that shares the worktree): one `gate: <who> would wait for … — a lane-nesting deadlock —
 # stopped before it started` line and exit 124, before its command ever ran (no
 # row). Its caller then ends, its lane frees, and the others run. The others say
 # once that they wait for it. A machine dir that cannot be written keeps no
@@ -977,20 +977,32 @@ cycle_victim() {
 # cycle; the newest waiter of a cycle that has stood for 3 s stops here.
 cycle_poll() {
   [ -n "${STUDIO_GATE_HELD:-}${STUDIO_GATE_MACH_HELD:-}" ] || return 0
-  [ -n "$BLK_PID" ] && [ "$BLK_NOTE" != ", reserved" ] || { CYC_AT=""; return 0; }
-  # A short caller refused the slot for a reason that can pass without the main
-  # holder (the slot's holder ends, the load drops, a reservation is served)
-  # has a second way in: its wait is no edge to that holder alone (review 1).
-  case "$REASON" in ''|iso|"beside "*) ;; *) CYC_AT=""; return 0 ;; esac
-  lw_record "$BLK_PID" || return 0
-  if ! cycle_find "$BLK_PID"; then CYC_AT=""; return 0; fi
+  [ -n "$BLK_PID" ] && [ "$BLK_NOTE" != ", reserved" ] || { lw_clear; return 0; }
+  # The holder this wait cannot pass without (review 1, rounds 1-2): the main
+  # holder, unless a short caller is refused the slot for a reason that passes
+  # without it. `same worktree` names the holder that shares our worktree (the
+  # main one first: both must go then); `slot busy` (the slot's holder ends) and
+  # `load …` (it drops) are a second way in, and a reservation is served: no
+  # single edge, so no record and no check (a cycle that also runs through the
+  # slot's holder is not seen: the run caps end it, as before #132).
+  _cy_b="$BLK_PID"; _cy_w="$BLK_WHO"
+  case "$REASON" in
+    ''|iso|"beside "*) ;;
+    "same worktree")
+      if [ -n "$SAME_BY" ] && [ "$SAME_BY" != "$BLK_PID" ]; then
+        _cy_b="$SAME_BY"; _cy_w="$(rd "$SLOT" who)"
+      fi ;;
+    *) lw_clear; return 0 ;;
+  esac
+  lw_record "$_cy_b" || return 0
+  if ! cycle_find "$_cy_b"; then CYC_AT=""; return 0; fi
   # The same cycle (holder and waiters) must stand for 3 s; another restarts it.
-  if [ "$CYC_SIG" != "$BLK_PID|$CYC_WS" ]; then CYC_SIG="$BLK_PID|$CYC_WS"; CYC_AT=""; fi
+  if [ "$CYC_SIG" != "$_cy_b|$CYC_WS" ]; then CYC_SIG="$_cy_b|$CYC_WS"; CYC_AT=""; fi
   [ -n "$CYC_AT" ] || CYC_AT="$(date +%s)"
   [ $(( $(date +%s) - CYC_AT )) -ge 3 ] || return 0
   if cycle_victim; then
     printf "gate: %s would wait for %s (pid %s) in %s, whose run waits back on a lane this gate's caller holds — a lane-nesting deadlock — stopped before it started\n" \
-      "$WHO" "$BLK_WHO" "$BLK_PID" "${ROOT##*/}" >&2
+      "$WHO" "$_cy_w" "$_cy_b" "${ROOT##*/}" >&2
     release; exit 124
   fi
   if [ "$CYC_SAID" != "$CYC_VICTIM" ]; then
