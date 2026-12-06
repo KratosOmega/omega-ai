@@ -170,6 +170,10 @@ is `STUDIO_STORY`:
   `ran past the gate cap`; the line names the cap, the load readings and,
   when the gate already ran it again under load, both durations; the gate
   retries on its own, so never run it again yourself), then end the turn.
+  A nested gate also exits 124 before it starts when it breaks a lane-nesting
+  deadlock between two projects (#132; its line ends `— a lane-nesting deadlock —
+  stopped before it started`): the same Stop, quoting that line; it is no
+  timeout, and running it again rebuilds the same cycle.
   A bare `studio-test` (no arguments) inside a unit may exit 124 without
   starting: its line ends `— stopped before it started: set gate_covers_tests,
   or run the suite in shards`, because the suite's learned median × 1.2 is

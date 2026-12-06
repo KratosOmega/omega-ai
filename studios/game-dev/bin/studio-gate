@@ -316,6 +316,17 @@ elif [ -n "${STUDIO_GATE_HELD:-}${STUDIO_GATE_MACH_HELD:-}" ]; then
 fi
 if [ -n "$REENTER_BY" ]; then
   [ "$WINDOWED" = 0 ] || printf "gate: windowed: nested under pid %s's gate — no window of its own\n" "$REENTER_BY" >&2
+  # Through an ancestor further up, the environment names the middle gate (of
+  # another project): the command gets the holder's, as run_once gives it.
+  if [ "$REENTER_BY" != "${STUDIO_GATE_HELD:-}" ]; then
+    STUDIO_GATE_HELD="$REENTER_BY"; export STUDIO_GATE_HELD
+    if [ "$(lock_pid)" = "$REENTER_BY" ]; then
+      STUDIO_GATE_LANE=main; export STUDIO_GATE_LANE; unset STUDIO_GATE_DEMOTE
+    else
+      STUDIO_GATE_LANE=short; STUDIO_GATE_DEMOTE="$ROOT/.studio/gate.short.demote.$REENTER_BY"
+      export STUDIO_GATE_LANE STUDIO_GATE_DEMOTE
+    fi
+  fi
   # A launcher's nonce (studio-setup under a short-lane parent, review 6): this
   # pid runs the command now, so its run marker says so before the exec.
   if [ -n "${STUDIO_GATE_RUN_NONCE:-}" ]; then
@@ -331,7 +342,7 @@ fi
 # its gate.wantx reservation (review 7). Others' markers go only when their pid
 # is dead: a live non-gate pid is a re-entry that exec'd into its command, whose
 # launcher still waits for that marker (the nonce covers pid reuse).
-rm -f "$RUNMARK" "$WAITERS/$$" "$LIGHT/$$" "$WANTW/$$" "$SLOTWAIT/$$" "$WANTX/$$" "$OPEN/$$"
+rm -f "$RUNMARK" "$WAITERS/$$" "$LIGHT/$$" "$WANTW/$$" "$SLOTWAIT/$$" "$WANTX/$$" "$OPEN/$$" "$LWAIT/$$" "$LWAIT/.$$.tmp"
 for _rm in "$ROOT"/.studio/gate.run.*; do
   [ -f "$_rm" ] || continue
   alive "${_rm##*.}" || rm -f "$_rm"
@@ -896,13 +907,15 @@ release() {
 # waiter whose holder still holds that project's lane (dead records are
 # dropped). The cycle's newest waiter (the latest `since`, then the higher pid)
 # stops, once the same cycle has stood for 3 s (so a run ending between two reads
-# is never one): one `gate: <who> would wait for … — a lane-nesting deadlock —
+# is never one; a short caller refused the slot for a reason that can pass on its
+# own, `slot busy`, `load …`, `same worktree` or a reservation, has a second way
+# in and checks nothing): one `gate: <who> would wait for … — a lane-nesting deadlock —
 # stopped before it started` line and exit 124, before its command ever ran (no
 # row). Its caller then ends, its lane frees, and the others run. The others say
 # once that they wait for it. A machine dir that cannot be written keeps no
 # record: no check, the wait is today's.
-LW_SINCE=""; LW_HOLDER=""; CYC_AT=""; CYC_SAID=""; CYC_WS=""
-lw_clear() { [ -z "$LW_SINCE" ] || rm -f "$LWAIT/$$"; LW_SINCE=""; LW_HOLDER=""; CYC_AT=""; CYC_SAID=""; }
+LW_SINCE=""; LW_HOLDER=""; CYC_AT=""; CYC_SIG=""; CYC_SAID=""; CYC_WS=""
+lw_clear() { [ -z "$LW_SINCE" ] || rm -f "$LWAIT/$$"; LW_SINCE=""; LW_HOLDER=""; CYC_AT=""; CYC_SIG=""; CYC_SAID=""; }
 # lw_record HOLDER — write (or rewrite) this gate's record; 1 when it cannot.
 lw_record() {
   [ -n "$LW_SINCE" ] || LW_SINCE="$(date +%s)"
@@ -965,8 +978,14 @@ cycle_victim() {
 cycle_poll() {
   [ -n "${STUDIO_GATE_HELD:-}${STUDIO_GATE_MACH_HELD:-}" ] || return 0
   [ -n "$BLK_PID" ] && [ "$BLK_NOTE" != ", reserved" ] || { CYC_AT=""; return 0; }
+  # A short caller refused the slot for a reason that can pass without the main
+  # holder (the slot's holder ends, the load drops, a reservation is served)
+  # has a second way in: its wait is no edge to that holder alone (review 1).
+  case "$REASON" in ''|iso|"beside "*) ;; *) CYC_AT=""; return 0 ;; esac
   lw_record "$BLK_PID" || return 0
   if ! cycle_find "$BLK_PID"; then CYC_AT=""; return 0; fi
+  # The same cycle (holder and waiters) must stand for 3 s; another restarts it.
+  if [ "$CYC_SIG" != "$BLK_PID|$CYC_WS" ]; then CYC_SIG="$BLK_PID|$CYC_WS"; CYC_AT=""; fi
   [ -n "$CYC_AT" ] || CYC_AT="$(date +%s)"
   [ $(( $(date +%s) - CYC_AT )) -ge 3 ] || return 0
   if cycle_victim; then
