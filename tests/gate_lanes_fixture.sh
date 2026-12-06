@@ -37,6 +37,8 @@
 #   LANES_RC=N           exit N (default 0)
 #   LANES_TRAP=1         ignore TERM
 #   LANES_NEST=1         run `sh $LANES_GATE inner -- true` inside the run
+#   LANES_NEST_IN=DIR    run `sh $LANES_GATE inner -- sh $LANES_STUB` from DIR inside the
+#                        run (a nested gate in another project; the same tag and knobs)
 #   LANES_DEMOTE=REASON  in the slot (STUDIO_GATE_DEMOTE set): write REASON to the
 #                        demote file and exit 1
 #   LANES_DEMOTE_SLEEP=N with LANES_DEMOTE: sleep N s after writing it, then exit 1
@@ -51,6 +53,7 @@ lanes_stub_text() {
 _t="${LANES_TAG:-t}"
 printf 's %s %s %s %s %s %s\n' "$_t" "${STUDIO_GATE_LANE:--}" "$(ps -o nice= -p $$ | tr -d ' ')" "$$" "${STUDIO_GATE_DEMOTE:-none}" "$(pwd -P)" >> "$LANES_MARKS"
 [ -z "${LANES_NEST:-}" ] || sh "$LANES_GATE" inner -- true
+[ -z "${LANES_NEST_IN:-}" ] || ( cd "$LANES_NEST_IN" && LANES_NEST_IN= sh "$LANES_GATE" inner -- sh "$LANES_STUB" )
 [ -z "${LANES_LEAK:-}" ] || [ "${STUDIO_GATE_LANE:-}" != short ] || : > "$LANES_HOLD_DIR/leaked"
 if [ -n "${LANES_DEMOTE:-}" ] && [ -n "${STUDIO_GATE_DEMOTE:-}" ]; then
   printf '%s\n' "$LANES_DEMOTE" > "$STUDIO_GATE_DEMOTE"
@@ -81,7 +84,7 @@ lanes_init() {
   STUDIO_MACHINE_DIR="$TMP/machine"; rm -rf "$STUDIO_MACHINE_DIR"; export STUDIO_MACHINE_DIR
   unset STUDIO_START_DIR STUDIO_GATE_HELD STUDIO_GATE_MACH_HELD STUDIO_GATE_LANE STUDIO_GATE_DEMOTE STUDIO_UNIT_TAG \
         STUDIO_GATE_MINUTES STUDIO_GATE_SECONDS STUDIO_GATE_SHORT_SECONDS \
-        LANES_TAG LANES_SLEEP LANES_HOLD LANES_RC LANES_TRAP LANES_NEST LANES_DEMOTE LANES_DEMOTE_SLEEP LANES_LEAK
+        LANES_TAG LANES_SLEEP LANES_HOLD LANES_RC LANES_TRAP LANES_NEST LANES_NEST_IN LANES_DEMOTE LANES_DEMOTE_SLEEP LANES_LEAK
   OMEGA_STUDIO_ROOT="$LS"; STUDIO_GATE_POLL_SECONDS=0.1; STUDIO_GATE_LOADAVG=0; STUDIO_GATE_PHYS_CORES=4
   export OMEGA_STUDIO_ROOT STUDIO_GATE_POLL_SECONDS STUDIO_GATE_LOADAVG STUDIO_GATE_PHYS_CORES \
          LANES_MARKS LANES_HOLD_DIR LANES_GATE LANES_STUB
