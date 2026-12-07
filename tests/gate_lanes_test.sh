@@ -23,7 +23,7 @@ mk_tmp gate_lanes_test
 trap 'rm_tmp "$TMP"' EXIT
 . "$REPO_ROOT/tests/gate_lanes_fixture.sh"
 
-before_each() { lanes_init; }
+before_each() { lanes_init; rm -f "$TMP"/nest-go-*; }
 
 # gtf — the project's gate.times.
 gtf() { printf '%s\n' "$LR/.studio/gate.times"; }
@@ -1625,6 +1625,127 @@ test_machine_dir_unwritable_fails_open() {
   assert_contains "$TMP/err.u" '^gate: machine dir .*/not-a-dir/m cannot be created — running without a machine slot$' "one line says so"
 }
 
+# #132: lane nesting across projects.
+# lanes_nest_bg TAG FROM INTO — a gate run (who outer) in FROM whose command marks
+# `o TAG`, holds until $TMP/nest-go-TAG exists, then runs a nested gate (who inner)
+# in INTO around the stub (which holds on TAG's hold file).
+lanes_nest_bg() {
+  lanes_bg "$1" "$2" -- sh "$LANES_GATE" outer -- sh -c '
+    printf "o %s\n" "$LANES_TAG" >> "$LANES_MARKS"
+    i=0; while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    cd "$2" && exec sh "$3" inner -- sh "$4"' sh "$TMP/nest-go-$1" "$3" "$LANES_GATE" "$LANES_STUB"
+}
+# The two-project cycle: h holds A's lane and nests into B; r holds B's lane and
+# nests into A. One nested gate stops (124, one line), and the other then runs.
+test_lanes_nesting_cycle_stops_one_side() {
+  lanes_repo cya; PA="$LR"; lanes_repo cyb; PB="$LR"
+  lanes_go h; lanes_go r
+  lanes_nest_bg h "$PA" "$PB"; lanes_nest_bg r "$PB" "$PA"
+  lanes_wait_mark '^o h$'; lanes_wait_mark '^o r$'
+  : > "$TMP/nest-go-h"; : > "$TMP/nest-go-r"
+  _rh="$(lanes_done h)"; _rr="$(lanes_done r)"
+  assert_eq "0 124" "$(printf '%s\n%s\n' "$_rh" "$_rr" | sort -n | tr '\n' ' ' | sed 's/ $//')" "one side stops with 124 and the other runs (h=$_rh r=$_rr)"
+  if [ "$_rh" = 124 ]; then _v=h; _k=r; _vp=cyb; else _v=r; _k=h; _vp=cya; fi
+  assert_contains "$TMP/err.$_v" "^gate: inner would wait for outer (pid [0-9][0-9]*) in $_vp, whose run waits back on a lane this gate's caller holds — a lane-nesting deadlock — stopped before it started\$" "the stopped side says why, in one line"
+  assert_eq "0 1" "$(starts "$_v") $(starts "$_k")" "only the other side's nested command ran"
+  assert_contains "$TMP/err.$_k" '^gate: waiting for outer (pid [0-9][0-9]*)' "the other side waited for the lane"
+  assert_eq "" "$(ls "$STUDIO_MACHINE_DIR/lane.waits" 2>/dev/null)" "no wait record is left"
+}
+# A → B → A: a gate nested back into a project an ancestor gate holds re-enters
+# that hold, like a direct re-entry; it never waits on its own grandparent.
+test_lanes_nesting_back_into_own_project_reenters() {
+  lanes_repo rea; PA="$LR"; lanes_repo reb; PB="$LR"
+  lanes_go g
+  lanes_bg g "$PA" -- sh "$LANES_GATE" outer -- sh -c '
+    cd "$1" && exec sh "$2" mid -- sh -c '"'"'cd "$1" && exec sh "$2" inner -- sh "$3"'"'"' sh "$3" "$2" "$4"' \
+    sh "$PB" "$LANES_GATE" "$PA" "$LANES_STUB"
+  assert_eq 0 "$(lanes_done g)" "the grandchild in the grandparent's project runs"
+  assert_eq 1 "$(starts g)" "the innermost command ran"
+  assert_not_contains "$TMP/err.g" 'waiting' "nobody waited on the grandparent"
+  assert_not_contains "$TMP/err.g" 'deadlock' "and no deadlock was reported"
+}
+# No cycle, no stop: h (A) nests into B, held by r; r nests into C, held by a
+# plain run q. Both nested gates wait well past the cycle check's 3 s, then run.
+test_lanes_nested_wait_without_cycle_still_waits() {
+  lanes_repo nwa; PA="$LR"; lanes_heavy "$PA" 3; lanes_repo nwb; PB="$LR"; lanes_repo nwc; PC="$LR"
+  # h's outer run needs a third machine slot (q and r's outer run hold two).
+  lanes_hold q "$PC"; lanes_wait_mark '^s q$'
+  lanes_go r; lanes_go h
+  lanes_nest_bg r "$PB" "$PC"; lanes_wait_mark '^o r$'; : > "$TMP/nest-go-r"
+  lanes_wait_err r '^gate: waiting for hold'
+  lanes_nest_bg h "$PA" "$PB"; lanes_wait_mark '^o h$'; : > "$TMP/nest-go-h"
+  lanes_wait_err h '^gate: waiting for outer'
+  sleep 5
+  assert_eq "0 0" "$(starts r) $(starts h)" "both still wait"
+  lanes_unhold q
+  assert_eq "0 0 0" "$(lanes_done q) $(lanes_done r) $(lanes_done h)" "then all three run"
+  assert_not_contains "$TMP/err.r" 'deadlock' "no deadlock for r"
+  assert_not_contains "$TMP/err.h" 'deadlock' "no deadlock for h"
+  assert_eq "no no" "$(lanes_overlap q r) $(lanes_overlap r h)" "each project's lane held one run at a time"
+}
+
+# Review 1: a short check refused the slot (`slot busy`) still has a way in once
+# the slot frees, so its wait is no deadlock even though the main holder x's
+# nested gate waits on y, its own caller: nobody stops; all run once s ends.
+test_lanes_nesting_short_waiter_with_a_way_in_never_stops() {
+  lanes_repo ow; PA="$LR"; W1="$(lanes_wt w1)"; W2="$(lanes_wt w2)"; W3="$(lanes_wt w3)"
+  lanes_repo owb; PB="$LR"
+  lanes_gut s "$W2"; lanes_wait_mark '^s s '
+  lanes_go y; lanes_go x
+  lanes_bg y "$PB" -- sh "$LANES_GATE" outer -- sh -c '
+    printf "o %s\n" "$LANES_TAG" >> "$LANES_MARKS"
+    i=0; while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    cd "$2" && exec sh "$3" --file tests/unit/a.gd' sh "$TMP/nest-go-y" "$W3" "$BIN/studio-test"
+  lanes_wait_mark '^o y$'
+  lanes_bg x "$W1" -- env LANES_NEST_IN="$PB" sh "$BIN/studio-test"
+  lanes_wait_err x '^gate: waiting for outer'
+  : > "$TMP/nest-go-y"
+  lanes_wait_err y 'short lane: slot busy'
+  sleep 5
+  assert_not_contains "$TMP/err.y" 'deadlock' "the short check with a way in is never stopped"
+  assert_not_contains "$TMP/err.x" 'deadlock' "nor is the main holder's nested gate"
+  lanes_go s
+  assert_eq "0 0 0" "$(lanes_done s) $(lanes_done y) $(lanes_done x)" "once the slot frees, all three run"
+}
+# Review 2: a re-entry through an ancestor further up passes on the holder's
+# environment (its pid and lane), not the middle gate's of another project.
+test_lanes_nesting_reentry_passes_the_holders_env() {
+  lanes_repo rva; PA="$LR"; lanes_repo rvb; PB="$LR"
+  printf '#!/bin/sh\nprintf "%%s %%s %%s\\n" "$STUDIO_GATE_HELD" "$STUDIO_GATE_LANE" "${STUDIO_GATE_DEMOTE:-none}" > "%s"\n' "$TMP/env-out" > "$TMP/envdump.sh"
+  lanes_bg g "$PA" -- sh "$LANES_GATE" outer -- sh -c '
+    cd "$1" && exec sh "$2" mid -- sh -c '"'"'cd "$1" && exec sh "$2" inner -- sh "$3"'"'"' sh "$3" "$2" "$4"' \
+    sh "$PB" "$LANES_GATE" "$PA" "$TMP/envdump.sh"
+  assert_eq 0 "$(lanes_done g)" "the grandchild runs"
+  assert_eq "$(cat "$TMP/pid.g") main none" "$(cat "$TMP/env-out" 2>/dev/null)" "it sees the grandparent's hold: its pid, the main lane, no demote file"
+}
+
+# Review 1, round 2: a short check refused for `same worktree` (the main holder
+# x runs in its worktree) has no other way in: a real cycle through it is still
+# caught. x (a suite in A's checkout) nests into B, held by y; y nests a GUT
+# check back into A's checkout.
+test_lanes_nesting_cycle_through_a_same_worktree_short_waiter() {
+  lanes_repo sw; PA="$LR"; : > "$PA/override.cfg"
+  lanes_repo swb; PB="$LR"
+  lanes_go y; lanes_go x
+  lanes_bg y "$PB" -- sh "$LANES_GATE" outer -- sh -c '
+    printf "o %s\n" "$LANES_TAG" >> "$LANES_MARKS"
+    i=0; while [ ! -f "$1" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    cd "$2" && exec sh "$3" --file tests/unit/a.gd' sh "$TMP/nest-go-y" "$PA" "$BIN/studio-test"
+  lanes_wait_mark '^o y$'
+  lanes_bg x "$PA" -- env LANES_NEST_IN="$PB" sh "$BIN/studio-test"
+  lanes_wait_err x '^gate: waiting for outer'
+  : > "$TMP/nest-go-y"
+  # x's stub ignores its nested gate's status, so x ends 0 either way; y's GUT
+  # check is y's command, so y ends 124 exactly when that check is the one stopped.
+  _rx="$(lanes_done x)"; _ry="$(lanes_done y)"
+  case "$_rx $_ry" in *timeout*) _end=hung ;; *) _end=ended ;; esac
+  assert_eq ended "$_end" "the cycle breaks: both sides end (x=$_rx y=$_ry)"
+  assert_contains "$TMP/err.y" 'short lane: same worktree' "the short check was refused for the shared worktree"
+  assert_eq 1 "$(cat "$TMP/err.x" "$TMP/err.y" | grep -c 'a lane-nesting deadlock — stopped before it started$')" "exactly one gate stopped"
+  _ys=0; grep -q 'a lane-nesting deadlock — stopped before it started$' "$TMP/err.y" && _ys=124
+  assert_eq "0 $_ys" "$_rx $_ry" "x ends 0; y ends 124 only when its check was the one stopped"
+}
+
 run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lanes_drain_and_no_starvation \
   test_lanes_three_way_never_overlaps_exclusive test_lanes_same_worktree_gut_goes_main \
   test_lanes_node_beside_suite_same_worktree test_lanes_second_node_same_worktree_waits \
@@ -1659,4 +1780,7 @@ run_tests test_lanes_beside_shareable test_lanes_never_beside_exclusive test_lan
   test_machine_one_since_per_wait test_machine_own_leftovers_and_untakeable_slot \
   test_machine_nested_gate_ignores_reservation \
   test_machine_starved_window_drops_its_reservation test_machine_untakeable_slot_fails_open_and_nests test_machine_mach_held_needs_an_ancestor \
-  test_machine_ancestor_check_survives_empty_ps test_machine_unremovable_window_marker_fails_open
+  test_machine_ancestor_check_survives_empty_ps test_machine_unremovable_window_marker_fails_open \
+  test_lanes_nesting_cycle_stops_one_side test_lanes_nesting_back_into_own_project_reenters test_lanes_nested_wait_without_cycle_still_waits \
+  test_lanes_nesting_short_waiter_with_a_way_in_never_stops test_lanes_nesting_reentry_passes_the_holders_env \
+  test_lanes_nesting_cycle_through_a_same_worktree_short_waiter
