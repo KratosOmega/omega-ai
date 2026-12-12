@@ -28,7 +28,7 @@
 # or a new worktree (new git dir), runs again.
 # gate: log .studio/reports/gate-<stamp>.log; exits with studio-gate's status.
 #   green -> stdout `gate_command: green — log <path>`
-#   red   -> stderr `gate_command exit <n> — log <path>` (124: the log's `gate: … — stopped` line first)
+#   red   -> stderr `gate_command exit <n> — log <path>` (124/125: the log's `gate: … — stopped` / `studio-gate: runaway` line first)
 #
 # Exit (setup): 0 ran green, marker matched, or worktree_setup unset (silent) ·
 #   1 failed or timed out, one stderr line
@@ -108,6 +108,9 @@ if [ "$VERB" = gate ]; then
   fi
   if [ "$rc" -eq 124 ]; then
     grep '^gate: .*— stopped' "$LOG" 2>/dev/null | tail -n 1 >&2
+  fi
+  if [ "$rc" -eq 125 ]; then
+    grep '^studio-gate: runaway — ' "$LOG" 2>/dev/null | tail -n 1 >&2
   fi
   printf 'gate_command exit %s — log %s\n' "$rc" "$LOG" >&2
   exit "$rc"

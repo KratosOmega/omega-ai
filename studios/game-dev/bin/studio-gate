@@ -14,6 +14,8 @@
 #     seconds; it applies only while STUDIO_GATE_MINUTES caps the run. Also the
 #     operator's override: `studio-overnight say … --task T<n> --env
 #     STUDIO_GATE_SECONDS=<n>` has the runner export it into T<n>'s units (#131).
+#   STUDIO_GATE_TREE_POLL_SECONDS (default 2) — the runaway guard's sampling
+#     interval (below); a value that is not a number reads as 2.
 #   STUDIO_GATE_SHORT_SECONDS (default 300) — the short slot's cap in seconds
 #     (a non-digit value reads as 300).
 #   STUDIO_GATE_LEARNED_FLOOR_SECONDS (default 900) — the learned cap's floor in
@@ -180,10 +182,25 @@
 # main:retry. A pass prints `gate: <who> passed on the retry (…)`; a second cap
 # stop prints `gate: <who> timed out twice — <s1> s under load …, then <s2> s
 # exclusive under load … (busy at <t>) — stopped` and exits 124.
+# Runaway guard: while the command runs, a sampler reads its whole process tree
+# (the child, its descendants, the members of its process group) from one
+# `ps -A -o pid=,ppid=,pgid=,rss=,stat=` snapshot every STUDIO_GATE_TREE_POLL_SECONDS
+# (2 s). Past STUDIO_GATE_MAX_PROCS processes (default 64) or
+# STUDIO_GATE_MAX_RSS_MB of summed RSS (default 24576, 24 GB) — a whole
+# number each, 0 turns that cap off, anything else reads as the default — it
+# freezes the tree (STOP), TERMs it, KILLs what is left after a 5 s grace,
+# and the gate prints `studio-gate: runaway — <n> processes / <x> GB in the
+# gated command's tree (cap <N> / <X> GB); killed` and exits 125 (rc 125 in
+# gate.times; never retried or demoted). A legitimate sharded suite (GUT shards,
+# a vitest pool, the shells between) stays well under both; a command that
+# re-spawns itself (2026-12-12: 259 Godot processes, 38 GB, swap full) does
+# not. A nested gate execs, so the outermost gate's sampler covers its tree; a
+# run outside a .studio/ project has no gate and no guard.
 # Exit: the command's status · 2 usage · 128+n when TERM/INT/HUP ended it (one
 # landing after the command ended keeps its status and row) · 124 when
 # STUDIO_GATE_MINUTES stopped the run (twice, when it was retried), or when a
-# nested gate stopped before it started to break a lane-nesting deadlock (#132).
+# nested gate stopped before it started to break a lane-nesting deadlock (#132)
+# · 125 when the runaway guard killed the command's tree.
 # With no .studio/ project there is nothing to protect: the command just runs.
 
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
@@ -888,6 +905,8 @@ lane_release() {
   OWNED=0; OWN_DIR=""
 }
 release() {
+  [ -z "${SAMPLER:-}" ] || kill "$SAMPLER" 2>/dev/null
+  [ -z "${RUNAWAY_F:-}" ] || rm -f "$RUNAWAY_F" "$TREE_DONE"
   lane_release; rm -f "$WANTX/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK" "$WAITERS/$$" "$LWAIT/$$"
   if [ -n "$REG" ]; then rm -f "$REG/$$"; rmdir "$REG" 2>/dev/null; fi
 }
@@ -1109,6 +1128,151 @@ fi
 case "${STUDIO_GATE_SHORT_SECONDS:-300}" in ''|*[!0-9]*) SHORT_SECS=300 ;; *) SHORT_SECS="$(decimal "${STUDIO_GATE_SHORT_SECONDS:-300}")" ;; esac
 ATT_SECS=""; ATT_SHORT=0; SHORT_CAPPED=0
 on_cap() { if [ "$RUNNING" = 1 ] && alive "$CHILD"; then if [ "$ATT_SHORT" = 1 ]; then SHORT_CAPPED=1; else CAPPED=1; fi; on_signal 124; fi; }
+
+# ---- runaway guard (the tree cap) ----
+# While the command runs, a sampler (a subshell of this gate, outside the
+# command's process group) reads one ps snapshot every TREE_POLL seconds and
+# sums the command's tree: the child, its descendants and the members of its
+# process group (a group member whose parent died is reparented away from the
+# tree, but keeps the group). Past MAX_PROCS processes or MAX_RSS_MB of summed
+# RSS (either cap; 0 = that cap off) it writes `<n> <kb>` to RUNAWAY_F, freezes
+# the tree (STOP, re-read until no new member appears), sends this gate USR1,
+# then TERM + CONT, and after a 5 s grace KILLs what is left, re-reading the
+# tree each round. It ignores TERM while it kills, so a gate ended mid-kill
+# never leaves a frozen tree; otherwise it stops with the run (tree_guard_stop)
+# or, like the cap timer, once the gate is gone.
+case "${STUDIO_GATE_MAX_PROCS:-}" in ''|*[!0-9]*) MAX_PROCS=64 ;; *) MAX_PROCS="$(decimal "$STUDIO_GATE_MAX_PROCS")" ;; esac
+case "${STUDIO_GATE_MAX_RSS_MB:-}" in ''|*[!0-9]*) MAX_RSS_MB=24576 ;; *) MAX_RSS_MB="$(decimal "$STUDIO_GATE_MAX_RSS_MB")" ;; esac
+case "${STUDIO_GATE_TREE_POLL_SECONDS:-}" in
+  ''|.|*[!0-9.]*|*.*.*) TREE_POLL=2 ;;
+  *) TREE_POLL="$STUDIO_GATE_TREE_POLL_SECONDS" ;;
+esac
+RUNAWAY_F="$ROOT/.studio/gate.runaway.$$"; RUNAWAY=0; SAMPLER=""
+# TREE_DONE: written when the command has ended; the sampler checks it every
+# poll, so it ends even when the gate's TERM is lost (a TERM that lands in the
+# forked subshell before its trap is set: dash drops it).
+TREE_DONE="$ROOT/.studio/gate.tree.$$"
+# gate_here — in a helper subshell (the cap timer, the sampler): true while the
+# gate that started it is alive and still its parent. _me is the subshell's own
+# pid (the parent of its first background sleep): a gate SIGKILLed by a parent
+# that never reaps it stays a zombie, so `kill -0 $$` alone still succeeds.
+gate_here() {
+  kill -0 $$ 2>/dev/null || return 1
+  [ -n "$_me" ] || return 0
+  _pp="$(ps -o ppid= -p "$_me" 2>/dev/null | tr -d ' ')"
+  [ -z "$_pp" ] || [ "$_pp" = "$$" ]
+}
+# tree_rows ROOT [PIDS] — `<pid> <rss kb>` for ROOT, the members of the process
+# group ROOT leads, PIDS (still present), and every descendant of these; one ps
+# snapshot, zombies left out (they hold no memory and cannot be signalled away).
+tree_rows() {
+  # awk -v refuses a value with a newline in it ("newline in string"): PIDS go as one line.
+  _tr_x="$(printf '%s' "${2:-}" | tr '\n' ' ')"
+  ps -A -o pid= -o ppid= -o pgid= -o rss= -o stat= 2>/dev/null | awk -v r="$1" -v x="$_tr_x" '
+    $5 ~ /^Z/ { next }
+    { kid[$2] = kid[$2] " " $1; rss[$1] = $4; live[$1] = 1; if ($3 == r) q = q " " $1 }
+    END {
+      q = r " " x q
+      while (q != "") { n = split(q, a, " "); q = ""
+        for (i = 1; i <= n; i++) { p = a[i]
+          if (!(p in live) || (p in out)) continue
+          out[p] = 1; print p, rss[p] + 0; q = q kid[p] } }
+    }'
+}
+# tree_over N KB — N processes or KB of RSS is past a cap.
+tree_over() {
+  { [ "$MAX_PROCS" -gt 0 ] && [ "$1" -gt "$MAX_PROCS" ]; } \
+    || { [ "$MAX_RSS_MB" -gt 0 ] && [ "$2" -gt $((MAX_RSS_MB * 1024)) ]; }
+}
+# runaway_kill N KB — in the sampler: record, freeze, tell the gate, TERM, KILL.
+runaway_kill() {
+  trap '' TERM
+  printf '%s %s\n' "$1" "$2" > "$RUNAWAY_F"
+  _rk_p="$(tree_rows "$CHILD" | awk '{ print $1 }')"; _rk_i=0
+  while [ -n "$_rk_p" ] && [ "$_rk_i" -lt 5 ]; do
+    kill -STOP $_rk_p 2>/dev/null
+    _rk_n="$(tree_rows "$CHILD" "$_rk_p" | awk '{ print $1 }')"
+    [ "$(printf '%s\n' "$_rk_n" | wc -l | tr -d ' ')" != "$(printf '%s\n' "$_rk_p" | wc -l | tr -d ' ')" ] || { _rk_p="$_rk_n"; break; }
+    _rk_p="$_rk_n"; _rk_i=$((_rk_i + 1))
+  done
+  kill -USR1 $$ 2>/dev/null
+  [ -z "$_rk_p" ] || { kill -TERM $_rk_p 2>/dev/null; kill -CONT $_rk_p 2>/dev/null; }
+  _rk_i=0
+  while [ "$_rk_i" -lt 25 ]; do
+    _rk_n="$(tree_rows "$CHILD" "$_rk_p" | awk '{ print $1 }')"
+    [ -n "$_rk_n" ] || return 0
+    sleep 0.2; _rk_i=$((_rk_i + 1))
+  done
+  _rk_i=0
+  while [ "$_rk_i" -lt 10 ]; do
+    _rk_n="$(tree_rows "$CHILD" "$_rk_p" | awk '{ print $1 }')"
+    [ -n "$_rk_n" ] || return 0
+    kill -KILL $_rk_n 2>/dev/null
+    _rk_p="$_rk_p $_rk_n"
+    sleep 0.2; _rk_i=$((_rk_i + 1))
+  done
+}
+# proc_running PID — PID is a process that has not exited (a zombie has: kill -0
+# still succeeds on one until its parent reaps it).
+proc_running() {
+  _pr="$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ')"
+  case "$_pr" in ''|Z*) return 1 ;; esac
+}
+# tree_guard_start — after the launch: the sampler, unless both caps are off.
+tree_guard_start() {
+  SAMPLER=""
+  { [ "$MAX_PROCS" -gt 0 ] || [ "$MAX_RSS_MB" -gt 0 ]; } || return 0
+  rm -f "$TREE_DONE"
+  ( _s=""; _me=""
+    trap '[ -z "$_s" ] || kill "$_s" 2>/dev/null; exit 0' TERM
+    sleep "$TREE_POLL" & _s=$!; _me="$(ps -o ppid= -p "$_s" 2>/dev/null | tr -d ' ')"; wait "$_s"; _s=""
+    while [ ! -f "$TREE_DONE" ] && gate_here; do
+      set -- $(tree_rows "$CHILD" | awk '{ n++; k += $2 } END { print n + 0, k + 0 }')
+      # An empty read (ps failed) is no tree: the next poll tries again.
+      if [ "${1:-0}" -gt 0 ] && tree_over "$1" "$2"; then runaway_kill "$1" "$2"; exit 0; fi
+      sleep "$TREE_POLL" & _s=$!; wait "$_s"; _s=""
+    done
+  ) < /dev/null > /dev/null 2>&1 &
+  SAMPLER=$!
+}
+# tree_guard_stop — after the command ended: a sampler that found a runaway
+# (RUNAWAY_F, written before it touches the tree) is waited for until its kill
+# is done; else it is stopped. A runaway sets SIGSTATUS 125 and prints the line.
+tree_guard_stop() {
+  if [ -n "$SAMPLER" ]; then
+    if [ "$RUNAWAY" = 1 ] || [ -f "$RUNAWAY_F" ]; then
+      # A trap (USR1) ends a wait early (> 128); a reaped sampler's pid is never waited on again.
+      wait "$SAMPLER"; _tg_w=$?
+      while [ "$_tg_w" -gt 128 ] && alive "$SAMPLER"; do wait "$SAMPLER"; _tg_w=$?; done
+    else
+      # The done file, then TERM; a sampler still running after ~1 s (a lost TERM,
+      # mid-sleep) is KILLed with its sleep, so the gate never waits on it unbounded
+      # and leaves nothing behind. Reaped either way.
+      : > "$TREE_DONE" 2>/dev/null
+      kill "$SAMPLER" 2>/dev/null
+      _tg_i=0
+      while proc_running "$SAMPLER" && [ "$_tg_i" -lt 10 ]; do sleep 0.1; _tg_i=$((_tg_i + 1)); done
+      if proc_running "$SAMPLER"; then
+        kill -KILL $(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$SAMPLER" '$2 == p { print $1 }') "$SAMPLER" 2>/dev/null
+      fi
+      wait "$SAMPLER" 2>/dev/null
+    fi
+    SAMPLER=""
+  fi
+  rm -f "$TREE_DONE"
+  [ -f "$RUNAWAY_F" ] || return 0
+  RUNAWAY=1; SIGSTATUS=125; CAPPED=0; SHORT_CAPPED=0
+  read -r _tg_n _tg_kb < "$RUNAWAY_F" 2>/dev/null
+  rm -f "$RUNAWAY_F"
+  printf "studio-gate: runaway — %s processes / %s GB in the gated command's tree (cap %s / %s GB); killed\n" \
+    "${_tg_n:-?}" "$(awk -v k="${_tg_kb:-0}" 'BEGIN { printf "%.1f", k / 1048576 }')" \
+    "$([ "$MAX_PROCS" -gt 0 ] && echo "$MAX_PROCS" || echo off)" \
+    "$([ "$MAX_RSS_MB" -gt 0 ] && awk -v m="$MAX_RSS_MB" 'BEGIN { printf "%g", m / 1024 }' || echo off)" >&2
+}
+# The sampler's USR1: the kill has begun (the line and status come after it).
+on_runaway() { [ "$RUNNING" != 1 ] || { RUNAWAY=1; SIGSTATUS=125; }; }
+trap on_runaway USR1
+
 trap release EXIT
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
@@ -1151,7 +1315,7 @@ lane_after_run() {
 # run_once CMD… — one attempt in the lane we hold. Sets rc, SIGSTATUS, CAPPED,
 # SHORT_CAPPED and HOLD_S (the attempt's seconds, stragglers included).
 run_once() {
-  rc=0; SIGSTATUS=""; CAPPED=0; SHORT_CAPPED=0; TARGETS=""; TIMER=""
+  rc=0; SIGSTATUS=""; CAPPED=0; SHORT_CAPPED=0; TARGETS=""; TIMER=""; RUNAWAY=0; rm -f "$RUNAWAY_F"
   lane_cap
   [ -z "$ATT_SECS" ] || trap on_cap ALRM
   # `set -m` makes the child lead its own process group (pgid == its pid), so
@@ -1191,12 +1355,6 @@ run_once() {
   # first background sleep.
   if [ -n "$ATT_SECS" ]; then
     ( # A failed ps read (empty) never ends the timer: the cap must not fail open.
-      gate_here() {
-        kill -0 $$ 2>/dev/null || return 1
-        [ -n "$_me" ] || return 0
-        _pp="$(ps -o ppid= -p "$_me" 2>/dev/null | tr -d ' ')"
-        [ -z "$_pp" ] || [ "$_pp" = "$$" ]
-      }
       _end=$(( $(date +%s) + ATT_SECS ))
       sleep 1 & _k=$!; _me="$(ps -o ppid= -p "$_k" 2>/dev/null | tr -d ' ')"; wait "$_k"
       gate_here || exit 0
@@ -1208,6 +1366,7 @@ run_once() {
     ) > /dev/null 2>&1 &
     TIMER=$!
   fi
+  tree_guard_start
   [ -z "$REG" ] || printf '%s\n' "$CHILD" > "$REG/$$"
   while :; do
     wait "$CHILD"
@@ -1215,6 +1374,7 @@ run_once() {
     alive "$CHILD" || break
   done
   if [ -n "$TIMER" ]; then kill "$TIMER" 2>/dev/null; TIMER=""; fi
+  tree_guard_stop
   if [ -n "$TARGETS" ]; then
     # Hold the lane until the targets are gone: KILL stragglers after ~10 s
     # and stop waiting after ~15 s so a stuck process cannot wedge the gate.

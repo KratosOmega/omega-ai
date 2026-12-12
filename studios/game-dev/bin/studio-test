@@ -11,13 +11,16 @@
 # report; it only reads a file, so it never waits for the gate.
 # Exit: the adapter's (0 pass · 1 fail · 2 no Godot · 3 no GUT) · 4 a missing
 # test file or a misused --file (never 2: execute reads 2 as "no Godot") ·
-# 124 the gate run cap (STUDIO_GATE_MINUTES).
+# 124 the gate run cap (STUDIO_GATE_MINUTES) · 125 the gate's runaway guard
+# killed the run's process tree (STUDIO_GATE_MAX_PROCS / STUDIO_GATE_MAX_RSS_MB).
 # A bare studio-test (no arguments; #112):
 # - gate_covers_tests (project config, true|false, default false; read like
 #   gate_command, tree -> $STUDIO_START_DIR -> state root): when true and
 #   gate_command is set, the whole suite is `studio-setup gate` (one gate hold,
 #   who gate) and its status maps to studio-test's: 0 only with studio-setup's
-#   `gate_command: green` line (a 0 without it ran nothing: 2, a stop), 124 and
+#   `gate_command: green` line (a 0 without it ran nothing: 2, a stop), 124,
+#   125 with the gate's `studio-gate: runaway — …` line (a runaway kill; a bare
+#   125 from the command itself is a red suite, 1) and
 #   every status of 128 or more (a signal: 137 is a KILL, never a red suite)
 #   pass through; no temp file for studio-setup's output: 2, nothing runs;
 #   studio-setup's own refusal before the command runs (exit 2: not a git
@@ -79,6 +82,7 @@ if [ "$#" -eq 0 ]; then
       # A command that ran says `gate_command exit <n> — log …` or `gate_command: green — log …`;
       # studio-setup's own refusal, or a gate_command it resolved empty, says neither.
       _st_ran=0; grep -q '^gate_command exit ' "$_st_d/err" && _st_ran=1
+      _st_runaway=0; grep -q '^studio-gate: runaway — ' "$_st_d/err" && _st_runaway=1
       _st_green=0; grep -q '^gate_command: green' "$_st_d/out" && _st_green=1
       rm -f "$_st_d/out" "$_st_d/err"; rmdir "$_st_d" 2>/dev/null
       if [ "$_st_rc" -eq 0 ]; then
@@ -87,6 +91,7 @@ if [ "$#" -eq 0 ]; then
         exit 2
       fi
       if [ "$_st_rc" -eq 124 ] || [ "$_st_rc" -ge 128 ]; then exit "$_st_rc"; fi
+      if [ "$_st_rc" -eq 125 ] && [ "$_st_runaway" = 1 ]; then exit 125; fi
       if [ "$_st_rc" -eq 2 ] && [ "$_st_ran" = 0 ]; then exit 2; fi
       exit 1
     fi
