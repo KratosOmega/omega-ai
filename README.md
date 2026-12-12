@@ -92,11 +92,11 @@ The shim puts `studios/game-dev/bin/` on `PATH`. From a Godot project root:
 
 | Verb | Does | Exit codes |
 |---|---|---|
-| `studio-test [PATH] \| <test.gd>… \| --file A.gd[,B.gd…]` | GUT headless with the project's `.gutconfig.json` (root or `tests/`), so its hooks run; JUnit XML and log in `.studio/reports/`. `--file` (repeatable, or a comma list), or test files given as arguments, runs only those scripts. A bare run (no arguments) with `gate_covers_tests: true` in `.studio/config.json` runs the project's `gate_command` instead (`studio-setup gate`: one gate hold; the command's failure is 1, a signal's 128+n passes through, and a refusal by `studio-setup` itself is 2, a stop); without it, inside an overnight unit, a bare run whose learned median × 1.2 is past the gate cap stops before it starts (124, `set gate_covers_tests, or run the suite in shards`) | 0 pass · 1 failures, no tests run, crash, or a failed import · 2 no Godot · 3 GUT missing · 4 missing test file · 124 gate run cap |
+| `studio-test [PATH] \| <test.gd>… \| --file A.gd[,B.gd…]` | GUT headless with the project's `.gutconfig.json` (root or `tests/`), so its hooks run; JUnit XML and log in `.studio/reports/`. `--file` (repeatable, or a comma list), or test files given as arguments, runs only those scripts. A bare run (no arguments) with `gate_covers_tests: true` in `.studio/config.json` runs the project's `gate_command` instead (`studio-setup gate`: one gate hold; the command's failure is 1, a signal's 128+n passes through, and a refusal by `studio-setup` itself is 2, a stop); without it, inside an overnight unit, a bare run whose learned median × 1.2 is past the gate cap stops before it starts (124, `set gate_covers_tests, or run the suite in shards`) | 0 pass · 1 failures, no tests run, crash, or a failed import · 2 no Godot · 3 GUT missing · 4 missing test file · 124 gate run cap · 125 gate runaway guard |
 | `studio-test --slowest [N]` | The N slowest files and tests of the last report (default 10); reads only, never waits for the gate | 0 · 1 no report, or a bad N |
-| `studio-run [--scene S] [--seconds N] [--windowed]` | Boots the project for N seconds and scans the log for script errors | 0 clean · 1 errors or a failed import · 2 no Godot · 124 gate run cap |
-| `studio-vitest [--dir D] [-t P] [ARG…]` | vitest through the gate from the node dir (`--dir`, else `node_dir`, else `.` with a `package.json`). Existing files as arguments run with 2 workers (short lane); a directory or no argument runs the suite with `node_workers` (default: half the physical cores, at least 2) | 0 pass · 1 fail · 2 no node dir or bad `node_workers` · 124 gate run cap |
-| `studio-tsc [--dir D]` | `tsc --noEmit` through the gate from the node dir | 0 · 1 errors · 2 no node dir · 124 gate run cap |
+| `studio-run [--scene S] [--seconds N] [--windowed]` | Boots the project for N seconds and scans the log for script errors | 0 clean · 1 errors or a failed import · 2 no Godot · 124 gate run cap · 125 gate runaway guard |
+| `studio-vitest [--dir D] [-t P] [ARG…]` | vitest through the gate from the node dir (`--dir`, else `node_dir`, else `.` with a `package.json`). Existing files as arguments run with 2 workers (short lane); a directory or no argument runs the suite with `node_workers` (default: half the physical cores, at least 2) | 0 pass · 1 fail · 2 no node dir or bad `node_workers` · 124 gate run cap · 125 gate runaway guard |
+| `studio-tsc [--dir D]` | `tsc --noEmit` through the gate from the node dir | 0 · 1 errors · 2 no node dir · 124 gate run cap · 125 gate runaway guard |
 | `studio-lint [PATH]` | `gdlint` and `gdformat --check` when gdtoolkit is installed | 0 clean · 1 findings · 3 not installed |
 | `studio-state …` | Reads and writes `.studio/STATE.md` | 0 · 1 |
 | `sdd-run [--skill S] <name> [ARG…]` | Runs a superpowers skill script that `sdd-script` locates (`exec bash <path> ARG…`), as one command word where `bash "$(sdd-script …)"` is refused by worktree isolation | the script's own · 1 script not found · 2 usage |
@@ -327,6 +327,14 @@ stories as parallel lanes of dependency chains:
   `.studio/gate.times`; preflight warns when the slowest recent `studio-test`
   leaves too little room under `session_minutes`, and when a gate run would
   not fit the gate cap.
+- **Runaway guard.** While a gated command runs, `studio-gate` samples its whole
+  process tree (descendants and process group) every 2 s. Past 64 processes or
+  24 GB of summed RSS (`STUDIO_GATE_MAX_PROCS`, `STUDIO_GATE_MAX_RSS_MB`; 0
+  turns a cap off) it stops the tree (STOP, TERM, KILL after 5 s), prints
+  `studio-gate: runaway — <n> processes / <x> GB in the gated command's tree
+  (cap <N> / <X> GB); killed`, records rc 125 in `gate.times`, releases the
+  lock and exits 125. A sharded suite stays far below both caps; a command that
+  re-spawns itself does not.
 - **One budget for heavy gate work across the machine** (#115). Every
   main-lane gate run (a whole suite, vitest, a Godot run; not the short lane,
   not `worktree_setup`, not `studio-run`) takes a machine slot after its

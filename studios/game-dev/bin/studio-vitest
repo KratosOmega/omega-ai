@@ -10,7 +10,7 @@
 # half the physical cores, at least 2).
 # Node dir: --dir, else config node_dir (relative to the git top level), else
 # `.` when ./package.json exists.
-# Exit: studio-gate's (the vitest status · 124 the run cap) · 2 no node dir, a
+# Exit: studio-gate's (the vitest status · 124 the run cap · 125 the runaway guard) · 2 no node dir, a
 # bad option, or a bad node_workers.
 SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$SELF_DIR/gate-class.sh"
