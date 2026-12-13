@@ -328,13 +328,14 @@ stories as parallel lanes of dependency chains:
   leaves too little room under `session_minutes`, and when a gate run would
   not fit the gate cap.
 - **Runaway guard.** While a gated command runs, `studio-gate` samples its whole
-  process tree (descendants and process group) every 2 s. Past 64 processes or
+  process tree (descendants and process group) every 2 s. Past 512 processes or
   24 GB of summed RSS (`STUDIO_GATE_MAX_PROCS`, `STUDIO_GATE_MAX_RSS_MB`; 0
   turns a cap off) it stops the tree (STOP, TERM, KILL after 5 s), prints
   `studio-gate: runaway — <n> processes / <x> GB in the gated command's tree
   (cap <N> / <X> GB); killed`, records rc 125 in `gate.times`, releases the
-  lock and exits 125. A sharded suite stays far below both caps; a command that
-  re-spawns itself does not.
+  lock and exits 125. A sharded suite or a worker pool stays far below both
+  caps; a command that re-spawns itself does not. The memory cap is the real
+  signal; the process cap is a backstop.
 - **One budget for heavy gate work across the machine** (#115). Every
   main-lane gate run (a whole suite, vitest, a Godot run; not the short lane,
   not `worktree_setup`, not `studio-run`) takes a machine slot after its
