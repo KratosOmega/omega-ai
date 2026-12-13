@@ -185,17 +185,20 @@
 # Runaway guard: while the command runs, a sampler reads its whole process tree
 # (the child, its descendants, the members of its process group) from one
 # `ps -A -o pid=,ppid=,pgid=,rss=,stat=` snapshot every STUDIO_GATE_TREE_POLL_SECONDS
-# (2 s). Past STUDIO_GATE_MAX_PROCS processes (default 64) or
+# (2 s). Past STUDIO_GATE_MAX_PROCS processes (default 512) or
 # STUDIO_GATE_MAX_RSS_MB of summed RSS (default 24576, 24 GB) — a whole
 # number each, 0 turns that cap off, anything else reads as the default — it
 # freezes the tree (STOP), TERMs it, KILLs what is left after a 5 s grace,
 # and the gate prints `studio-gate: runaway — <n> processes / <x> GB in the
 # gated command's tree (cap <N> / <X> GB); killed` and exits 125 (rc 125 in
 # gate.times; never retried or demoted). A legitimate sharded suite (GUT shards,
-# a vitest pool, the shells between) stays well under both; a command that
-# re-spawns itself (2026-12-12: 259 Godot processes, 38 GB, swap full) does
-# not. A nested gate execs, so the outermost gate's sampler covers its tree; a
-# run outside a .studio/ project has no gate and no guard.
+# a vitest pool, a Python worker pool, the shells between) stays well under both;
+# a command that re-spawns itself (2026-12-12: 259 Godot processes, 38 GB, swap
+# full) does not. The RSS cap is the signal; the process cap is a backstop, set
+# well above a worker pool (2026-12-13: a 76-process, 0.7 GB parallel_unittest.py
+# pool tripped the old 64). A nested gate execs, so the outermost gate's
+# sampler covers its tree; a run outside a .studio/ project has no gate and no
+# guard.
 # Exit: the command's status · 2 usage · 128+n when TERM/INT/HUP ended it (one
 # landing after the command ended keeps its status and row) · 124 when
 # STUDIO_GATE_MINUTES stopped the run (twice, when it was retried), or when a
@@ -1141,7 +1144,7 @@ on_cap() { if [ "$RUNNING" = 1 ] && alive "$CHILD"; then if [ "$ATT_SHORT" = 1 ]
 # tree each round. It ignores TERM while it kills, so a gate ended mid-kill
 # never leaves a frozen tree; otherwise it stops with the run (tree_guard_stop)
 # or, like the cap timer, once the gate is gone.
-case "${STUDIO_GATE_MAX_PROCS:-}" in ''|*[!0-9]*) MAX_PROCS=64 ;; *) MAX_PROCS="$(decimal "$STUDIO_GATE_MAX_PROCS")" ;; esac
+case "${STUDIO_GATE_MAX_PROCS:-}" in ''|*[!0-9]*) MAX_PROCS=512 ;; *) MAX_PROCS="$(decimal "$STUDIO_GATE_MAX_PROCS")" ;; esac
 case "${STUDIO_GATE_MAX_RSS_MB:-}" in ''|*[!0-9]*) MAX_RSS_MB=24576 ;; *) MAX_RSS_MB="$(decimal "$STUDIO_GATE_MAX_RSS_MB")" ;; esac
 case "${STUDIO_GATE_TREE_POLL_SECONDS:-}" in
   ''|.|*[!0-9.]*|*.*.*) TREE_POLL=2 ;;
