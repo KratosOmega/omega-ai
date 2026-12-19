@@ -189,6 +189,7 @@ pointer_skills_omega_test    1       16
 pointer_skills_execute_test  1       36
 pointer_skills_plan_test     1       11
 gate_runaway_test            1       36
+gate_argv_test               1       39
 EOF
 }
 

@@ -23,6 +23,9 @@
 #   lanes_win TAG DIR        lanes_bg … studio-gate --windowed probe -- sh -c … (the same stub marks)
 #   lanes_heavy DIR N        DIR's .studio/config.json gets "machine": {"heavy_slots": N}
 #   lanes_go TAG             release the runs holding on TAG
+#   lanes_hold TAG DIR [--windowed]  a gate run (who hold) marking `s TAG`, held until
+#                            lanes_unhold TAG (up to 120 s), then `e TAG`
+#   starts TAG               how many start marks TAG has
 #   lanes_wait_mark REGEX    event wait (0.1 s polls, 30 s) for a marks line; else a FAIL
 #   lanes_wait_file PATH     event wait for PATH (a glob is fine); else a FAIL
 #   lanes_wait_err TAG REGEX event wait for REGEX in $TMP/err.TAG; else a FAIL
@@ -138,6 +141,20 @@ lanes_heavy() {
 }
 
 lanes_go() { : > "$LANES_HOLD_DIR/$1"; }
+
+# lanes_hold TAG DIR [--windowed] — a gate run (who hold) that marks `s TAG`, holds
+# until $LANES_HOLD_DIR/hold-TAG exists (up to 120 s, past the stub's 30 s: a
+# loaded machine can take longer than that to set the rest of a test up), then
+# marks `e TAG`. Release it with lanes_unhold TAG.
+lanes_hold() {
+  lanes_bg "$1" "$2" -- sh "$LANES_GATE" ${3:-} hold -- sh -c '
+    printf "s %s\n" "$2" >> "$LANES_MARKS"
+    i=0; while [ ! -f "$1" ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
+    printf "e %s\n" "$2" >> "$LANES_MARKS"' sh "$LANES_HOLD_DIR/hold-$1" "$1"
+}
+lanes_unhold() { : > "$LANES_HOLD_DIR/hold-$1"; }
+# starts TAG — how many start marks TAG has.
+starts() { awk -v t="$1" '$1 == "s" && $2 == t { n++ } END { print n + 0 }' "$LANES_MARKS"; }
 
 # _lanes_poll CMD… — true once CMD succeeds (0.1 s polls, 30 s); else a counted FAIL.
 _lanes_poll() {

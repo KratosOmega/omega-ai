@@ -199,7 +199,8 @@
 # pool tripped the old 64). A nested gate execs, so the outermost gate's
 # sampler covers its tree; a run outside a .studio/ project has no gate and no
 # guard.
-# Exit: the command's status · 2 usage · 128+n when TERM/INT/HUP ended it (one
+# Exit: the command's status · 2 usage · 122 when the argv guard (#138, below)
+# refused a Godot argument that holds a space, before any lane · 128+n when TERM/INT/HUP ended it (one
 # landing after the command ended keeps its status and row) · 124 when
 # STUDIO_GATE_MINUTES stopped the run (twice, when it was retried), or when a
 # nested gate stopped before it started to break a lane-nesting deadlock (#132)
@@ -243,6 +244,37 @@ shift 2
 # WHO_T: who as one token, for the one-line entries (wantw, light, waiters,
 # slotwait) whose fields are split on blanks.
 WHO_T="$(printf '%s' "$WHO" | tr ' \t' '__')"
+
+# Argv guard (#138). A Godot command (argv[0], after an `env NAME=value…`
+# prefix, has a basename starting "godot" in any case) whose engine argument,
+# one before the user-args separator `--` or `++`, starts with `-` and holds a
+# space, tab or newline is several arguments run together: an unquoted
+# variable that zsh did not split (`$G $V`). Godot ignores an argument it does
+# not know, boots the main scene with no script and never quits, holding the
+# slot (2026-12-19: 17 min). Refused here, exit 122, before any lane, ticket or
+# machine slot (a nested gate too: its re-entry execs below). A value holding a
+# space (`--path "/a b"`) and anything after the separator pass.
+gate_argv_bad() {
+  if [ "${1##*/}" = env ]; then
+    shift
+    while [ "$#" -gt 0 ]; do case "$1" in *=*) shift ;; *) break ;; esac; done
+  fi
+  [ "$#" -gt 0 ] || return 1
+  case "$(printf '%s' "${1##*/}" | tr 'A-Z' 'a-z')" in godot*) ;; *) return 1 ;; esac
+  shift
+  _ab_nl='
+'
+  for _ab in "$@"; do
+    case "$_ab" in --|++) return 1 ;; esac
+    case "$_ab" in -*" "*|-*"	"*|-*"$_ab_nl"*) ARGV_BAD="$_ab"; return 0 ;; esac
+  done
+  return 1
+}
+if gate_argv_bad "$@"; then
+  printf 'gate: godot argument "%s" contains a space; is an unquoted variable un-split? Pass the flags as separate words or as an array ("${a[@]}").\n' \
+    "$(printf '%s' "$ARGV_BAD" | tr '\t\n' '  ' | cut -c1-80)" >&2
+  exit 122
+fi
 
 case "${STUDIO_GATE_POLL_SECONDS:-1}" in
   1) GATE_POLL=1; GATE_TPS=1 ;;     0.5) GATE_POLL=0.5; GATE_TPS=2 ;;

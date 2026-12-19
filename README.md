@@ -336,6 +336,13 @@ stories as parallel lanes of dependency chains:
   lock and exits 125. A sharded suite or a worker pool stays far below both
   caps; a command that re-spawns itself does not. The memory cap is the real
   signal; the process cap is a backstop.
+- **Argv guard** (#138). A Godot command (argv[0], after an `env NAME=value…`
+  prefix, named `godot*` in any case) whose flag before the user-args
+  separator (`--` or `++`) starts with `-` and holds a space, tab or newline
+  is refused before any lane or slot: `gate: godot argument "…" contains a
+  space; is an unquoted variable un-split? …`, exit 122. That is an unquoted
+  `$VAR` zsh did not split; Godot ignores it and boots the main scene for
+  ever. A value with a space (`--path "/a b"`) and user args pass.
 - **One budget for heavy gate work across the machine** (#115). Every
   main-lane gate run (a whole suite, vitest, a Godot run; not the short lane,
   not `worktree_setup`, not `studio-run`) takes a machine slot after its
