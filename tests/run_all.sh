@@ -152,7 +152,7 @@ overnight_lanes_test         8       1864
 overnight_test               4       1979
 gate_lanes_test              1       462
 isolate_test                 1       131
-toolkit_test                 1       433
+toolkit_test                 1       437
 studio_adopt_test            1       313
 overnight_ids_test           1       91
 gate_times_test              1       93
@@ -191,6 +191,7 @@ pointer_skills_plan_test     1       11
 gate_runaway_test            1       36
 gate_argv_test               1       39
 gate_queue_test              1       38
+gate_idle_test               1       41
 EOF
 }
 

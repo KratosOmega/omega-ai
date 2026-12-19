@@ -720,7 +720,7 @@ test_skill_windowed_gate() {
 # #59 final review m1, m3, m6 and the API-outage note: the docs match the code.
 test_docs_59_wording() {
   RM="$REPO_ROOT/README.md"
-  assert_contains "$RM" '^| `studio-test \[PATH\] \\| <test.gd>… \\| --file A.gd\[,B.gd…\]` | .* 4 missing test file · 124 gate run cap · 125 gate runaway guard |$' "m1: the studio-test row names --file, 4, 124 and 125"
+  assert_contains "$RM" '^| `studio-test \[PATH\] \\| <test.gd>… \\| --file A.gd\[,B.gd…\]` | .* 4 missing test file · 123 gate idle watchdog · 124 gate run cap · 125 gate runaway guard |$' "m1: the studio-test row names --file, 4, 123, 124 and 125"
   assert_contains "$RM" '^| `studio-run .* 2 no Godot · 124 gate run cap · 125 gate runaway guard |$' "m1: the studio-run row names 124 and 125"
   assert_contains "$RM" 'A unit the session-cap watchdog ends with no progress' "m3: README names which watchdog records timed out"
   assert_contains "$RM" 'API outage or retry storm longer than' "README warns that an API outage reads as a stall"

@@ -92,7 +92,7 @@ The shim puts `studios/game-dev/bin/` on `PATH`. From a Godot project root:
 
 | Verb | Does | Exit codes |
 |---|---|---|
-| `studio-test [PATH] \| <test.gd>… \| --file A.gd[,B.gd…]` | GUT headless with the project's `.gutconfig.json` (root or `tests/`), so its hooks run; JUnit XML and log in `.studio/reports/`. `--file` (repeatable, or a comma list), or test files given as arguments, runs only those scripts. A bare run (no arguments) with `gate_covers_tests: true` in `.studio/config.json` runs the project's `gate_command` instead (`studio-setup gate`: one gate hold; the command's failure is 1, a signal's 128+n passes through, and a refusal by `studio-setup` itself is 2, a stop); without it, inside an overnight unit, a bare run whose learned median × 1.2 is past the gate cap stops before it starts (124, `set gate_covers_tests, or run the suite in shards`) | 0 pass · 1 failures, no tests run, crash, or a failed import · 2 no Godot · 3 GUT missing · 4 missing test file · 124 gate run cap · 125 gate runaway guard |
+| `studio-test [PATH] \| <test.gd>… \| --file A.gd[,B.gd…]` | GUT headless with the project's `.gutconfig.json` (root or `tests/`), so its hooks run; JUnit XML and log in `.studio/reports/`. `--file` (repeatable, or a comma list), or test files given as arguments, runs only those scripts. A bare run (no arguments) with `gate_covers_tests: true` in `.studio/config.json` runs the project's `gate_command` instead (`studio-setup gate`: one gate hold; the command's failure is 1, a signal's 128+n passes through, and a refusal by `studio-setup` itself is 2, a stop); without it, inside an overnight unit, a bare run whose learned median × 1.2 is past the gate cap stops before it starts (124, `set gate_covers_tests, or run the suite in shards`) | 0 pass · 1 failures, no tests run, crash, or a failed import · 2 no Godot · 3 GUT missing · 4 missing test file · 123 gate idle watchdog · 124 gate run cap · 125 gate runaway guard |
 | `studio-test --slowest [N]` | The N slowest files and tests of the last report (default 10); reads only, never waits for the gate | 0 · 1 no report, or a bad N |
 | `studio-run [--scene S] [--seconds N] [--windowed]` | Boots the project for N seconds and scans the log for script errors | 0 clean · 1 errors or a failed import · 2 no Godot · 124 gate run cap · 125 gate runaway guard |
 | `studio-vitest [--dir D] [-t P] [ARG…]` | vitest through the gate from the node dir (`--dir`, else `node_dir`, else `.` with a `package.json`). Existing files as arguments run with 2 workers (short lane); a directory or no argument runs the suite with `node_workers` (default: half the physical cores, at least 2) | 0 pass · 1 fail · 2 no node dir or bad `node_workers` · 124 gate run cap · 125 gate runaway guard |
@@ -343,6 +343,20 @@ stories as parallel lanes of dependency chains:
   space; is an unquoted variable un-split? …`, exit 122. That is an unquoted
   `$VAR` zsh did not split; Godot ignores it and boots the main scene for
   ever. A value with a space (`--path "/a b"`) and user args pass.
+- **Idle watchdog** (#139). A gated command whose stdout and stderr together
+  have not grown for S seconds is stopped like a capped run: `gate: <who>
+  printed nothing for <S> s — stopped (idle) (load …)`, rc and exit 123, never
+  retried. S is `--idle <s>` (`studio-gate [--windowed] --idle <s> <who> --
+  …`), else `STUDIO_GATE_IDLE_SECONDS`, else 600 for `--windowed` and off for
+  every other run; 0 turns it off. While it is on the output passes through a
+  relay (perl) byte for byte, stdout and stderr apart. A probe that is quiet on
+  purpose prints a heartbeat line or passes `--idle 0`.
+- **MTLCompilerService** (#139). A windowed run counts the RSS of every
+  `MTLCompilerService` (Metal's shader compiler, outside the gated tree) that
+  started while its command ran toward the runaway guard's memory cap, and
+  KILLs those when the command ends or is stopped (`gate: reaped
+  MTLCompilerService (pid …, <x> GB) after the windowed run`). One that started
+  before the run is never touched.
 - **Fair queue** (#140). Each caller waiting for a project's gate takes a
   ticket (`.studio/gate.queue/<pid>`), and the lanes serve tickets oldest
   first, so a run that just released the lane and asks again goes behind

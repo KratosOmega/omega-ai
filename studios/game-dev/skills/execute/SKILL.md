@@ -204,7 +204,10 @@ is `STUDIO_STORY`:
   Godot's flags as separate words (or an array, `"${a[@]}"`), never as one
   unquoted `$VAR`: zsh does not split it, Godot ignores the one long
   argument and boots the title screen, so the gate refuses a Godot flag
-  that holds a space (exit 122).
+  that holds a space (exit 122). A windowed run that prints nothing for
+  10 min is stopped (exit 123, `gate: … printed nothing for 600 s —
+  stopped (idle)`): a probe that is quiet that long on purpose prints a
+  heartbeat line (one `print` a minute is enough).
 - **Subagents run in the foreground too.** Dispatch every subagent (the
   implementer, the reviewer, a fixer) with `run_in_background: false` and
   take its report in the same turn; for parallel work, put several
