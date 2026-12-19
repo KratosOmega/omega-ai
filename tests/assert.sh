@@ -9,7 +9,8 @@
 # fetches the real runner checkout's origin (test_preflight_runner_behind_warns
 # unsets it), and STUDIO_MACHINE_DIR (#115): studio-gate's machine slots live in
 # a scratch dir, never under ~/.claude-gamedev (${TMPDIR:-/tmp}/studio-machine.<pid>
-# until mk_tmp moves it to <TMP>/.machine).
+# until mk_tmp moves it to <TMP>/.machine), and STUDIO_GATE_MTL_NAME (#139): a
+# windowed gate KILLs no real MTLCompilerService, only a name no process has.
 # Environment (empty = unset):
 #   TESTS_ONLY="a b"  run only these (intersected with the partition)
 #   TEST_PHASE        unset: every test in listed order · parallel: this shard,
@@ -24,6 +25,7 @@ for __rt_v in $(env | sed -nE 's/^(CLAUDECODE|AI_AGENT|CLAUDE_[A-Za-z0-9_]*|OMEG
 done
 STUDIO_OVERNIGHT_RUNNER_CHECK=0; export STUDIO_OVERNIGHT_RUNNER_CHECK
 STUDIO_MACHINE_DIR="${TMPDIR:-/tmp}/studio-machine.$$"; export STUDIO_MACHINE_DIR
+STUDIO_GATE_MTL_NAME="studio-test-no-such-process.$$"; export STUDIO_GATE_MTL_NAME
 
 TESTS_RUN=0
 TESTS_FAILED=0
