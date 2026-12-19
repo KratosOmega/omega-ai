@@ -32,10 +32,33 @@
 # `kind` (godot|node) and `wt` (the caller's worktree). The one short slot
 # gate.short/ holds the same files with class short; only a short check
 # (--classify prints the class) with the lane on (`gate_short_lane`) takes it,
-# niced, beside a shareable suite. A waiting exclusive caller registers
-# gate.wantx/<pid> (`<since> <who>`), so the slot admits nobody new until it
-# has run (D5). A dead or pidless holder is reclaimed; a slot holder or wantx
-# entry whose live pid is not a studio-gate is stale too (D10); a main holder
+# niced, beside a shareable suite.
+# The queue (#140; it replaces D5's gate.wantx): on its first evaluated poll
+# every caller takes a ticket gate.queue/<pid>, `<stage> <prio> <seq> <epoch>
+# <class> <kind> <who> <wt>`; seq comes from gate.queue.seq (one more than it,
+# and than every live ticket's), so tickets are served oldest first. A ticket
+# ahead of a caller's holds it back when they want the same lane: an exclusive
+# caller (both lanes) is held back by every ticket ahead; one bound for the main
+# lane by an exclusive or shareable ticket; one bound for the slot by an
+# exclusive or short ticket; either by a ticket in its own worktree and kind
+# (one of the two would be refused beside the other). A short caller that
+# cannot use the slot (demoted, no isolation) queues as shareable. So a caller
+# that just released the lane and asks again queues behind everyone already
+# waiting for it, while the two lanes still run side by side. Order: stage 0 (a ticket
+# that has been admitted once, below) ahead of stage 1, then, within stage 1,
+# prio 1 (who merge, final-gate, gate or studio-test: the finish and landing
+# gates) ahead of prio 0, then seq. A priority ticket goes ahead of waiting
+# ones, never ahead of a running command. Admission rewrites the ticket at
+# stage 0 and the caller is never held back by a ticket again in this wait: it
+# keeps its place while it waits for the machine with the lane given back (no
+# hold-and-wait, below), and nothing that arrives later, priority included,
+# goes ahead of it. The ticket goes once the caller holds its machine entry (or
+# needs none), when it ends, and when a starved window stops holding others
+# back (below). A nested gate (NESTED_BY) takes a ticket but is never held back
+# by one (its parent holds what their owners wait for). The waiting line names
+# the place: `gate: waiting (2nd in queue) for …` (nothing when first).
+# A dead or pidless holder is reclaimed; a slot holder or ticket whose live pid
+# is not a studio-gate is stale too (D10); a main holder
 # with no `class` counts as exclusive (D11). The command runs as a child
 # leading its own process group, with STUDIO_GATE_HELD=<this pid> and
 # STUDIO_GATE_LANE=main|short (in the slot also STUDIO_GATE_DEMOTE=<file>) in
@@ -68,18 +91,16 @@
 #   stale heavy.windowed) it cannot take, with no live holder, fails it open
 #   with one line (`gate: machine slot …/<name> cannot be taken …`), leaving
 #   heavy.open/<pid>; never a busy-mutex spin.
-# Ordering invariant (reviews 5-6): a windowed W waits only on an older waiter
-# that can make progress now. A shareable or short waiter that a live gate.wantx
-# of its own project shuts out (another caller's reservation, D5) cannot, and is
-# skipped; an exclusive waiter ignores gate.wantx and is never skipped. An
-# exclusive caller's gate.wantx stands from admission (or its first refusal)
-# until it holds its machine entry, so the scan sees its reservation both while
-# it holds the lane in mach_enter and while it waits with the lane given back.
+# Ordering invariant (reviews 5-6, #140): a windowed W waits only on an older
+# waiter that can make progress now. A registered machine waiter has been
+# admitted in this wait, so its ticket is at stage 0 and no ticket holds it
+# back: only lane holders (running commands) and the machine do. So the scan
+# skips none (D5's shut-out waiter, which it had to skip, went with gate.wantx).
 # No time bound on the scan or between windowed callers (E7, E8 below).
 # Why no wait cycle. Edges between waiting callers:
-#   E2  shareable/short waiter -> the exclusive caller of its project that shuts
-#       it out, by holding the lane or by its gate.wantx (both until that caller
-#       holds its machine entry);
+#   E2  stage-1 waiter -> a ticket ahead of it in its project (stage 0, or
+#       earlier in stage 1's (prio, seq) order, a strict order); a stage-0 or
+#       nested caller has none;
 #   E6  heavy/light waiter -> a want no later than its own wait (WANTW_MAX caps it);
 #   E7  W -> an older waiter (the scan), E8  W -> an older want.
 # Edges to holders: the lane (no hold-and-wait: an admitted caller that cannot
@@ -89,10 +110,10 @@
 # holder (heavy.open) and the mutex (milliseconds; stale ones reclaimed). A
 # running holder's command may wait on its own nested gate (holder -> nested
 # gate). A nested gate (its holder an ancestor, the variable alone is not
-# enough) takes no machine entry and ignores gate.wantx (its parent holds what
-# the reservation's owner waits for); a nested exclusive gate still posts a
-# gate.wantx while refused (an E2 target that holds no machine entry and waits
-# only on lane holders). So a nested gate waits only on lane holders, and these
+# enough) takes no machine entry and is never held back by a ticket (its parent
+# holds what their owners wait for); its own ticket still holds others back (an
+# E2 target that holds no machine entry and waits only on lane holders). So a
+# nested gate waits only on lane holders, and these
 # are running commands: they end unless one of them in turn waits, through its
 # own nested gate, on the lane this gate's parent holds. That lane-nesting cycle
 # (H holds P1's lane and nests into P2, whose running holder R2 nests back into
@@ -100,27 +121,29 @@
 # nested waiter stops with 124 (Lane-nesting cycles, below), and a gate nested
 # back into a project its own ancestor holds re-enters that hold. E6-E8 never
 # point to a later `since` (E7, E8 strictly earlier), so a machine cycle needs
-# an E2 edge; E2 leaves only a shut-out waiter, and no E7 edge enters one (the
-# invariant), E6 and E8 enter windowed callers, E2 exclusive ones: no cycle
-# passes through E2. A starved window (past WANTW_MAX) drops its gate.wantx too:
-# its E2 edges go, and the scan may then wait on the waiters it had shut out.
+# an E2 edge; E2 leaves only a stage-1 waiter, which has not been admitted in
+# this wait: it holds no lane, want or waiter entry, so no E6, E7 or E8 edge
+# enters it (they enter registered waiters and windowed callers, all stage 0),
+# and E2 edges among stage-1 waiters follow a strict order: no cycle passes
+# through E2. (Why admission pins a ticket at stage 0: were a later priority
+# ticket P to go ahead of an admitted window W, W -> P (E2) and P -> W's want
+# (E6) would close one.) A starved window (past WANTW_MAX) drops its ticket
+# too: the E2 edges into it go, and the callers it held back are admitted.
 # No cycle is not no starvation: a starved window can wait without bound, at
 # the machine (overlapping heavy runs, a long light run) and at its project lane
-# once it holds no reservation. The run cap does not count waiting; a unit's
+# once it holds no ticket. The run cap does not count waiting; a unit's
 # deadline ends it (the runner ends a unit's gates, waiting ones included), and
 # outside a unit only the caller does.
-# Checked: the same-project case (W skips the waiter its own reservation shuts
-# out), the two-project four-party case (each W skips the waiter the other's
-# reservation shuts out), a nested gate under a slot or window holder versus a
-# reservation in its project. First come, first served across projects holds
-# for registered waiters: a later W can still pass a shut-out shareable waiter
-# whose reserving exclusive caller is not registered yet (bounded: that caller
-# runs before the waiter).
+# Checked: the same-project case (an older waiter's ticket holds W back at its
+# project lane), the two-project four-party case (each W queues behind its own
+# project's machine waiter), a nested gate under a slot or window holder versus a
+# ticket in its project. Across projects the machine's order holds: first come,
+# first served by `since` for registered waiters.
 # Every mode waits while another live run holds heavy.windowed. No hold-and-wait:
 # a caller whose machine entry is blocked gives its project lane back and queues
-# again (its slotwait entry, `since` and want keep its place; an exclusive
-# caller also keeps its gate.wantx reservation, D5; shareable machine waiters
-# are not FIFO), so a nested gate can always take the lane its parent waits on;
+# again (its slotwait entry, `since` and want keep its place at the machine,
+# its stage-0 ticket its place in the project; shareable machine waiters are
+# not FIFO), so a nested gate can always take the lane its parent waits on;
 # a machine mutex still busy after ~5 s (a stuck owner) also sends the lane
 # back. A gate under a machine holder
 # (STUDIO_GATE_MACH_HELD, which every gate passes on to its command, or
@@ -289,7 +312,8 @@ fi
 LOCK="$ROOT/.studio/gate.lock"
 MUTEX="$LOCK.mutex"
 SLOT="$ROOT/.studio/gate.short"
-WANTX="$ROOT/.studio/gate.wantx"
+# QUEUE: the tickets (#140), gate.queue/<pid>; QSEQ the last seq handed out.
+QUEUE="$ROOT/.studio/gate.queue"; QSEQ="$ROOT/.studio/gate.queue.seq"
 DEMOTE="$ROOT/.studio/gate.short.demote.$$"
 MACH="${STUDIO_MACHINE_DIR:-${HOME:-}/.claude-gamedev/state/machine}"
 HEAVY="$MACH/heavy"; WANTW="$MACH/heavy.wantw"; MMUTEX="$MACH/heavy.mutex"
@@ -391,10 +415,10 @@ fi
 # reused pid would otherwise start studio-setup's budget at once. Our own pid's
 # leftover goes too: this gate has started nothing yet; so do the machine entries
 # a SIGKILLed gate with our reused pid left (review 4): they are not ours, nor
-# its gate.wantx reservation (review 7). Others' markers go only when their pid
+# its ticket (review 7). Others' markers go only when their pid
 # is dead: a live non-gate pid is a re-entry that exec'd into its command, whose
 # launcher still waits for that marker (the nonce covers pid reuse).
-rm -f "$RUNMARK" "$WAITERS/$$" "$LIGHT/$$" "$WANTW/$$" "$SLOTWAIT/$$" "$WANTX/$$" "$OPEN/$$" "$LWAIT/$$" "$LWAIT/.$$.tmp"
+rm -f "$RUNMARK" "$WAITERS/$$" "$LIGHT/$$" "$WANTW/$$" "$SLOTWAIT/$$" "$QUEUE/$$" "$OPEN/$$" "$LWAIT/$$" "$LWAIT/.$$.tmp"
 for _rm in "$ROOT"/.studio/gate.run.*; do
   [ -f "$_rm" ] || continue
   alive "${_rm##*.}" || rm -f "$_rm"
@@ -564,17 +588,6 @@ slot_mk() {
   if ! mach_entry "$HEAVY/$1"; then rm -rf "$HEAVY/$1"; return 1; fi
   OWN_SLOTS="$OWN_SLOTS $1"
 }
-# mach_shut_out PROJECT PID — a live gate.wantx entry of PROJECT other than PID's
-# own (another exclusive caller's reservation, D5) shuts PID's shareable or short
-# run out of that project's lanes: it cannot make progress now.
-mach_shut_out() {
-  for _so in "$1"/.studio/gate.wantx/*; do
-    [ -f "$_so" ] || continue
-    [ "${_so##*/}" != "$2" ] || continue
-    live_gate "${_so##*/}" && return 0
-  done
-  return 1
-}
 # mach_mode — heavy (a main-lane run), light (the short lane, who setup, who
 # studio-run) or windowed.
 mach_mode() {
@@ -639,9 +652,8 @@ slot_try() {
   # First come, first served the other way too (the invariant in the header): a
   # windowed caller waits for an older heavy or light waiter anywhere on the
   # machine that can make progress now (heavy.waiters/<pid>: `<since> <who>
-  # <class> <project>`, written while blocked). A shareable or short waiter that
-  # a live gate.wantx of its own project (not its own) shuts out cannot, and is
-  # skipped; an exclusive waiter ignores gate.wantx and is never skipped. No time
+  # <class> <project>`, written while blocked). Each can: it has been admitted
+  # in this wait, so no ticket of its project holds it back (#140). No time
   # bound: the older waiters are finite and each gets its turn.
   _st_ow=""
   if [ "$MMODE" = windowed ]; then
@@ -653,10 +665,6 @@ slot_try() {
       _st_s="${_st_l%% *}"
       case "$_st_s" in ''|*[!0-9]*) continue ;; esac
       [ "$_st_s" -lt "$_st_me" ] || continue
-      _st_r="${_st_l#* * }"; _st_c="${_st_r%% *}"; _st_wp="${_st_r#* }"
-      case "$_st_c" in
-        shareable|short) mach_shut_out "$_st_wp" "$_p" && continue ;;
-      esac
       [ -n "$_st_ow" ] || _st_ow="$_f"
     done
   fi
@@ -820,7 +828,7 @@ mach_enter() {
     # The shared dir is never removed, so a concurrent writer never loses it.
     mkdir -p "$SLOTWAIT" 2>/dev/null && ( printf '%s %s %s\n' "$SW_SINCE" "$WHO_T" "${TAG:--}" > "$SLOTWAIT/$$" ) 2>/dev/null
     if [ "$MMODE" != windowed ]; then
-      # Its class decides whether a gate.wantx can shut it out (the scan's rule).
+      # Its class (shareable, short or exclusive) completes the entry.
       if [ "$LANE" = short ]; then _me_c=short; else _me_c="$CLS"; fi
       mkdir -p "$WAITERS" 2>/dev/null && ( printf '%s %s %s %s\n' "$SW_SINCE" "$WHO_T" "$_me_c" "$ROOT" > "$WAITERS/$$" ) 2>/dev/null
     fi
@@ -845,22 +853,117 @@ mach_enter() {
     printf 'gate: windowed: waited %s s for every machine slot — no longer holding back other runs; still waiting\n' \
       "$(( $(date +%s) - SW_SINCE ))" >&2
     SW_SAID=1
-    # Its project too (review 7): the reservation goes, so the shareable and
-    # short callers it shut out can be admitted (and the scan may then wait on
-    # them, which is safe: they are not shut out any more).
-    rm -f "$WANTX/$$"
+    # Its project too (review 7, #140): its ticket goes, so the callers it held
+    # back can be admitted (and the scan may then wait on them once they
+    # register: they are stage 0 then). It is still never held back by a
+    # ticket (Q_PASSED) and takes no new one in this wait.
+    q_drop
   fi
   SW_N=$((SW_N + 1))
   return 1
+}
+
+# ---- The queue (#140) ------------------------------------------------------
+# Q_SEQ: this wait's ticket seq (empty: none yet, or dropped), Q_EP its epoch;
+# Q_PASSED=1 once admitted in this wait (stage 0: never held back by a ticket
+# again, and no new ticket). PRIO 1: the finish and landing gates.
+Q_SEQ=""; Q_EP=""; Q_PASSED=0; Q_POS=1; Q_ANY=""; Q_MAIN=""; Q_SLOT=""; Q_SLOTX=0
+case "$WHO" in merge|final-gate|gate|studio-test) PRIO=1 ;; *) PRIO=0 ;; esac
+# q_write STAGE — (re)write our ticket; non-zero when it cannot be written. A
+# short caller that can only take the main lane (demoted, or a GUT short with
+# no isolation) queues as shareable.
+q_write() {
+  _qw_c="$CLS"; [ "$_qw_c" != short ] || { [ "$MODE" = any ] && [ "$ISO" = 1 ]; } || _qw_c=shareable
+  ( printf '%s %s %s %s %s %s %s %s\n' "$1" "$PRIO" "$Q_SEQ" "$Q_EP" "$_qw_c" "$KIND" "$WHO_T" "$WT" > "$QUEUE/$$" ) 2>/dev/null
+}
+# q_take — under the mutex, on a wait's first evaluated poll: our ticket, its
+# seq one more than gate.queue.seq and than every ticket there (a lost seq file
+# never puts a newcomer ahead). None when the dir cannot be written: Q_SEQ stays
+# empty, which sorts after every ticket, so the caller still queues behind them.
+q_take() {
+  [ -z "$Q_SEQ" ] && [ "$Q_PASSED" = 0 ] || return 0
+  mkdir -p "$QUEUE" 2>/dev/null || return 0
+  _qt_n="$(cat "$QSEQ" 2>/dev/null)"
+  case "$_qt_n" in ''|*[!0-9]*|0?*) _qt_n=0 ;; esac
+  for _qt_f in "$QUEUE"/*; do
+    [ -f "$_qt_f" ] || continue
+    _qt_s=""; read -r _qt_a _qt_b _qt_s _qt_r < "$_qt_f" 2>/dev/null
+    case "$_qt_s" in ''|*[!0-9]*|0?*) continue ;; esac
+    [ "$_qt_s" -le "$_qt_n" ] || _qt_n="$_qt_s"
+  done
+  Q_SEQ=$((_qt_n + 1)); Q_EP="$(date +%s)"
+  ( printf '%s\n' "$Q_SEQ" > "$QSEQ" ) 2>/dev/null
+  q_write 1 || Q_SEQ=""
+}
+# q_drop — our ticket goes (the machine entry is held, or a starved window
+# stops holding others back); Q_PASSED is kept, so no new one this wait.
+q_drop() { [ -z "$Q_SEQ" ] || rm -f "$QUEUE/$$"; Q_SEQ=""; }
+# q_scan — under the mutex: the live tickets ahead of ours, in order stage 0 by
+# seq, then stage 1 by (prio, seq) (keys: seq, or (2 - prio) x 10^12 + seq); a
+# dead or non-gate owner's ticket is removed. Unless we are never held back
+# (Q_PASSED, or nested), those that hold us back, each the first in order:
+# Q_ANY, any ticket ahead (an exclusive caller needs both lanes free); Q_MAIN,
+# one that wants the main lane (exclusive or shareable) or shares our worktree
+# and kind (it would be refused beside us); Q_SLOT, one that wants the slot
+# (exclusive or short) or shares our worktree and kind, Q_SLOTX=1 when an
+# exclusive one does; a short ticket also holds a newer short caller back from
+# the main lane (strict order between short callers). A short ticket does not
+# hold a newer shareable caller back from the main lane, nor a shareable one a
+# newer short caller from the slot: the two lanes run side by side. Q_POS: our place, 1 + the tickets ahead that
+# hold us back (any for an exclusive caller, the slot's for a short one, the
+# main lane's for the rest).
+q_scan() {
+  Q_POS=1; Q_ANY=""; Q_MAIN=""; Q_SLOT=""; Q_SLOTX=0; _qs_ak=""; _qs_mk=""; _qs_sk=""
+  if [ "$Q_PASSED" = 1 ]; then _qs_me="${Q_SEQ:-999999999999}"
+  else _qs_me=$(( (2 - PRIO) * 1000000000000 + ${Q_SEQ:-999999999999} )); fi
+  if [ "$Q_PASSED" = 1 ] || [ -n "$NESTED_BY" ]; then _qs_free=1; else _qs_free=0; fi
+  for _qs_f in "$QUEUE"/*; do
+    [ -f "$_qs_f" ] || continue
+    _qs_p="${_qs_f##*/}"
+    case "$_qs_p" in ''|*[!0-9]*) continue ;; esac
+    [ "$_qs_p" != "$$" ] || continue
+    if ! live_gate "$_qs_p"; then rm -f "$_qs_f"; continue; fi
+    _qs_g=""; _qs_r=""; _qs_n=""; _qs_c=""; _qs_k=""; _qs_t=""
+    read -r _qs_g _qs_r _qs_n _qs_e _qs_c _qs_k _qs_w _qs_t < "$_qs_f" 2>/dev/null
+    case "$_qs_g$_qs_r" in 00|01|10|11) ;; *) continue ;; esac
+    case "$_qs_n" in ''|*[!0-9]*|0?*) continue ;; esac
+    [ "$_qs_free" = 0 ] || continue
+    if [ "$_qs_g" = 0 ]; then _qs_key="$_qs_n"; else _qs_key=$(( (2 - _qs_r) * 1000000000000 + _qs_n )); fi
+    [ "$_qs_key" -lt "$_qs_me" ] || continue
+    _qs_same=0; [ "$_qs_t" != "$WT" ] || [ "$_qs_k" != "$KIND" ] || _qs_same=1
+    if [ -z "$_qs_ak" ] || [ "$_qs_key" -lt "$_qs_ak" ]; then _qs_ak="$_qs_key"; Q_ANY="$_qs_p"; fi
+    _qs_hm=0; _qs_hs=0
+    case "$_qs_c" in
+      exclusive) _qs_hm=1; _qs_hs=1 ;;
+      shareable) _qs_hm=1 ;;
+      # Between short callers the order is strict, the main lane included.
+      short) _qs_hs=1; [ "$CLS" != short ] || [ "$MODE" != any ] || _qs_hm=1 ;;
+    esac
+    [ "$_qs_same" = 0 ] || { _qs_hm=1; _qs_hs=1; }
+    if [ "$_qs_hm" = 1 ] && { [ -z "$_qs_mk" ] || [ "$_qs_key" -lt "$_qs_mk" ]; }; then _qs_mk="$_qs_key"; Q_MAIN="$_qs_p"; fi
+    if [ "$_qs_hs" = 1 ]; then
+      [ "$_qs_c" != exclusive ] || Q_SLOTX=1
+      if [ -z "$_qs_sk" ] || [ "$_qs_key" -lt "$_qs_sk" ]; then _qs_sk="$_qs_key"; Q_SLOT="$_qs_p"; fi
+    fi
+    if [ "$CLS" = exclusive ]; then Q_POS=$((Q_POS + 1))
+    elif [ "$MODE" = any ]; then [ "$_qs_hs" = 0 ] || Q_POS=$((Q_POS + 1))
+    else [ "$_qs_hm" = 0 ] || Q_POS=$((Q_POS + 1)); fi
+  done
+}
+# q_place — the waiting line's ` (<n>th in queue)`; nothing when first.
+q_place() {
+  [ "$Q_POS" -ge 2 ] || return 0
+  case "$Q_POS" in *1[123]) _qp_s=th ;; *1) _qp_s=st ;; *2) _qp_s=nd ;; *3) _qp_s=rd ;; *) _qp_s=th ;; esac
+  printf ' (%s%s in queue)' "$Q_POS" "$_qp_s"
 }
 
 # try_admit — one attempt, under the mutex (§7 Admission). 0: we hold LANE
 # (main|short) in OWN_DIR. 1: not admitted; REASON is a short caller's refusal
 # and BLK_* name what the waiting line reports. 2: the mutex was busy and
 # nothing was evaluated (REASON and BLK_* keep the last evaluated poll's). The
-# mutex now guards the main lane, the slot, gate.wantx/ and the gate.times
-# rewrite. A lane naming our own pid while we hold nothing is a dead gate's
-# whose pid we reuse (after a SIGKILL): stale, or we would wait on ourselves.
+# mutex now guards the main lane, the slot, gate.queue/ (and its seq) and the
+# gate.times rewrite. A lane naming our own pid while we hold nothing is a dead
+# gate's whose pid we reuse (after a SIGKILL): stale, or we would wait on ourselves.
 try_admit() {
   mutex_take || return 2
   BLK_WHO=""; BLK_PID=""; BLK_NOTE=""; BLK_STUCK=""; REASON=""
@@ -870,18 +973,20 @@ try_admit() {
   if [ -d "$SLOT" ]; then _h="$(rd "$SLOT" pid)"
     if [ -z "$_h" ] || { [ "$_h" = "$$" ] && [ "$OWNED" = 0 ]; } || ! live_gate "$_h"; then rm -rf "$SLOT"; fi
   fi
-  _xw=""
-  for _f in "$WANTX"/* "$ROOT/.studio"/gate.short.demote.*; do
+  for _f in "$ROOT/.studio"/gate.short.demote.*; do
     [ -f "$_f" ] || continue
-    case "$_f" in "$WANTX"/*) _p="${_f##*/}" ;; *) _p="${_f##*.}" ;; esac
-    [ "$_p" = "$$" ] && continue
-    if ! live_gate "$_p"; then rm -f "$_f"
-    elif [ -z "$_xw" ]; then case "$_f" in "$WANTX"/*) _xw="$_p" ;; esac; fi
+    _p="${_f##*.}"; [ "$_p" = "$$" ] && continue
+    live_gate "$_p" || rm -f "$_f"
   done
-  # A nested gate ignores reservations (review 6): its parent holds what the
-  # reservation's owner waits for (a slot, the window), so waiting on it closes
-  # a cycle parent -> nested gate -> owner -> parent.
-  [ -z "$NESTED_BY" ] || _xw=""
+  # Our ticket, then the ones ahead of it. A nested gate is never held back by
+  # one (review 6): its parent holds what their owners wait for (a slot, the
+  # window), so waiting on one closes a cycle parent -> nested gate -> owner ->
+  # parent; q_scan leaves Q_MAIN and Q_SLOT empty for it.
+  q_take; q_scan
+  # Who is read before the pid: a holder renames its lane aside with no mutex,
+  # so a pid read after its who proves the who was that holder's (a lane gone
+  # between the two reads is free; the waiting line never names nobody).
+  _mw="$(rd "$LOCK" who)"; _sw="$(rd "$SLOT" who)"
   _mp="$(rd "$LOCK" pid)"; _sp="$(rd "$SLOT" pid)"; _mc=""; _same=0; SAME_BY=""
   if [ -n "$_mp" ]; then
     _mc="$(rd "$LOCK" class)"; _mc="${_mc:-exclusive}"            # D11
@@ -892,18 +997,19 @@ try_admit() {
   fi
   _lane=""
   if [ "$CLS" = exclusive ]; then
-    [ -n "$_mp" ] || [ -n "$_sp" ] || _lane=main
+    [ -n "$_mp" ] || [ -n "$_sp" ] || [ -n "$Q_ANY" ] || _lane=main
   else
     if [ "$MODE" = any ]; then
       if [ "$ISO" = 0 ]; then REASON=iso
-      elif [ -n "$_xw" ]; then REASON="exclusive waiting"
+      elif [ "$Q_SLOTX" = 1 ]; then REASON="exclusive waiting"
       elif [ -n "$_mp" ] && [ "$_mc" != shareable ] && [ "$_mc" != short ]; then REASON="beside $_mc"
       elif [ "$_same" = 1 ]; then REASON="same worktree"
       elif [ -n "$_sp" ]; then REASON="slot busy"
       elif ! _ld="$(gate_load_ok "$PHYS")"; then REASON="load $_ld"
+      elif [ -n "$Q_SLOT" ]; then REASON=queued
       else _lane=short; fi
     fi
-    if [ -z "$_lane" ] && [ -z "$_mp" ] && [ "$_same" = 0 ] && [ -z "$_xw" ]; then _lane=main; fi
+    if [ -z "$_lane" ] && [ -z "$_mp" ] && [ "$_same" = 0 ] && [ -z "$Q_MAIN" ]; then _lane=main; fi
   fi
   if [ -n "$_lane" ]; then
     if [ "$_lane" = main ]; then _d="$LOCK"; else _d="$SLOT"; fi
@@ -911,22 +1017,26 @@ try_admit() {
       printf '%s\n' "$$" > "$_d/pid"; printf '%s\n' "$WHO" > "$_d/who"; printf '%s\n' "$TAG" > "$_d/unit"
       if [ "$_lane" = short ]; then echo short; else printf '%s\n' "$CLS"; fi > "$_d/class"
       printf '%s\n' "$KIND" > "$_d/kind"; printf '%s\n' "$WT" > "$_d/wt"; date +%s > "$_d/since"
-      # An exclusive caller's gate.wantx stays until it also holds its machine
-      # entry (the main loop removes it then, review 6): through mach_enter it
-      # still shuts shareable and short callers out, as the scan must see.
+      # Admitted: the ticket is pinned at stage 0 until the machine entry is
+      # held (the main loop drops it then): it keeps this caller's place while
+      # it waits for the machine with the lane given back, ahead of anyone later.
       OWNED=1; OWN_DIR="$_d"; LANE="$_lane"
+      if [ "$Q_PASSED" = 0 ]; then Q_PASSED=1; [ -z "$Q_SEQ" ] || q_write 0; fi
       mutex_drop; return 0
     fi
   fi
-  if [ "$CLS" = exclusive ] && [ "$SW_SAID" = 0 ] && [ ! -f "$WANTX/$$" ]; then
-    mkdir -p "$WANTX" 2>/dev/null && printf '%s %s\n' "$(date +%s)" "$WHO" > "$WANTX/$$"
-  fi
-  if [ -n "$_mp" ]; then BLK_WHO="$(rd "$LOCK" who)"; BLK_PID="$_mp"
-  elif [ -n "$_sp" ]; then BLK_WHO="$(rd "$SLOT" who)"; BLK_PID="$_sp"; BLK_NOTE=", short lane"
+  if [ -n "$_mp" ]; then BLK_WHO="${_mw:-?}"; BLK_PID="$_mp"
+  elif [ -n "$_sp" ]; then BLK_WHO="${_sw:-?}"; BLK_PID="$_sp"; BLK_NOTE=", short lane"
     _ss="$(rd "$SLOT" since)"
     case "$_ss" in ''|*[!0-9]*) ;; *) [ $(( $(date +%s) - _ss )) -le $((SHORT_SECS + 60)) ] \
       || BLK_STUCK=" (short lane past its cap — stuck?)" ;; esac
-  elif [ -n "$_xw" ]; then BLK_WHO="$(cut -d' ' -f2- "$WANTX/$_xw" 2>/dev/null)"; BLK_PID="$_xw"; BLK_NOTE=", reserved"
+  else
+    # Only the queue holds us back: name the first ticket ahead that does (for
+    # a short caller, the one that keeps it from the slot).
+    if [ "$CLS" = exclusive ]; then _qb="$Q_ANY"
+    elif [ "$MODE" = any ] && [ -n "$Q_SLOT" ]; then _qb="$Q_SLOT"
+    else _qb="$Q_MAIN"; fi
+    if [ -n "$_qb" ]; then BLK_WHO="$(cut -d' ' -f7 "$QUEUE/$_qb" 2>/dev/null)"; BLK_PID="$_qb"; BLK_NOTE=", queued"; fi
   fi
   mutex_drop; return 1
 }
@@ -942,7 +1052,7 @@ lane_release() {
 release() {
   [ -z "${SAMPLER:-}" ] || kill "$SAMPLER" 2>/dev/null
   [ -z "${RUNAWAY_F:-}" ] || rm -f "$RUNAWAY_F" "$TREE_DONE"
-  lane_release; rm -f "$WANTX/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK" "$WAITERS/$$" "$LWAIT/$$"
+  lane_release; rm -f "$QUEUE/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK" "$WAITERS/$$" "$LWAIT/$$"
   if [ -n "$REG" ]; then rm -f "$REG/$$"; rmdir "$REG" 2>/dev/null; fi
 }
 
@@ -962,7 +1072,7 @@ release() {
 # dropped). The cycle's newest waiter (the latest `since`, then the higher pid)
 # stops, once the same cycle has stood for 3 s (so a run ending between two reads
 # is never one; a short caller refused the slot for a reason that can pass on its
-# own, `slot busy`, `load …` or a reservation, has a second way in and checks
+# own, `slot busy`, `load …` or a ticket ahead, has a second way in and checks
 # nothing; `same worktree` follows the holder that shares the worktree): one `gate: <who> would wait for … — a lane-nesting deadlock —
 # stopped before it started` line and exit 124, before its command ever ran (no
 # row). Its caller then ends, its lane frees, and the others run. The others say
@@ -1031,12 +1141,12 @@ cycle_victim() {
 # cycle; the newest waiter of a cycle that has stood for 3 s stops here.
 cycle_poll() {
   [ -n "${STUDIO_GATE_HELD:-}${STUDIO_GATE_MACH_HELD:-}" ] || return 0
-  [ -n "$BLK_PID" ] && [ "$BLK_NOTE" != ", reserved" ] || { lw_clear; return 0; }
+  [ -n "$BLK_PID" ] && [ "$BLK_NOTE" != ", queued" ] || { lw_clear; return 0; }
   # The holder this wait cannot pass without (review 1, rounds 1-2): the main
   # holder, unless a short caller is refused the slot for a reason that passes
   # without it. `same worktree` names the holder that shares our worktree (the
   # main one first: both must go then); `slot busy` (the slot's holder ends) and
-  # `load …` (it drops) are a second way in, and a reservation is served: no
+  # `load …` (it drops) are a second way in, and a ticket ahead is served: no
   # single edge, so no record and no check (a cycle that also runs through the
   # slot's holder is not seen: the run caps end it, as before #132).
   _cy_b="$BLK_PID"; _cy_w="$BLK_WHO"
@@ -1531,6 +1641,8 @@ row_lane() {
 # mutex owner) the line is printed anyway, naming the main lock's holder.
 while :; do
   T_REQ="$(date +%s)"; waited=0; SAID=0; EVALD=0; SW_SINCE=""; SW_N=0; SW_SAID=0; MX_STUCK=0; SW_REG=0
+  # A new wait (the first, the retry, the demoted re-run): a new ticket.
+  Q_SEQ=""; Q_PASSED=0; Q_POS=1
   [ -z "$LOAD_WAIT" ] || load_wait
   BLK_WHO=""; BLK_PID=""; BLK_NOTE=""; BLK_STUCK=""; REASON=""
   # The project lane, then the machine (#115); a machine that is blocked gives
@@ -1547,7 +1659,7 @@ while :; do
       [ -z "$REASON" ] || LAST_REASON="$REASON"
       if [ "$_first" = 1 ] || [ $((waited % (60 * GATE_TPS))) -eq 0 ] || { [ -n "$REASON" ] && [ "$SAID" = 0 ]; }; then
         [ -n "$BLK_PID$BLK_WHO" ] || { BLK_WHO="$(rd "$LOCK" who)"; BLK_PID="$(lock_pid)"; }
-        printf 'gate: waiting for %s (pid %s%s)%s%s\n' "$BLK_WHO" "$BLK_PID" "$BLK_NOTE" "$BLK_STUCK" \
+        printf 'gate: waiting%s for %s (pid %s%s)%s%s\n' "$(q_place)" "$BLK_WHO" "$BLK_PID" "$BLK_NOTE" "$BLK_STUCK" \
           "${REASON:+; short lane: $REASON}" >&2
         [ -z "$REASON" ] || SAID=1
       fi
@@ -1558,15 +1670,11 @@ while :; do
     # Preflight F11: a short caller in the main lane records the refusal of the
     # poll that admitted it.
     [ "$LANE" = short ] || [ "$CLS" != short ] || [ "$DEMOTED" = 1 ] || LAST_REASON="$REASON"
-    # An exclusive caller keeps its project reservation (D5, gate.wantx) from
-    # admission until it also holds its machine entry: while it holds the lane in
-    # mach_enter and while it waits for the machine with the lane given back, so
-    # the scan always sees whom it shuts out (review 6). Shareable machine
-    # waiters are not FIFO.
-    if [ "$CLS" = exclusive ] && [ "$MACH_ON" = 1 ] && [ "$SW_SAID" = 0 ] && [ ! -f "$WANTX/$$" ]; then
-      mkdir -p "$WANTX" 2>/dev/null && ( printf '%s %s\n' "$(date +%s)" "$WHO" > "$WANTX/$$" ) 2>/dev/null
-    fi
-    if mach_enter; then rm -f "$WANTX/$$"; break; fi
+    # The caller's stage-0 ticket keeps its place in the project from admission
+    # until it also holds its machine entry: while it holds the lane in
+    # mach_enter and while it waits for the machine with the lane given back
+    # (#140). Shareable machine waiters are not FIFO.
+    if mach_enter; then q_drop; break; fi
     lane_release
     sleep "$GATE_POLL"
   done

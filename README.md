@@ -343,6 +343,18 @@ stories as parallel lanes of dependency chains:
   space; is an unquoted variable un-split? …`, exit 122. That is an unquoted
   `$VAR` zsh did not split; Godot ignores it and boots the main scene for
   ever. A value with a space (`--path "/a b"`) and user args pass.
+- **Fair queue** (#140). Each caller waiting for a project's gate takes a
+  ticket (`.studio/gate.queue/<pid>`), and the lanes serve tickets oldest
+  first, so a run that just released the lane and asks again goes behind
+  everyone already waiting (a story looping windowed probes no longer starves
+  another story's short-lane test). A ticket holds a newer caller back only
+  from the lane it wants too: an exclusive caller waits for every older
+  ticket, a suite only for older main-lane ones, a short check only for older
+  slot ones, so the main lane and the short slot still run side by side. The
+  finish and landing gates (who `merge`, `final-gate`, `gate`, `studio-test`)
+  go ahead of other waiting tickets, never ahead of a running command. A
+  caller admitted once keeps its place while it waits for a machine slot.
+  The waiting line names the place: `gate: waiting (2nd in queue) for …`.
 - **One budget for heavy gate work across the machine** (#115). Every
   main-lane gate run (a whole suite, vitest, a Godot run; not the short lane,
   not `worktree_setup`, not `studio-run`) takes a machine slot after its
@@ -358,9 +370,9 @@ stories as parallel lanes of dependency chains:
   `studio-run` included, waits until it ends. While it waits, no gate run that
   arrives after it starts (first come, first served), for at most
   `STUDIO_GATE_WANTW_MAX_SECONDS` (default 900). A run waiting for the machine
-  never holds its project's gate lock meanwhile; an exclusive one keeps its
-  reservation, so a later shareable run of its project does not overtake it,
-  but shareable runs waiting for the machine are not first in, first out.
+  never holds its project's gate lock meanwhile; it keeps its ticket (fair
+  queue, above), so a later run of its project does not overtake it, but
+  shareable runs waiting for the machine are not first in, first out.
   `status` shows each gate waiting for a machine slot. A gate
   nested inside another project's gate run never waits on its parent. So the
   skills never wait for a low load.

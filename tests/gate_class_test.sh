@@ -326,7 +326,7 @@ test_classify_takes_no_lock() {
   assert_eq "exclusive godot" "$(cut -d' ' -f1-2 "$TMP/gc.out")" "a project without the lane classifies"
   assert_missing "$GP/.studio/gate.lock" "no gate.lock"
   assert_missing "$GP/.studio/gate.short" "no gate.short"
-  assert_missing "$GP/.studio/gate.wantx" "no gate.wantx"
+  assert_missing "$GP/.studio/gate.queue" "no gate.queue"
   assert_missing "$GP/.studio/gate.times" "no gate.times"
 }
 
