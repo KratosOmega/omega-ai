@@ -22,6 +22,7 @@
 #     seconds, honoured only below 15 min (a non-digit value reads as 900).
 #   STUDIO_GATE_LOAD_WAIT_SECONDS (default: what the cap leaves, below) — the
 #     retry's longest wait for the load to drop.
+#   STUDIO_GATE_PRIO_AGE_SECONDS (default 600) — the queue's aging (#140).
 #   STUDIO_GATE_LOADAVG_FILE, STUDIO_GATE_LOADAVG, STUDIO_GATE_PHYS_CORES —
 #     the load seams (gate-class.sh).
 #
@@ -36,19 +37,24 @@
 # The queue (#140; it replaces D5's gate.wantx): on its first evaluated poll
 # every caller takes a ticket gate.queue/<pid>, `<stage> <prio> <seq> <epoch>
 # <class> <kind> <who> <wt>`; seq comes from gate.queue.seq (one more than it,
-# and than every live ticket's), so tickets are served oldest first. A ticket
+# and than every ticket there), so tickets are served oldest first. A ticket
 # ahead of a caller's holds it back when they want the same lane: an exclusive
 # caller (both lanes) is held back by every ticket ahead; one bound for the main
 # lane by an exclusive or shareable ticket; one bound for the slot by an
 # exclusive or short ticket; either by a ticket in its own worktree and kind
 # (one of the two would be refused beside the other). A short caller that
-# cannot use the slot (demoted, no isolation) queues as shareable. So a caller
-# that just released the lane and asks again queues behind everyone already
-# waiting for it, while the two lanes still run side by side. Order: stage 0 (a ticket
+# cannot use the slot (demoted, no isolation) queues as shareable; one refused
+# the slot only because a holder shares its worktree marks its ticket `waiting`
+# (it holds nobody off a lane but an exclusive caller) until that reason goes,
+# so the free slot never idles behind one worktree. So a caller that just
+# released the lane and asks again queues behind everyone already waiting for
+# it, while the two lanes still run side by side. Order: stage 0 (a ticket
 # that has been admitted once, below) ahead of stage 1, then, within stage 1,
 # prio 1 (who merge, final-gate, gate or studio-test: the finish and landing
 # gates) ahead of prio 0, then seq. A priority ticket goes ahead of waiting
-# ones, never ahead of a running command. Admission rewrites the ticket at
+# ones, never ahead of a running command, and only of recent ones: a prio 0
+# ticket that has waited STUDIO_GATE_PRIO_AGE_SECONDS (600) counts as prio 1
+# (aging; a stream of finish gates cannot starve a window). Admission rewrites the ticket at
 # stage 0 and the caller is never held back by a ticket again in this wait: it
 # keeps its place while it waits for the machine with the lane given back (no
 # hold-and-wait, below), and nothing that arrives later, priority included,
@@ -854,8 +860,8 @@ mach_enter() {
       "$(( $(date +%s) - SW_SINCE ))" >&2
     SW_SAID=1
     # Its project too (review 7, #140): its ticket goes, so the callers it held
-    # back can be admitted (and the scan may then wait on them once they
-    # register: they are stage 0 then). It is still never held back by a
+    # back can be admitted (they register with a later `since`, so the scan
+    # never waits on them). It is still never held back by a
     # ticket (Q_PASSED) and takes no new one in this wait.
     q_drop
   fi
@@ -869,17 +875,30 @@ mach_enter() {
 # again, and no new ticket). PRIO 1: the finish and landing gates.
 Q_SEQ=""; Q_EP=""; Q_PASSED=0; Q_POS=1; Q_ANY=""; Q_MAIN=""; Q_SLOT=""; Q_SLOTX=0
 case "$WHO" in merge|final-gate|gate|studio-test) PRIO=1 ;; *) PRIO=0 ;; esac
-# q_write STAGE — (re)write our ticket; non-zero when it cannot be written. A
-# short caller that can only take the main lane (demoted, or a GUT short with
-# no isolation) queues as shareable.
+case "${STUDIO_GATE_PRIO_AGE_SECONDS:-}" in ''|*[!0-9]*|0?*) Q_AGE=600 ;; *) Q_AGE="$STUDIO_GATE_PRIO_AGE_SECONDS" ;; esac
+# q_bound — Q_BOUND, the lane this caller waits for now: both (exclusive),
+# slot (a short caller that can use it) or main (CLS and MODE change on the
+# retry and the demoted re-run).
+q_bound() {
+  if [ "$CLS" = exclusive ]; then Q_BOUND=both
+  elif [ "$CLS" = short ] && [ "$MODE" = any ] && [ "$ISO" = 1 ]; then Q_BOUND=slot
+  else Q_BOUND=main; fi
+}
+Q_BOUND=main; Q_WCLS=""
+# q_write STAGE [CLASS] — (re)write our ticket; non-zero when it cannot be
+# written. Its class (Q_WCLS): CLASS, else ours; a short caller that can only
+# take the main lane (demoted, or a GUT short with no isolation) queues as
+# shareable.
 q_write() {
-  _qw_c="$CLS"; [ "$_qw_c" != short ] || { [ "$MODE" = any ] && [ "$ISO" = 1 ]; } || _qw_c=shareable
-  ( printf '%s %s %s %s %s %s %s %s\n' "$1" "$PRIO" "$Q_SEQ" "$Q_EP" "$_qw_c" "$KIND" "$WHO_T" "$WT" > "$QUEUE/$$" ) 2>/dev/null
+  q_bound; _qw_c="$CLS"; [ "$_qw_c" != short ] || [ "$Q_BOUND" = slot ] || _qw_c=shareable
+  [ -z "${2:-}" ] || _qw_c="$2"
+  ( printf '%s %s %s %s %s %s %s %s\n' "$1" "$PRIO" "$Q_SEQ" "$Q_EP" "$_qw_c" "$KIND" "$WHO_T" "$WT" > "$QUEUE/$$" ) 2>/dev/null \
+    && Q_WCLS="$_qw_c"
 }
 # q_take — under the mutex, on a wait's first evaluated poll: our ticket, its
 # seq one more than gate.queue.seq and than every ticket there (a lost seq file
 # never puts a newcomer ahead). None when the dir cannot be written: Q_SEQ stays
-# empty, which sorts after every ticket, so the caller still queues behind them.
+# empty and q_scan sorts the caller after every ticket, so it queues behind them.
 q_take() {
   [ -z "$Q_SEQ" ] && [ "$Q_PASSED" = 0 ] || return 0
   mkdir -p "$QUEUE" 2>/dev/null || return 0
@@ -891,7 +910,7 @@ q_take() {
     case "$_qt_s" in ''|*[!0-9]*|0?*) continue ;; esac
     [ "$_qt_s" -le "$_qt_n" ] || _qt_n="$_qt_s"
   done
-  Q_SEQ=$((_qt_n + 1)); Q_EP="$(date +%s)"
+  Q_SEQ=$((_qt_n + 1)); Q_EP="$(date +%s)"; Q_WCLS=""
   ( printf '%s\n' "$Q_SEQ" > "$QSEQ" ) 2>/dev/null
   q_write 1 || Q_SEQ=""
 }
@@ -899,8 +918,10 @@ q_take() {
 # stops holding others back); Q_PASSED is kept, so no new one this wait.
 q_drop() { [ -z "$Q_SEQ" ] || rm -f "$QUEUE/$$"; Q_SEQ=""; }
 # q_scan — under the mutex: the live tickets ahead of ours, in order stage 0 by
-# seq, then stage 1 by (prio, seq) (keys: seq, or (2 - prio) x 10^12 + seq); a
-# dead or non-gate owner's ticket is removed. Unless we are never held back
+# seq, then stage 1 by (prio, seq) (keys: seq, or (2 - prio) x 10^12 + seq; a
+# prio 0 ticket at least Q_AGE s old counts as prio 1; no ticket of our own:
+# 3 x 10^12, after all of them); a dead or non-gate owner's ticket is removed.
+# A `waiting` ticket holds back only an exclusive caller (or one in its worktree). Unless we are never held back
 # (Q_PASSED, or nested), those that hold us back, each the first in order:
 # Q_ANY, any ticket ahead (an exclusive caller needs both lanes free); Q_MAIN,
 # one that wants the main lane (exclusive or shareable) or shares our worktree
@@ -909,13 +930,18 @@ q_drop() { [ -z "$Q_SEQ" ] || rm -f "$QUEUE/$$"; Q_SEQ=""; }
 # exclusive one does; a short ticket also holds a newer short caller back from
 # the main lane (strict order between short callers). A short ticket does not
 # hold a newer shareable caller back from the main lane, nor a shareable one a
-# newer short caller from the slot: the two lanes run side by side. Q_POS: our place, 1 + the tickets ahead that
-# hold us back (any for an exclusive caller, the slot's for a short one, the
-# main lane's for the rest).
+# newer short caller from the slot: the two lanes run side by side. Q_POS: our
+# place, 1 + the tickets ahead that hold us back from the lane we wait for
+# (Q_BOUND).
 q_scan() {
   Q_POS=1; Q_ANY=""; Q_MAIN=""; Q_SLOT=""; Q_SLOTX=0; _qs_ak=""; _qs_mk=""; _qs_sk=""
+  q_bound; _qs_now="$(date +%s)"
   if [ "$Q_PASSED" = 1 ]; then _qs_me="${Q_SEQ:-999999999999}"
-  else _qs_me=$(( (2 - PRIO) * 1000000000000 + ${Q_SEQ:-999999999999} )); fi
+  elif [ -z "$Q_SEQ" ]; then _qs_me=3000000000000
+  else
+    _qs_mp="$PRIO"; [ $((_qs_now - ${Q_EP:-$_qs_now})) -lt "$Q_AGE" ] || _qs_mp=1
+    _qs_me=$(( (2 - _qs_mp) * 1000000000000 + Q_SEQ ))
+  fi
   if [ "$Q_PASSED" = 1 ] || [ -n "$NESTED_BY" ]; then _qs_free=1; else _qs_free=0; fi
   for _qs_f in "$QUEUE"/*; do
     [ -f "$_qs_f" ] || continue
@@ -928,6 +954,7 @@ q_scan() {
     case "$_qs_g$_qs_r" in 00|01|10|11) ;; *) continue ;; esac
     case "$_qs_n" in ''|*[!0-9]*|0?*) continue ;; esac
     [ "$_qs_free" = 0 ] || continue
+    case "$_qs_e" in ''|*[!0-9]*) ;; *) [ $((_qs_now - _qs_e)) -lt "$Q_AGE" ] || _qs_r=1 ;; esac
     if [ "$_qs_g" = 0 ]; then _qs_key="$_qs_n"; else _qs_key=$(( (2 - _qs_r) * 1000000000000 + _qs_n )); fi
     [ "$_qs_key" -lt "$_qs_me" ] || continue
     _qs_same=0; [ "$_qs_t" != "$WT" ] || [ "$_qs_k" != "$KIND" ] || _qs_same=1
@@ -937,7 +964,8 @@ q_scan() {
       exclusive) _qs_hm=1; _qs_hs=1 ;;
       shareable) _qs_hm=1 ;;
       # Between short callers the order is strict, the main lane included.
-      short) _qs_hs=1; [ "$CLS" != short ] || [ "$MODE" != any ] || _qs_hm=1 ;;
+      short) _qs_hs=1; [ "$Q_BOUND" != slot ] || _qs_hm=1 ;;
+      # waiting: refused the slot for its own worktree's holder.
     esac
     [ "$_qs_same" = 0 ] || { _qs_hm=1; _qs_hs=1; }
     if [ "$_qs_hm" = 1 ] && { [ -z "$_qs_mk" ] || [ "$_qs_key" -lt "$_qs_mk" ]; }; then _qs_mk="$_qs_key"; Q_MAIN="$_qs_p"; fi
@@ -945,9 +973,11 @@ q_scan() {
       [ "$_qs_c" != exclusive ] || Q_SLOTX=1
       if [ -z "$_qs_sk" ] || [ "$_qs_key" -lt "$_qs_sk" ]; then _qs_sk="$_qs_key"; Q_SLOT="$_qs_p"; fi
     fi
-    if [ "$CLS" = exclusive ]; then Q_POS=$((Q_POS + 1))
-    elif [ "$MODE" = any ]; then [ "$_qs_hs" = 0 ] || Q_POS=$((Q_POS + 1))
-    else [ "$_qs_hm" = 0 ] || Q_POS=$((Q_POS + 1)); fi
+    case "$Q_BOUND" in
+      both) Q_POS=$((Q_POS + 1)) ;;
+      slot) [ "$_qs_hs" = 0 ] || Q_POS=$((Q_POS + 1)) ;;
+      *) [ "$_qs_hm" = 0 ] || Q_POS=$((Q_POS + 1)) ;;
+    esac
   done
 }
 # q_place — the waiting line's ` (<n>th in queue)`; nothing when first.
@@ -1034,9 +1064,17 @@ try_admit() {
     # Only the queue holds us back: name the first ticket ahead that does (for
     # a short caller, the one that keeps it from the slot).
     if [ "$CLS" = exclusive ]; then _qb="$Q_ANY"
-    elif [ "$MODE" = any ] && [ -n "$Q_SLOT" ]; then _qb="$Q_SLOT"
+    elif [ "$Q_BOUND" = slot ] && [ -n "$Q_SLOT" ]; then _qb="$Q_SLOT"
     else _qb="$Q_MAIN"; fi
     if [ -n "$_qb" ]; then BLK_WHO="$(cut -d' ' -f7 "$QUEUE/$_qb" 2>/dev/null)"; BLK_PID="$_qb"; BLK_NOTE=", queued"; fi
+  fi
+  # A short caller refused the slot only because a holder shares its worktree
+  # marks its ticket `waiting`, which holds nobody off a lane (an exclusive
+  # caller aside), and `short` again once that reason goes: the free slot never
+  # idles behind one worktree's suite.
+  if [ "$Q_PASSED" = 0 ] && [ -n "$Q_SEQ" ] && [ "$Q_BOUND" = slot ]; then
+    if [ "$REASON" = "same worktree" ]; then _qc=waiting; else _qc=short; fi
+    [ "$_qc" = "$Q_WCLS" ] || q_write 1 "$_qc"
   fi
   mutex_drop; return 1
 }

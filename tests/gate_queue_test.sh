@@ -16,6 +16,8 @@ trap 'rm_tmp "$TMP"' EXIT
 . "$REPO_ROOT/tests/gate_lanes_fixture.sh"
 
 before_each() { lanes_init; }
+# mark TAG N — field N of TAG's first start mark (3: its lane).
+mark() { awk -v t="$1" -v n="$2" '$1 == "s" && $2 == t { print $n; exit }' "$LANES_MARKS"; }
 # order — the start marks' tags, in order, space-separated.
 order() { awk '$1 == "s" { printf "%s%s", s, $2; s = " " }' "$LANES_MARKS"; }
 # qfile TAG — TAG's ticket file (its gate's pid; lanes_bg execs the gate).
@@ -104,6 +106,46 @@ test_queue_short_slot_beside_older_shareable_ticket() {
   assert_eq "h g s2 X g2" "$(order)" "then the queue in order"
 }
 
+# Aging (review of #140): priority reorders only recent waiters. A prio-0
+# waiter that has waited STUDIO_GATE_PRIO_AGE_SECONDS counts as prio 1, so a
+# later finish gate no longer goes ahead of it (a stream of whole-suite
+# studio-test runs cannot starve a window).
+# exclusive-scan: test_queue_priority_ages out (d) the 5 s wait only puts W past the 3 s age; nothing must beat a short window
+test_queue_priority_ages() {
+  lanes_repo age
+  STUDIO_GATE_PRIO_AGE_SECONDS=3; export STUDIO_GATE_PRIO_AGE_SECONDS
+  lanes_x H "$LR"; lanes_wait_mark '^s H '
+  lanes_go W; lanes_x W "$LR"; lanes_wait_file "$(qfile W "$LR")"
+  sleep 5
+  lanes_go P; lanes_bg P "$LR" -- sh "$LANES_GATE" merge -- sh -c 'exec sh "$0"' "$LANES_STUB"
+  lanes_wait_file "$(qfile P "$LR")"
+  lanes_wait_err P '^gate: waiting'
+  assert_contains "$TMP/err.P" '^gate: waiting (2nd in queue) for ' "the finish gate queues behind the aged waiter"
+  lanes_go H
+  assert_eq "0 0 0" "$(lanes_done H) $(lanes_done W) $(lanes_done P)" "all exit 0"
+  unset STUDIO_GATE_PRIO_AGE_SECONDS
+  assert_eq "H W P" "$(order)" "the aged waiter runs before the later finish gate"
+}
+
+# Review of #140: a short caller refused the slot only because a suite in its
+# own worktree holds the main lane marks its ticket `waiting`, so a newer short
+# check from another worktree still takes the free slot (it does not idle for
+# the whole suite); the waiting one runs once the suite ends.
+test_queue_short_waiting_does_not_idle_the_slot() {
+  lanes_repo idle; A="$(lanes_wt A)"; B="$(lanes_wt B)"
+  lanes_suite h "$A"; lanes_wait_mark '^s h '
+  lanes_go q1; lanes_gut q1 "$A"; lanes_wait_err q1 '; short lane: same worktree$'
+  lanes_wait_file "$(qfile q1 "$LR")"
+  _i=0; while ! grep -q ' waiting godot ' "$(qfile q1 "$LR")" 2>/dev/null && [ "$_i" -lt 300 ]; do sleep 0.1; _i=$((_i + 1)); done
+  assert_contains "$(qfile q1 "$LR")" '^1 0 [0-9]* [0-9]* waiting godot ' "its ticket says waiting"
+  lanes_go g; lanes_gut g "$B"
+  assert_eq 0 "$(lanes_done g)" "a newer short check from another worktree runs at once"
+  assert_eq short "$(mark g 3)" "in the free slot"
+  assert_eq 0 "$(starts q1)" "the waiting caller still waits for its worktree's suite"
+  lanes_go h
+  assert_eq "0 0" "$(lanes_done h) $(lanes_done q1)" "then it runs"
+}
+
 # Windowed, stage 0: an admitted window waiting for the machine (another
 # project holds the only slot) keeps its place; a later priority gate of its
 # project queues behind it. Were it to go ahead, the window would wait on its
@@ -160,5 +202,6 @@ test_queue_stale_tickets_ignored() {
 
 run_tests test_queue_releaser_cannot_cut_ahead test_queue_short_behind_windowed_chain \
   test_queue_priority_ahead_never_preempts test_queue_short_slot_beside_older_shareable_ticket \
+  test_queue_priority_ages test_queue_short_waiting_does_not_idle_the_slot \
   test_queue_admitted_window_keeps_its_place test_queue_nested_gate_passes_tickets \
   test_queue_stale_tickets_ignored

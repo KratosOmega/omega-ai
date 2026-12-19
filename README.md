@@ -352,8 +352,12 @@ stories as parallel lanes of dependency chains:
   ticket, a suite only for older main-lane ones, a short check only for older
   slot ones, so the main lane and the short slot still run side by side. The
   finish and landing gates (who `merge`, `final-gate`, `gate`, `studio-test`)
-  go ahead of other waiting tickets, never ahead of a running command. A
-  caller admitted once keeps its place while it waits for a machine slot.
+  go ahead of other waiting tickets, never ahead of a running command, and
+  only of recent ones: a ticket that has waited `STUDIO_GATE_PRIO_AGE_SECONDS`
+  (600) counts as a priority one, so finish gates cannot starve a window. A
+  short check refused the slot only because a suite in its own worktree holds
+  the main lane keeps nobody else off the free slot. A caller admitted once
+  keeps its place while it waits for a machine slot.
   The waiting line names the place: `gate: waiting (2nd in queue) for …`.
 - **One budget for heavy gate work across the machine** (#115). Every
   main-lane gate run (a whole suite, vitest, a Godot run; not the short lane,
