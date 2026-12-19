@@ -200,7 +200,11 @@ is `STUDIO_STORY`:
   runs as `studio-gate --windowed godot -- <command>`: it waits for every
   machine slot, so no run's suite or vitest shares the machine while it
   runs. Never wait for a low load yourself (`uptime`, "wait for load < 2"):
-  the gate does the waiting, and `status` shows how long it took.
+  the gate does the waiting, and `status` shows how long it took. Pass
+  Godot's flags as separate words (or an array, `"${a[@]}"`), never as one
+  unquoted `$VAR`: zsh does not split it, Godot ignores the one long
+  argument and boots the title screen, so the gate refuses a Godot flag
+  that holds a space (exit 122).
 - **Subagents run in the foreground too.** Dispatch every subagent (the
   implementer, the reviewer, a fixer) with `run_in_background: false` and
   take its report in the same turn; for parallel work, put several

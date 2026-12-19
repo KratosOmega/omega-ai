@@ -33,8 +33,6 @@ row67() { gt_row "$(gtf)" "$1" | awk '{ print $6, $7 }'; }
 mark() { awk -v t="$1" -v n="$2" '$1 == "s" && $2 == t { print $n; exit }' "$LANES_MARKS"; }
 # mark_pwd TAG — the worktree (the rest of the line after field 6) of TAG's first start mark.
 mark_pwd() { awk -v t="$1" '$1 == "s" && $2 == t { sub(/^[^ ]+ [^ ]+ [^ ]+ [^ ]+ [^ ]+ [^ ]+ /, ""); print; exit }' "$LANES_MARKS"; }
-# starts TAG — how many start marks TAG has.
-starts() { awk -v t="$1" '$1 == "s" && $2 == t { n++ } END { print n + 0 }' "$LANES_MARKS"; }
 # gone PID — true once PID is no longer a live process.
 gone() { ! kill -0 "$1" 2>/dev/null; }
 
@@ -994,17 +992,6 @@ test_machine_studio_run_takes_no_slot() {
   lanes_go h; assert_eq 0 "$(lanes_done h)" "the heavy run exits 0"
 }
 
-# lanes_hold TAG DIR [--windowed] — a gate run (who hold) that marks `s TAG`, holds
-# until $LANES_HOLD_DIR/hold-TAG exists (up to 120 s, past the stub's 30 s: a
-# loaded machine can take longer than that to set the rest of a test up), then
-# marks `e TAG`. Release it with lanes_unhold TAG.
-lanes_hold() {
-  lanes_bg "$1" "$2" -- sh "$LANES_GATE" ${3:-} hold -- sh -c '
-    printf "s %s\n" "$2" >> "$LANES_MARKS"
-    i=0; while [ ! -f "$1" ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
-    printf "e %s\n" "$2" >> "$LANES_MARKS"' sh "$LANES_HOLD_DIR/hold-$1" "$1"
-}
-lanes_unhold() { : > "$LANES_HOLD_DIR/hold-$1"; }
 
 test_machine_want_blocks_for_a_bounded_time() {
   lanes_repo ta; PA="$LR"; lanes_heavy "$PA" 1
