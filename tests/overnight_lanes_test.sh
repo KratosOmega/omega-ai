@@ -4837,21 +4837,44 @@ test_lanes_same_checkpoint_is_noprog() {
   assert_eq 0 "$(ucol 2 9)" "the partial unit was not capped"
   assert_eq "stopped no progress on T2 — checkpoint: done A; left B; next C" "$(rec A)" "retries 0: no progress, with the checkpoint"
 }
-# #114 (review fix 1): max_units_per_task units of one task, whatever their
-# outcome (a no-progress retry between partials counts too), hold the story
-# with its checkpoint; nothing more runs until a resume.
+# #146 (narrowing #114): max_units_per_task counts only the units of a task
+# that did not advance it (no pushed commit of their own, the same
+# checkpoint). Three such units, with partial units between them (retries 1
+# never runs out), hold the story with its checkpoint; nothing more runs
+# until a resume. After the resume a unit that advances runs on, and the task
+# finishes.
 test_lanes_max_units_per_task_holds() {
   LANES_CONFIG='{"overnight": {"max_units_per_task": 3}}'; LANES_TASKS=2; export LANES_CONFIG LANES_TASKS
   lanes_fixture ckmu integration A:-
   lholds_on 120
-  printf 'auto\nckpt done A%% left B%% next C; noop\nnoop\nwtcommit f.gd; pushwt; ckpt done D%% left E%% next F; noop\nauto\n' > "$SCEN/A"
-  cap_on 600; lanes_bg; wait_for 'is_held A' 90; cap_off
-  W='no finish on T2 after 3 units — checkpoint: done D; left E; next F'
-  assert_contains "$(last_lanes_dir)/stories/A" "^held $W until " "the bound holds, the newest checkpoint in the why"
+  printf 'auto\nnoop\nckpt done A%% left B%% next C; noop\nnoop\nwtcommit f.gd; pushwt; noop\nnoop\nwtcommit g.gd; pushwt; noop\nauto\nauto\n' > "$SCEN/A"
+  cap_on 600; lanes_bg; wait_for 'is_held A' 90
+  W='no finish on T2 after 3 units without progress — checkpoint: done A; left B; next C'
+  assert_contains "$(last_lanes_dir)/stories/A" "^held $W until " "the bound holds, the checkpoint in the why"
   assert_contains "$TMP/lbg.err" "say A --task T2 -- '<done/left/next>' · resume A" "the hold hint names say --task"
-  assert_eq "partial|noprog|partial" "$(ucol 2 7)|$(ucol 3 7)|$(ucol 4 7)" "partial, a no-progress retry, partial: all three count"
+  assert_eq "noprog|partial|noprog|partial|noprog" "$(ucol 2 7)|$(ucol 3 7)|$(ucol 4 7)|$(ucol 5 7)|$(ucol 6 7)" "three stuck units between partial ones"
+  assert_eq "0|1|0|1|0" "$(ucol 2 10)|$(ucol 3 10)|$(ucol 4 10)|$(ucol 5 10)|$(ucol 6 10)" "units.tsv column 10: advanced"
   sleep 2
-  assert_eq 4 "$(calls)" "no unit 5 before the resume"
+  assert_eq 6 "$(calls)" "no unit 7 before the resume"
+  lverb resume A
+  wait_pid_or_fail "$RPID" 90 "the run ends"; cap_off
+  assert_eq partial "$(ucol 7 7)" "the resumed unit advances"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "an advancing unit after the resume does not hold: A lands"
+  lholds_off
+}
+# #146: a long sweep whose every unit pushes a commit and moves its
+# checkpoint is not held at max_units_per_task, only at task_unit_ceiling.
+test_lanes_advancing_units_hold_at_ceiling() {
+  LANES_CONFIG='{"overnight": {"max_units_per_task": 2, "task_unit_ceiling": 4}}'; LANES_TASKS=2; export LANES_CONFIG LANES_TASKS
+  lanes_fixture ckcl integration A:-
+  lholds_on 120
+  printf 'auto\nwtcommit s1.gd; pushwt; ckpt done 1%% left 9; noop\nwtcommit s2.gd; pushwt; ckpt done 2%% left 8; noop\nwtcommit s3.gd; pushwt; ckpt done 3%% left 7; noop\nwtcommit s4.gd; pushwt; ckpt done 4%% left 6; noop\nauto\n' > "$SCEN/A"
+  cap_on 600; lanes_bg; wait_for 'is_held A' 90; cap_off
+  W='no finish on T2 after 4 units — checkpoint: done 4; left 6'
+  assert_contains "$(last_lanes_dir)/stories/A" "^held $W until " "held at the ceiling, not at max_units_per_task"
+  assert_eq "partial|partial|partial|partial" "$(ucol 2 7)|$(ucol 3 7)|$(ucol 4 7)|$(ucol 5 7)" "every unit advanced"
+  sleep 2
+  assert_eq 5 "$(calls)" "no unit 6 before the resume"
   lverb stop A
   wait_pid_or_fail "$RPID" 60 "the run ends"
   lholds_off
@@ -4866,15 +4889,16 @@ test_lanes_finish_push_each_time_stops() {
   assert_eq "stopped no progress on finish" "$(rec A)" "the finish's retries run out"
   assert_eq "noprog|noprog" "$(ucol 3 7)|$(ucol 4 7)" "each finish unit is no progress"
 }
-# #118 round 3, 3c: a final-review unit that pushes commits is partial, and
-# max_units_per_task of them end the story `no finish on final-review`.
+# #118 round 3, 3c: a final-review unit that pushes commits is partial;
+# #146: max_units_per_task final-review units that did not advance end the
+# story `no finish on final-review`, the partial ones between them uncounted.
 test_lanes_final_review_partial_bound() {
   LANES_CONFIG='{"overnight": {"max_units_per_task": 2}}'; export LANES_CONFIG
   lanes_fixture frpb integration A:-
-  printf 'auto\nwtcommit f1.gd; pushwt; noop\nwtcommit f2.gd; pushwt; noop\nauto\n' > "$SCEN/A"
+  printf 'auto\nnoop\nwtcommit f1.gd; pushwt; noop\nnoop\nauto\n' > "$SCEN/A"
   cap_on 600; run_lanes start "$MFP"; cap_off
-  assert_eq "A-final-review|partial|A-final-review-retry|partial" "$(ucol 2 2)|$(ucol 2 7)|$(ucol 3 2)|$(ucol 3 7)" "two partial final-review units"
-  case "$(rec A)" in "stopped no finish on final-review after 2 units — checkpoint: "*) _frp=ok ;; *) _frp="$(rec A)" ;; esac
+  assert_eq "A-final-review|noprog|A-final-review-retry|partial|noprog" "$(ucol 2 2)|$(ucol 2 7)|$(ucol 3 2)|$(ucol 3 7)|$(ucol 4 7)" "stuck, partial, stuck final-review units"
+  case "$(rec A)" in "stopped no finish on final-review after 2 units without progress — checkpoint: "*) _frp=ok ;; *) _frp="$(rec A)" ;; esac
   assert_eq ok "$_frp" "the bound ends the story"
 }
 # #114: a partial unit's successor gets the checkpoint in its runner note.
@@ -6771,7 +6795,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_temp
   test_lanes_gate_repair_own_stop_holds test_lanes_directive_cap_holds test_lanes_hold_during_last_unit_lands_and_clears \
   test_lanes_checkpoint_reaches_retry test_lanes_commit_then_killed_is_partial test_lanes_bound_holds_with_checkpoint \
   test_lanes_bound_resume_one_more test_lanes_partial_counts_toward_bound test_lanes_partly_pushed_is_partial test_lanes_uncapped_commit_is_partial \
-  test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_partial_successor_gets_checkpoint \
+  test_lanes_same_checkpoint_is_noprog test_lanes_max_units_per_task_holds test_lanes_advancing_units_hold_at_ceiling test_lanes_partial_successor_gets_checkpoint \
   test_lanes_stop_repairs_zero_today test_lanes_stop_repairable_table \
   test_lanes_stop_repair_then_lands test_lanes_stop_repair_rerun_gets_note test_lanes_stop_repair_direct_mode \
   test_lanes_stop_repair_denied_still_holds test_lanes_stop_repair_failed_keeps_note test_lanes_stop_repair_failed_one_note test_lanes_stop_repair_after_task_done_holds test_lanes_stop_repair_two_stops_human_decides test_lanes_stop_repair_human_category_holds \
