@@ -434,9 +434,14 @@ stories as parallel lanes of dependency chains:
   checkpoint (`continue from it, do not redo the done steps`), so no
   operator relay is needed. A stalled or orphaned unit is never `partial`.
   `overnight.max_units_per_task` (default 6, range 1-20) bounds the units of
-  one task, whatever their outcome (retries, capped, partial): the story then
-  holds with `no finish on T<n> after <k> units — checkpoint: …`, and
-  `resume` runs one more. A killed unit's cost is estimated from its
+  one task that did not advance it (no pushed commit of their own and the
+  same checkpoint as before): the story then holds with `no finish on T<n>
+  after <k> units without progress — checkpoint: …`, and `resume` runs on
+  until the next such unit. A long sweep that commits or moves its
+  checkpoint every unit is not held by it; `overnight.task_unit_ceiling`
+  (default 20, range 1-100, at least `max_units_per_task`) bounds every unit
+  of the task as a runaway guard (`no finish on T<n> after <k> units —
+  checkpoint: …`), and `resume` runs one more. A killed unit's cost is estimated from its
   transcript (`usd_est`, units.tsv `cost_src` `estimate`), never null. An
   estimate shows as `≈`: the report's unit row, its `Spent: ≈$X` total when
   any unit in it is one, and the Multica unit comment (`≈$x.xx`). The

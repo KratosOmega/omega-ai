@@ -751,7 +751,7 @@ test_single_plan_unit_lacks_suite_every() {
 }
 test_help_lists_new_keys() {
   sh "$RUNNER" --help > "$TMP/help2.txt" 2>&1
-  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "max_units_per_task  *6  *1-20" "gate_covers_tests  *false  *true|false" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
+  for w in "suite_every  *auto  *auto|0-20" "gate_cap_factor  *4  *0-10" "max_units_per_task  *6  *1-20" "task_unit_ceiling  *20  *1-100" "gate_covers_tests  *false  *true|false" "node_workers  *auto  *auto|1-32" "node_dir  *\"\""; do
     assert_contains "$TMP/help2.txt" "$w" "help lists $w"
   done
   # node_workers and node_dir are top-level keys (AC15): under the top-level note, not the overnight block.
@@ -1027,7 +1027,8 @@ test_overnight_preflight_all_failures() {
 test_overnight_config_refusals() {
   for bad in '"session_usd": 0' '"session_usd": 201' '"run_usd": 5001' '"session_minutes": 9' \
              '"session_minutes": 1.5' '"run_usd": 0.5' '"retries": 4' '"retries": "two"' '"kill_grace_seconds": 4' '"gate_repairs": 4' \
-             '"max_units_per_task": 0' '"max_units_per_task": 21'; do
+             '"max_units_per_task": 0' '"max_units_per_task": 21' '"task_unit_ceiling": 0' '"task_unit_ceiling": 101' \
+             '"max_units_per_task": 8, "task_unit_ceiling": 7'; do
     key="$(printf '%s' "$bad" | sed 's/^"\([a-z_]*\)".*/\1/')"
     fixture cfg "{ \"overnight\": { $bad } }"
     refuse_case "config $bad" "$key"
@@ -1415,7 +1416,7 @@ test_overnight_cost_estimate_killed_unit() {
   R="$(last_run_dir)"
   assert_eq "1 1.6968 estimate" "$(awk -F'\t' 'NR == 1 { print $6, $4, $8 }' "$R/units.tsv")" \
     "a unit killed at its cap has its cost estimated from its transcript (default factor 1.3: no result units) and marked"
-  assert_eq 9 "$(awk -F'\t' 'NR == 1 { print NF }' "$R/units.tsv")" "units.tsv rows have 9 columns"
+  assert_eq 10 "$(awk -F'\t' 'NR == 1 { print NF }' "$R/units.tsv")" "units.tsv rows have 10 columns (#146: advanced)"
   assert_contains "$R/events.jsonl" '"event":"unit_ended",.*"usd":1.6968,"usd_est":true' "unit_ended marks the estimate"
   assert_not_contains "$R/report.md" "cost unknown" "the report never says cost unknown"
   assert_contains "$R/report.md" '^| 1 | T1 | [0-9]* | ≈1.6968 | ' "the report marks the estimated cost"
@@ -1645,13 +1646,13 @@ test_overnight_capped_orphan_not_partial() {
   assert_eq "orphaned 0 1" "$(awk -F'\t' 'NR == 2 { print $7, $6, $9 }' "$(last_run_dir)/units.tsv")" "the capped orphaned unit keeps its outcome"
 }
 # #118 round 2, fix 6a: units at stage plan (labelled T1 by label_for) never
-# count toward T1's max_units_per_task.
+# count toward T1's max_units_per_task (#146: its units that did not advance).
 test_overnight_plan_units_not_counted() {
   fixture puc '{ "overnight": { "max_units_per_task": 2 } }'
-  scenario "cost 1" "stage execute; branch fpu; task 0/2" "wtledger T1 checkpoint: done a, left b" ""
+  scenario "cost 1" "stage execute; branch fpu; task 0/2" "" "wtledger T1 checkpoint: done a, left b" ""
   run_start
-  assert_eq "noprog|progress|partial|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan units, then two T1 units"
-  assert_contains "$(last_run_dir)/report.md" "^Ending: no finish on T1 after 2 units — checkpoint: done a, left b$" "only the two execute-stage units count"
+  assert_eq "noprog|progress|noprog|partial|noprog" "$(awk -F'\t' '{ printf "%s%s", (NR > 1 ? "|" : ""), $7 }' "$(last_run_dir)/units.tsv")" "two plan units, then three T1 units"
+  assert_contains "$(last_run_dir)/report.md" "^Ending: no finish on T1 after 2 units without progress — checkpoint: done a, left b$" "only the two stuck execute-stage units count"
 }
 # #118 round 3, fix 1: a unit at stage plan is never partial, even when it
 # pushes a commit each time: it stays under the retry limit.
