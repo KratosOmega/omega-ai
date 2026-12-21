@@ -589,6 +589,51 @@ pr_view() {
   [ -n "$PR_STATE" ]
 }
 
+# pr_view_retry REF — pr_view for a landing (#143), which must tell "no PR"
+# apart from "gh failed": a failed view of a branch REF asks `gh pr list --head
+# REF --state all --json number`, and only a list that succeeds with no PR in
+# it is "no PR" (return 2, at once). Any other failure (a network blip: gh
+# exits 1 for every error) is tried again, 3 tries in all, STUDIO_OVERNIGHT_GH_RETRY_SECONDS
+# (default 1) then twice that between them; still failing, return 1.
+pr_view_retry() {
+  _pvr_i=1; _pvr_d="${STUDIO_OVERNIGHT_GH_RETRY_SECONDS:-1}"
+  case "$_pvr_d" in ''|*[!0-9]*) _pvr_d=1 ;; esac
+  while :; do
+    pr_view "$1" && return 0
+    case "$1" in
+      ''|*[!0-9]*)
+        _pvr_l="$(cd "$START_DIR" && gh pr list --head "$1" --state all --json number 2>/dev/null)" \
+          && ! printf '%s\n' "$_pvr_l" | grep -q '"number"' && return 2 ;;
+    esac
+    [ "$_pvr_i" -lt 3 ] || return 1
+    sleep "$_pvr_d"; _pvr_d=$((_pvr_d * 2)); _pvr_i=$((_pvr_i + 1))
+  done
+}
+# pr_open ID BRANCH — direct mode, a finish that ended done with no PR for
+# BRANCH (#143: it shipped `shipped <branch>` and skipped execute step 4): the
+# runner opens the draft PR itself, as step 4 would, from START_DIR: base the
+# default branch, title the spec's first `# ` heading on origin/BRANCH (else
+# ID), body a note and the story's ledger on origin/BRANCH, written to
+# LDIR/<id>-pr-body.md (RUN_DIR outside a lane). Needs origin/BRANCH after a
+# fetch. Returns 1 with PO_WHY set when it cannot.
+pr_open() {
+  PO_WHY=""
+  git_retry -C "$START_DIR" fetch -q origin || { PO_WHY="cannot fetch origin"; return 1; }
+  _po_rb="refs/remotes/origin/$2"
+  git -C "$START_DIR" rev-parse -q --verify "$_po_rb^{commit}" >/dev/null || { PO_WHY="no origin/$2"; return 1; }
+  _po_s="$(row_field "$1" spec)"; _po_t=""
+  [ -z "$_po_s" ] || _po_t="$(git -C "$START_DIR" show "$_po_rb:$_po_s" 2>/dev/null | sed -n 's/^# *//p' | head -n 1)"
+  [ -n "$_po_t" ] || _po_t="$1"
+  _po_f="${LDIR:-$RUN_DIR}/$1-pr-body.md"
+  { printf 'Opened by the overnight runner: the finish of story %s ended done, but %s had no PR (execute step 4 did not run). The gate ran green in the finish; the landing gate runs it again.\n\n' "$1" "$2"
+    printf '## Ledger (%s)\n\n' "$1"
+    git -C "$START_DIR" show "$_po_rb:.studio/ledger/$1.md" 2>/dev/null || printf '(no ledger on origin/%s)\n' "$2"
+  } > "$_po_f" 2>/dev/null || { PO_WHY="cannot write $_po_f"; return 1; }
+  _po_u="$(cd "$START_DIR" && gh pr create --draft --base "$DEFAULT_BRANCH" --head "$2" --title "$_po_t" --body-file "$_po_f" 2>&1)" \
+    || { PO_WHY="gh pr create failed: $(printf '%s\n' "$_po_u" | tail -n 1)"; return 1; }
+  say "$1 had no PR for $2 — the runner opened $(printf '%s\n' "$_po_u" | tail -n 1)"
+}
+
 # land_confirm ID [BRANCH] — step 0, "already landed?", with LAND_SHA set.
 # BRANCH defaults to ID's manifest row. Direct:
 # the PR of BRANCH is MERGED; LAND_SHA is its merge commit. Integration
@@ -738,7 +783,18 @@ land_program() {
 # not MERGED is red:<log>. MERGE_COMMAND is split on blanks (no quoting
 # inside it).
 land_once_direct() {
-  pr_view "$2" || { LAND_WHY="no PR for $2"; return 4; }
+  # #143: no PR (a list that succeeds empty) is opened by the runner; gh
+  # failing is tried again (pr_view_retry) before it fails the landing.
+  pr_view_retry "$2"; _ld_pv=$?
+  if [ "$_ld_pv" = 2 ]; then
+    pr_open "$1" "$2" || { LAND_WHY="no PR for $2, and the runner could not open one ($PO_WHY)"; return 4; }
+    pr_view_retry "$2"; _ld_pv=$?
+  fi
+  case "$_ld_pv" in
+    0) ;;
+    2) LAND_WHY="no PR for $2 after the runner opened one"; return 4 ;;
+    *) LAND_WHY="cannot read the PR for $2 (gh failed 3 times)"; return 4 ;;
+  esac
   if [ "$PR_STATE" = MERGED ]; then
     [ -n "$PR_OID" ] || { LAND_WHY="PR #$PR_NUM is MERGED with no merge commit"; return 4; }
     LAND_SHA="$PR_OID"; return 0
@@ -773,7 +829,7 @@ land_once_direct() {
   _ld_try=0
   while :; do
     git_retry -C "$START_DIR" fetch -q origin || { LAND_WHY="${_ld_to:-cannot fetch origin}"; return 4; }
-    pr_view "$_ld_n" || { LAND_WHY="${_ld_to:-cannot read PR #$_ld_n after the merge command}"; return 4; }
+    pr_view_retry "$_ld_n" || { LAND_WHY="${_ld_to:-cannot read PR #$_ld_n after the merge command}"; return 4; }
     if [ "$PR_STATE" = MERGED ] && [ -n "$PR_OID" ] \
        && git -C "$START_DIR" merge-base --is-ancestor "$PR_OID" "$_ld_rd" 2>/dev/null; then
       LAND_SHA="$PR_OID"; return 0
@@ -1116,7 +1172,8 @@ sync_repair() {
   return 1
 }
 
-# land_story ID — land shipped story ID: take the land lock (polled every
+# land_story ID — land shipped story ID (#143: a landing that fails holds,
+# land_hold, and lands again on a resume): take the land lock (polled every
 # STUDIO_OVERNIGHT_POLL_SECONDS s; a halt ends the story with its reason),
 # land_once, and on a first conflict or red one repair unit and one retry;
 # a second one is `stopped landing failed after repair (<conflict|red>)`.
@@ -1132,17 +1189,41 @@ land_story() {
   _ls_rep=0
   while :; do
     land_once "$1"; _ls_st=$?
+    _ls_why=""
     case "$_ls_st" in
       0) record_landed "$1" "$LAND_SHA"; land_lock_release; return 0 ;;
       3) if [ "$_ls_rep" = 1 ]; then
-           story_write "$1" "stopped landing failed after repair (${LAND_REPAIR%%:*})"; break
-         fi
-         _ls_rep=1
-         land_repair "$1" || break ;;
-      *) story_write "$1" "stopped landing failed (${LAND_WHY:-land_once returned $_ls_st})"; break ;;
+           _ls_why="landing failed after repair (${LAND_REPAIR%%:*})"
+         else
+           _ls_rep=1
+           land_repair "$1" || break
+           continue
+         fi ;;
+      *) _ls_why="landing failed (${LAND_WHY:-land_once returned $_ls_st})" ;;
     esac
+    # #143: a failed landing holds (holds on, no halt): its dependents keep
+    # waiting, and a resume lands it again; the land lock is not held meanwhile.
+    land_lock_release
+    land_hold "$1" "$_ls_why" || return 1
+    until land_lock_take; do
+      if lane_halt; then story_write "$1" "stopped $(lane_halt_reason)"; return 1; fi
+      sleep "${STUDIO_OVERNIGHT_POLL_SECONDS:-5}"
+    done
+    story_write "$1" landing; _ls_rep=0
   done
   land_lock_release
+  return 1
+}
+# land_hold ID WHY — #143: a landing that failed for WHY holds the story
+# (hold_wait: `held WHY until …`) when holds are on and the lane is not
+# halting, so its dependents wait instead of being skipped. Returns 0 on a
+# resume (land again); else writes `stopped <ending>` (WHY itself with holds
+# off, the hold's ending otherwise) and returns 1.
+land_hold() {
+  ENDING="$2"
+  if [ "${HOLD_ON:-0}" = 1 ] && ! lane_halt && hold_wait "$1"; then return 0; fi
+  [ "$ENDING" != "held by operator" ] || ENDING="$(lane_halt_reason)"
+  story_write "$1" "stopped $ENDING"
   return 1
 }
 

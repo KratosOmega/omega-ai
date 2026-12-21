@@ -906,7 +906,14 @@ A finish records operator messages at §0's recording point and commits them wit
      the body path, and continue; under `--one`, a missing `origin`
      counts as a failed push and §8's push rule applies.
      Never merge: no session merges into `main` (the default branch) in any run mode; the runner lands.
-5. **State.** `studio-state ledger "shipped <PR url, or the branch name when there is no PR>"`;
+5. **State.** First check step 4 ran (#143): on a branch that is not the
+   default branch, with `gh auth status` passing, `gh pr view <branch> --json url`
+   must print the PR's url. When it does not, step 4 was skipped: run it now
+   (the body file, the push, `gh pr create`). `shipped <branch>` with no PR on
+   such a branch is a finish error, never a finish; only a step 4 failure that
+   was said (`gh auth status` failing, a failed `gh pr create`) ships the branch
+   name. Then
+   `studio-state ledger "shipped <PR url, or the branch name when there is no PR>"`;
    commit the ledger
    (`git add .studio/ledger`, then, only when it succeeded,
    `git commit -m "chore(studio): <topic> finished"`, as two calls)
@@ -981,7 +988,11 @@ A manifest's `Final base:` is the runner's: it sets the final PR's base and what
 - **Direct:** step 1 runs as under **Integration** (`gate_command` included;
   a `gate red` stop goes to the gate repair, §11, not to the landing);
   step 3 is skipped; step 4 pushes, then does this: open a **draft** PR into the default branch
-  (`--base <Target>`); `studio-state ledger "shipped <url>"`.
+  (`--base <Target>`); `studio-state ledger "shipped <url>"`, never `shipped <Branch>`
+  (step 5's check). Should a finish still end with no PR, the runner opens the
+  draft PR itself from the ledger and lands it; a landing that fails holds the
+  story (`held landing failed (…)`) rather than stopping it, so its dependents
+  wait for a `resume`.
 - Under a lane, step 5 still commits the ledger (`shipped …`) and pushes it
   when step 4 pushed: the runner confirms a landing from the `shipped` line on origin/<Branch>. Then `studio-state set stage idle` and
   `studio-state set task -` as written.

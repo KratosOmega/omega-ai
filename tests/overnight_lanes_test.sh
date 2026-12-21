@@ -77,7 +77,9 @@ export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 #                   review done` (committed, pushed); the finish ledgers
 #                   `shipped <Branch>` (integration) or `shipped <url>` from
 #                   `gh pr create --draft` (direct), commits and pushes it,
-#                   then sets stage idle and task -.
+#                   then sets stage idle and task -. Direct, with $SCEN/<id>.nopr:
+#                   `shipped <Branch>` and no PR (#143); with $SCEN/<id>.viewfail
+#                   (a count), it is copied to $GH/fail-views after the PR opens.
 #   conflict <file> modifier: auto's task commit writes <file> (content: the
 #                   story id) instead of <id>-T<k>.txt
 #   cost <usd>      the result event's total_cost_usd (default 1)
@@ -330,8 +332,11 @@ auto() {
     sg push -q origin "$BRANCH"
   else
     sg push -q origin "$BRANCH"
-    if [ "$MODE" = direct ]; then
+    if [ "$MODE" = direct ] && [ -f "$SCEN/$id.nopr" ]; then
+      shipped="$BRANCH"   # #143: a finish that skipped execute step 4
+    elif [ "$MODE" = direct ]; then
       shipped="$(gh pr create --draft --base main --head "$BRANCH" --title "$id" --body "$id")"
+      [ ! -f "$SCEN/$id.viewfail" ] || cp "$SCEN/$id.viewfail" "$GH/fail-views"
     else
       shipped="$BRANCH"
     fi
@@ -490,7 +495,10 @@ printf '#!/bin/sh\nexec claude "$@"\n' > "$FAKE/claude-gd"
 #   GitHub read that lags the merge by one view).
 # - pr ready <n>: draft=0. pr edit <n> [--title T] [--body-file F]: records
 #   the title, and F's content in $GH/pr-<n>.body and $GH/body-<n>.
-# - pr list --head H --base B --state open --json number,url: [] or one object.
+# - pr list --head H --base B --state open --json number,url: [] or one object;
+#   --state all lists the newest PR of H in any state.
+# - #143 seams: $GH/fail-views holding N > 0 fails the next view (exit 1) and
+#   counts down; a pr create whose head is a line of $GH/fail-create fails (exit 1).
 cat > "$FAKE/gh" <<'STUB'
 #!/bin/sh
 printf '%s\n' "$*" >> "$GH/calls"
@@ -527,12 +535,17 @@ case "$1 ${2:-}" in
       esac
       shift
     done
+    if [ -f "$GH/fail-create" ] && grep -qx -- "$_h" "$GH/fail-create"; then
+      echo "pull request create failed: GraphQL: something went wrong" >&2; exit 1
+    fi
     _n=$(( $(cat "$GH/pr-count" 2>/dev/null || echo 0) + 1 )); echo "$_n" > "$GH/pr-count"
     [ -z "$_bf" ] || cat "$_bf" > "$GH/body-$_n"
     printf 'head=%s\nbase=%s\nstate=OPEN\ndraft=%s\noid=\ntitle=%s\n' "$_h" "$_b" "$_d" "$_t" > "$GH/pr-$_n"
     echo "https://gh.test/pr/$_n" ;;
   "pr view")
     [ -z "${GH_FAIL_VIEW:-}" ] || { echo "gh: view failed" >&2; exit 1; }
+    _fv="$(cat "$GH/fail-views" 2>/dev/null)"
+    if [ "${_fv:-0}" -gt 0 ] 2>/dev/null; then echo $((_fv - 1)) > "$GH/fail-views"; echo "gh: view failed (blip)" >&2; exit 1; fi
     _f="$(pr_file "${3:-}")" || { echo "no pull requests found for ${3:-}" >&2; exit 1; }
     _o="$(get oid "$_f")"; if [ -n "$_o" ]; then _mc="{\"oid\":\"$_o\"}"; else _mc=null; fi
     if [ "$(get draft "$_f")" = 1 ]; then _dr=true; else _dr=false; fi
@@ -559,13 +572,13 @@ case "$1 ${2:-}" in
       shift
     done ;;
   "pr list")
-    shift 2; _h=""; _b=""
+    shift 2; _h=""; _b=""; _s=open
     while [ "$#" -gt 0 ]; do
-      case "$1" in --head) _h="$2"; shift ;; --base) _b="$2"; shift ;; esac
+      case "$1" in --head) _h="$2"; shift ;; --base) _b="$2"; shift ;; --state) _s="$2"; shift ;; esac
       shift
     done
     _f="$(pr_file "$_h")"
-    if [ -n "$_f" ] && [ "$(get state "$_f")" = OPEN ] && { [ -z "$_b" ] || [ "$(get base "$_f")" = "$_b" ]; }; then
+    if [ -n "$_f" ] && { [ "$_s" = all ] || [ "$(get state "$_f")" = OPEN ]; } && { [ -z "$_b" ] || [ "$(get base "$_f")" = "$_b" ]; }; then
       printf '[{"number":%s,"url":"https://gh.test/pr/%s"}]\n' "${_f##*/pr-}" "${_f##*/pr-}"
     else
       echo '[]'
@@ -1732,6 +1745,66 @@ test_lanes_direct_refused_then_repaired() {
   assert_contains "$(last_lanes_dir)/stories/A" "^landed " "the retry lands"
   assert_eq 2 "$(grep -c '^s merge' "$CALLS/gate.iv" 2>/dev/null)" "the merge command ran twice"
   assert_eq 1 "$(grep -c '^pr ready ' "$GH/calls")" "a PR already ready is not made ready again"
+}
+# #143: a direct finish that ended done with no PR (`shipped <branch>`, execute
+# step 4 skipped): the runner opens the draft PR itself, from the spec's title and
+# the story's ledger, and lands it; nothing stops, and the dependent lands too.
+test_lanes_direct_no_pr_runner_opens() {
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture nopr direct A:- B:A
+  : > "$SCEN/A.nopr"
+  run_lanes start "$MFP"
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands"
+  assert_contains "$(last_lanes_dir)/stories/B" "^landed " "its dependent lands"
+  assert_eq 1 "$(grep -c '^pr list --head A-b --state all --json number$' "$GH/calls")" "no PR is concluded from a list that succeeded empty"
+  assert_eq 1 "$(grep -c '^pr create --draft --base main --head A-b --title Spec: demo --body-file ' "$GH/calls")" "the runner opens a draft PR, titled from the spec"
+  _n="$(grep -l '^head=A-b$' "$GH"/pr-[0-9]* | head -n 1)"; _n="${_n##*/pr-}"
+  assert_contains "$GH/body-${_n:-0}" "^Opened by the overnight runner: the finish of story A ended done, but A-b had no PR" "its body says why"
+  assert_contains "$GH/body-${_n:-0}" "^- [0-9-]* shipped A-b\$" "and carries the story's ledger"
+  cat "$TMP/ls.out" "$TMP/ls.err" > "$TMP/ls.all"
+  assert_contains "$TMP/ls.all" "A had no PR for A-b — the runner opened https://gh.test/pr/${_n:-0}" "the runner says so"
+  assert_not_contains "$(last_lanes_dir)/events.jsonl" '"state":"stopped"' "nothing stopped"
+  assert_not_contains "$(last_lanes_dir)/events.jsonl" '"state":"skipped"' "nothing skipped"
+}
+# #143: `gh pr view` failing twice (a network blip), then answering: the landing
+# tries again and lands; a blip is never read as "no PR".
+test_lanes_direct_pr_view_blip_lands() {
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  STUDIO_OVERNIGHT_GH_RETRY_SECONDS=0; export STUDIO_OVERNIGHT_GH_RETRY_SECONDS
+  lanes_fixture prblip direct A:-
+  echo 2 > "$SCEN/A.viewfail"
+  run_lanes start "$MFP"
+  unset STUDIO_OVERNIGHT_GH_RETRY_SECONDS
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "A lands"
+  assert_eq 0 "$(cat "$GH/fail-views")" "both failing views were spent"
+  assert_eq 2 "$(grep -c '^pr list --head A-b --state all --json number$' "$GH/calls")" "each failed view asked the list, which named a PR"
+  assert_eq 1 "$(grep -c '^pr create ' "$GH/calls")" "no second PR"
+}
+# #143: a landing that fails (return 4) holds the story instead of stopping it:
+# its dependent stays queued, never skipped. After the cause is fixed, a
+# resume lands it, and the dependent runs and lands.
+test_lanes_landing_failure_holds() {
+  LANES_CONFIG='{"merge_command": "scripts/merge.sh <pr>"}'; export LANES_CONFIG
+  lanes_fixture lfh direct A:- B:A C:- D:A,C
+  lholds_on 300
+  : > "$SCEN/A.nopr"; echo A-b > "$GH/fail-create"
+  lanes_bg; wait_for 'is_held A' 120
+  case "$(rec A)" in "held landing failed (no PR for A-b, and the runner could not open one (gh pr create failed: pull request create failed: GraphQL: something went wrong)) until "*) _h=ok ;; *) _h="$(rec A)" ;; esac
+  assert_eq ok "$_h" "A holds, naming why"
+  sleep 2
+  case "$(rec B)" in queued|waiting) _b=ok ;; *) _b="$(rec B)" ;; esac
+  assert_eq ok "$_b" "B (next in A's chain) is still queued, not skipped"
+  wait_for '[ "$(rec D)" = waiting ]' 60
+  assert_eq waiting "$(rec D)" "D (another chain, waits on A and C) is still waiting, not skipped"
+  rm -f "$GH/fail-create"
+  lverb resume A
+  wait_pid_or_fail "$RPID" 240 "the run ends"
+  lholds_off
+  assert_contains "$(last_lanes_dir)/stories/A" "^landed " "the resume lands A"
+  assert_contains "$(last_lanes_dir)/stories/B" "^landed " "and B runs and lands"
+  assert_contains "$(last_lanes_dir)/stories/D" "^landed " "and so does D"
+  assert_not_contains "$(last_lanes_dir)/events.jsonl" '"state":"skipped"' "nothing skipped"
+  assert_eq "" "$(ls -d "$(last_lanes_dir)/land.lock" 2>/dev/null)" "the land lock is released"
 }
 # Final fix wave (ruling): the merge command runs under session_minutes (the
 # STUDIO_OVERNIGHT_SESSION_SECONDS hook here). A timeout ends its process
@@ -6754,7 +6827,7 @@ run_tests test_stub_waitexist_and_run_token test_lanes_fixture_lf_key_names_temp
   test_lanes_docs_revision test_lanes_waiting_chain_starts_after_deps test_lanes_skip_on_stopped_dep \
   test_lanes_lane_kill9 test_lanes_watchdog_writes_own_wpid test_lanes_end_sessions_spaced_path test_lanes_end_sessions_reused_wpid test_lanes_end_sessions_stale_pids test_lanes_orphan_watchdog_kill_drops_pid_files test_lanes_sigint test_lanes_runner_gone test_lanes_stop_file \
   test_lanes_land_clean_integration test_lanes_land_clean_direct test_lanes_land_conflict_one_repair \
-  test_lanes_land_second_conflict_stops test_lanes_land_repair_no_progress test_lanes_direct_refused_then_repaired test_lanes_direct_merged_never_repairs test_lanes_direct_merge_timeout test_lanes_direct_merge_runs_in_story_checkout test_lanes_direct_merge_program_changed_by_story test_lanes_land_program_resolution \
+  test_lanes_land_second_conflict_stops test_lanes_land_repair_no_progress test_lanes_direct_refused_then_repaired test_lanes_direct_merged_never_repairs test_lanes_direct_no_pr_runner_opens test_lanes_direct_pr_view_blip_lands test_lanes_landing_failure_holds test_lanes_direct_merge_timeout test_lanes_direct_merge_runs_in_story_checkout test_lanes_direct_merge_program_changed_by_story test_lanes_land_program_resolution \
   test_lanes_land_once_explicit_branch test_lanes_land_idempotent \
   test_lanes_land_crash_after_push test_lanes_land_lock_reclaim test_lanes_land_shipped_resume \
   test_lanes_gate_never_overlaps test_lanes_gate_repair_then_lands test_lanes_deadline_every_unit_kind test_lanes_gate_repair_cap test_suite_every_auto_on test_suite_every_auto_off_slow test_suite_every_newest_ten_window test_suite_every_median_boundary test_suite_every_few_rows test_suite_every_config test_lanes_suite_every_env test_lanes_checkpoint_red_repairs_then_next_task \
