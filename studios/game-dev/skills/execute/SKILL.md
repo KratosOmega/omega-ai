@@ -207,7 +207,10 @@ is `STUDIO_STORY`:
   that holds a space (exit 122). A windowed run that prints nothing for
   10 min is stopped (exit 123, `gate: … printed nothing for 600 s —
   stopped (idle)`): a probe that is quiet that long on purpose prints a
-  heartbeat line (one `print` a minute is enough).
+  heartbeat line (one `print` a minute is enough). The gate wakes a sleeping
+  display before a windowed run (`gate: display was asleep, woke it`); exit 120
+  (`gate: display is asleep and could not be woken — …`) means the run never
+  started: `Stop: [env] display asleep — <that line>`, never run it again blind.
 - **One gated process per Bash call** (#145). A probe or sweep that runs
   several gated processes (cases, drivers, chunks of rows) is never one
   script call that loops over them: a unit cut at wrap-up, or a call that

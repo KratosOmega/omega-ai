@@ -10,7 +10,9 @@
 # unsets it), and STUDIO_MACHINE_DIR (#115): studio-gate's machine slots live in
 # a scratch dir, never under ~/.claude-gamedev (${TMPDIR:-/tmp}/studio-machine.<pid>
 # until mk_tmp moves it to <TMP>/.machine), and STUDIO_GATE_MTL_NAME (#139): a
-# windowed gate KILLs no real MTLCompilerService, only a name no process has.
+# windowed gate KILLs no real MTLCompilerService, only a name no process has,
+# and STUDIO_GATE_DISPLAY_CMD / STUDIO_GATE_WAKE_CMD (#147): a windowed gate
+# reads an awake display (`true` prints nothing) and never wakes the real one.
 # Environment (empty = unset):
 #   TESTS_ONLY="a b"  run only these (intersected with the partition)
 #   TEST_PHASE        unset: every test in listed order · parallel: this shard,
@@ -26,6 +28,7 @@ done
 STUDIO_OVERNIGHT_RUNNER_CHECK=0; export STUDIO_OVERNIGHT_RUNNER_CHECK
 STUDIO_MACHINE_DIR="${TMPDIR:-/tmp}/studio-machine.$$"; export STUDIO_MACHINE_DIR
 STUDIO_GATE_MTL_NAME="studio-test-no-such-process.$$"; export STUDIO_GATE_MTL_NAME
+STUDIO_GATE_DISPLAY_CMD=true; STUDIO_GATE_WAKE_CMD=true; export STUDIO_GATE_DISPLAY_CMD STUDIO_GATE_WAKE_CMD
 
 TESTS_RUN=0
 TESTS_FAILED=0

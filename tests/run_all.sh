@@ -193,6 +193,7 @@ gate_argv_test               1       39
 gate_queue_test              1       38
 gate_idle_test               1       41
 gate_call_test               1       37
+gate_display_test            1       24
 EOF
 }
 

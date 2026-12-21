@@ -374,6 +374,17 @@ stories as parallel lanes of dependency chains:
   KILLs those when the command ends or is stopped (`gate: reaped
   MTLCompilerService (pid …, <x> GB) after the windowed run`). One that started
   before the run is never touched.
+- **Display** (#147). macOS can sleep the display overnight even under the
+  runner's `caffeinate -d`, and a windowed probe on a sleeping display can
+  stick on its boot frame or measure a machine that is not drawing. So a
+  `--windowed` run, once it holds every slot and before its command starts,
+  reads the display (`system_profiler SPDisplaysDataType`: `Display Asleep:
+  Yes`). Asleep: `caffeinate -u -t 2` wakes it and the gate prints `gate:
+  display was asleep, woke it`; still asleep after 5 re-reads 1 s apart, it
+  prints `gate: display is asleep and could not be woken — the windowed run did
+  not start` and exits 120 (no row). An awake reading is cached machine-wide
+  for 60 s (`<machine dir>/display.awake`), so back-to-back windowed runs add
+  no delay. A main-lane, short-lane or nested windowed run never checks.
 - **Fair queue** (#140). Each caller waiting for a project's gate takes a
   ticket (`.studio/gate.queue/<pid>`), and the lanes serve tickets oldest
   first, so a run that just released the lane and asks again goes behind
