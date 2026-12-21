@@ -27,6 +27,10 @@
 #   STUDIO_GATE_IDLE_SECONDS — the idle watchdog's limit for every run (also
 #     the operator's, as STUDIO_GATE_SECONDS is); --idle wins over it.
 #   STUDIO_GATE_IDLE_WINDOWED_SECONDS (default 600) — a windowed run's default.
+#   STUDIO_GATE_DISPLAY_CMD (default `system_profiler SPDisplaysDataType`),
+#     STUDIO_GATE_WAKE_CMD (default `caffeinate -u -t 2`) — the display check's
+#     reading and wake (#147, below); STUDIO_GATE_DISPLAY_TRIES (default 5) —
+#     its re-reads, 1 s apart, after a wake.
 #   STUDIO_GATE_MTL_NAME (default MTLCompilerService) — the compiler's process
 #     name (the basename of ps's comm); tests/assert.sh sets one no process has.
 #   STUDIO_GATE_LOADAVG_FILE, STUDIO_GATE_LOADAVG, STUDIO_GATE_PHYS_CORES —
@@ -258,7 +262,21 @@
 # KILLs those: `gate: reaped MTLCompilerService (pid <p…>, <x> GB) after the
 # windowed run`. A compiler that started before the run (another app's) is
 # never touched.
-# Exit: the command's status · 2 usage · 122 when the argv guard (#138, below)
+# Display (#147): a windowed run measures what a display shows, and macOS can
+# sleep the display overnight even under the runner's `caffeinate -d` (seen
+# 2026-12-20: asleep from 00:03 to 06:07, windowed probes running blind). So a
+# --windowed run (not one nested under another gate's machine entry), once it
+# holds every slot and before its command starts, reads the display state
+# (`system_profiler SPDisplaysDataType`: a `Display Asleep: Yes` line is a
+# sleeping display; no such line, or a machine with no system_profiler, is
+# awake). An awake reading is cached machine-wide for 60 s (<machine
+# dir>/display.awake, its epoch), so a run within a minute of another adds no
+# delay. Asleep: it wakes it (`caffeinate -u -t 2`), re-reads it up to 5 times
+# 1 s apart, and prints `gate: display was asleep, woke it`; still asleep, it
+# prints `gate: display is asleep and could not be woken — the windowed run did
+# not start` and exits 120 (no row: nothing ran), so a probe never runs blind.
+# Exit: the command's status · 2 usage · 120 when the display could not be
+# woken for a windowed run (#147) · 122 when the argv guard (#138, below)
 # refused a Godot argument that holds a space, before any lane · 128+n when TERM/INT/HUP ended it (one
 # landing after the command ended keeps its status and row) · 124 when
 # STUDIO_GATE_MINUTES stopped the run (twice, when it was retried), or when a
@@ -1979,6 +1997,40 @@ gate_prescrub() {
   return 0
 }
 
+# ---- display (#147; the header has the rules) ----
+# display_asleep — 0 when a reading of the display state says asleep.
+display_asleep() {
+  if [ -n "${STUDIO_GATE_DISPLAY_CMD:-}" ]; then
+    _da="$(sh -c "$STUDIO_GATE_DISPLAY_CMD" 2>/dev/null)"
+  elif command -v system_profiler >/dev/null 2>&1; then
+    _da="$(system_profiler SPDisplaysDataType 2>/dev/null)"
+  else return 1; fi
+  printf '%s\n' "$_da" | grep -Eiq '^[[:space:]]*Display Asleep:[[:space:]]*Yes'
+}
+# display_wake — before a windowed launch: 0 when the display is awake (from
+# the 60 s cache, a reading, or after a wake); else the line and exit 120.
+display_wake() {
+  _dw_c="$MACH/display.awake"; _dw_n="$(date +%s)"
+  _dw_t="$(cat "$_dw_c" 2>/dev/null)"
+  case "$_dw_t" in ''|*[!0-9]*) ;; *) [ $((_dw_n - _dw_t)) -ge 60 ] || [ "$_dw_t" -gt "$_dw_n" ] || return 0 ;; esac
+  if display_asleep; then
+    sh -c "${STUDIO_GATE_WAKE_CMD:-caffeinate -u -t 2}" > /dev/null 2>&1
+    case "${STUDIO_GATE_DISPLAY_TRIES:-}" in ''|*[!0-9]*) _dw_k=5 ;; *) _dw_k="$STUDIO_GATE_DISPLAY_TRIES" ;; esac
+    _dw_i=0; _dw_up=0
+    while [ "$_dw_i" -lt "$_dw_k" ]; do
+      if ! display_asleep; then _dw_up=1; break; fi
+      sleep 1; _dw_i=$((_dw_i + 1))
+    done
+    if [ "$_dw_up" = 0 ]; then
+      printf 'gate: display is asleep and could not be woken — the windowed run did not start\n' >&2
+      exit 120
+    fi
+    printf 'gate: display was asleep, woke it\n' >&2
+  fi
+  { mkdir -p "$MACH" && date +%s > "$_dw_c.$$" && mv -f "$_dw_c.$$" "$_dw_c"; } 2>/dev/null || rm -f "$_dw_c.$$" 2>/dev/null
+  return 0
+}
+
 # row_lane — the row's lane: windowed (--windowed; windowed:nested under another
 # gate's machine entry), short, main:retry (the retry under load), main:demoted, main:<the refusal at
 # acquisition> for a short caller in the main lane (spaces as -), main:off for a
@@ -2043,6 +2095,7 @@ while :; do
   done
   WAIT_S=$(( $(date +%s) - T_REQ ))
   gate_prescrub
+  [ "$WINDOWED" = 0 ] || [ -n "$NESTED_BY" ] || display_wake
   run_once "$@"
   ROW_RC="${SIGSTATUS:-$rc}"
   gate_scrub
