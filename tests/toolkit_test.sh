@@ -590,7 +590,7 @@ test_test_delegates_to_gate_command() {
   assert_eq 0 "$(gt_rows "$P/.studio/gate.times" studio-test 0)" "no studio-test row"
   assert_contains "$TMP/out" "^studio-test: gate_covers_tests is set — the whole suite runs as gate_command (studio-setup gate)$" "it says so"
   assert_contains "$TMP/out" "^gate_command: green — log " "studio-setup gate's line"
-  for _rc in 1:1 2:1 3:1 4:1 123:1 124:124 125:1 130:130 137:137 200:200; do
+  for _rc in 1:1 2:1 3:1 4:1 121:1 123:1 124:124 125:1 130:130 137:137 200:200; do
     printf '{"gate_covers_tests": true, "gate_command": "exit %s"}\n' "${_rc%:*}" > "$P/.studio/config.json"
     verb "$P" studio-test
     assert_eq "${_rc#*:}" "$(cat "$TMP/status")" "gate_command exit ${_rc%:*} is studio-test exit ${_rc#*:}"
@@ -652,6 +652,23 @@ test_test_delegate_idle() {
   assert_eq 123 "$(cat "$TMP/status")" "an idle stop is studio-test exit 123"
   assert_contains "$TMP/out" "^gate: gate printed nothing for 2 s — stopped (idle) (load .*)$" "the gate's stop line reaches the caller"
   assert_contains "$TMP/out" "^gate_command exit 123 — log " "and the log line"
+}
+# #145: a delegated run an operator's `say --unit` message ended is 121 with the
+# gate's line (studio-setup shows it first); the command's own 121 stayed a red
+# suite above.
+# exclusive-scan: test_test_delegate_operator_message out (d) the message lands 2 s in; the 20 s sleep has no deadline to beat
+test_test_delegate_operator_message() {
+  suite_project delmsg '{"gate_covers_tests": true, "gate_command": "echo start; sleep 20"}'
+  _rd="$TMP/delmsg-run"; mkdir -p "$_rd/inbox/-"
+  STUDIO_UNIT_TAG=u-delmsg; STUDIO_RUN_DIR="$_rd"; STUDIO_GATE_MSG_POLL_SECONDS=1
+  export STUDIO_UNIT_TAG STUDIO_RUN_DIR STUDIO_GATE_MSG_POLL_SECONDS
+  ( sleep 2; printf 'id: 1\nscope: unit\ntarget: -\nstory: -\n--\nstop the sweep\n' > "$_rd/inbox/-/1.msg" ) &
+  verb "$P" studio-test
+  unset STUDIO_UNIT_TAG STUDIO_RUN_DIR STUDIO_GATE_MSG_POLL_SECONDS
+  wait
+  assert_eq 121 "$(cat "$TMP/status")" "an operator message is studio-test exit 121"
+  assert_contains "$TMP/out" "^gate: gate stopped for an operator message (say --unit, id 1) — not a gate failure: read it$" "the gate's line reaches the caller"
+  assert_contains "$TMP/out" "^gate_command exit 121 — log " "and the log line"
 }
 # Review round 2 (9a, 9b): a delegated run with no temp file for studio-setup's
 # stderr fails closed; a 0 is green only when studio-setup said `gate_command: green`.
@@ -1594,7 +1611,7 @@ run_tests test_gate_run_cap_stops_a_long_run test_gate_run_cap_excludes_lock_wai
   test_test_imports_when_the_class_cache_is_missing test_test_warns_when_the_import_leaves_products_missing \
   test_test_import_check_reads_every_dest_files_entry test_test_import_check_skips_dirs_godot_does_not_scan \
   test_test_class_cache_counts_addons test_test_no_tests_ran_is_not_green test_test_finds_a_timestamped_report \
-  test_test_delegates_to_gate_command test_test_delegate_refusal_and_cap_line test_test_delegate_runaway test_test_delegate_idle test_test_delegate_fails_closed test_test_delegate_no_gate_command test_test_delegate_no_recursion test_test_early_stop_over_cap \
+  test_test_delegates_to_gate_command test_test_delegate_refusal_and_cap_line test_test_delegate_runaway test_test_delegate_idle test_test_delegate_operator_message test_test_delegate_fails_closed test_test_delegate_no_gate_command test_test_delegate_no_recursion test_test_early_stop_over_cap \
   test_slowest_reports_files_and_tests test_slowest_does_not_wait_for_the_gate test_slowest_with_an_empty_report \
   test_slowest_without_a_report_or_with_bad_n \
   test_run_clean test_run_detects_script_errors test_run_passes_scene_and_windowed \
