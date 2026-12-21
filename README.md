@@ -92,7 +92,7 @@ The shim puts `studios/game-dev/bin/` on `PATH`. From a Godot project root:
 
 | Verb | Does | Exit codes |
 |---|---|---|
-| `studio-test [PATH] \| <test.gd>… \| --file A.gd[,B.gd…]` | GUT headless with the project's `.gutconfig.json` (root or `tests/`), so its hooks run; JUnit XML and log in `.studio/reports/`. `--file` (repeatable, or a comma list), or test files given as arguments, runs only those scripts. A bare run (no arguments) with `gate_covers_tests: true` in `.studio/config.json` runs the project's `gate_command` instead (`studio-setup gate`: one gate hold; the command's failure is 1, a signal's 128+n passes through, and a refusal by `studio-setup` itself is 2, a stop); without it, inside an overnight unit, a bare run whose learned median × 1.2 is past the gate cap stops before it starts (124, `set gate_covers_tests, or run the suite in shards`) | 0 pass · 1 failures, no tests run, crash, or a failed import · 2 no Godot · 3 GUT missing · 4 missing test file · 123 gate idle watchdog · 124 gate run cap · 125 gate runaway guard |
+| `studio-test [PATH] \| <test.gd>… \| --file A.gd[,B.gd…]` | GUT headless with the project's `.gutconfig.json` (root or `tests/`), so its hooks run; JUnit XML and log in `.studio/reports/`. `--file` (repeatable, or a comma list), or test files given as arguments, runs only those scripts. A bare run (no arguments) with `gate_covers_tests: true` in `.studio/config.json` runs the project's `gate_command` instead (`studio-setup gate`: one gate hold; the command's failure is 1, a signal's 128+n passes through, and a refusal by `studio-setup` itself is 2, a stop); without it, inside an overnight unit, a bare run whose learned median × 1.2 is past the gate cap stops before it starts (124, `set gate_covers_tests, or run the suite in shards`) | 0 pass · 1 failures, no tests run, crash, or a failed import · 2 no Godot · 3 GUT missing · 4 missing test file · 121 an operator's `say --unit` ended it · 123 gate idle watchdog · 124 gate run cap · 125 gate runaway guard |
 | `studio-test --slowest [N]` | The N slowest files and tests of the last report (default 10); reads only, never waits for the gate | 0 · 1 no report, or a bad N |
 | `studio-run [--scene S] [--seconds N] [--windowed]` | Boots the project for N seconds and scans the log for script errors | 0 clean · 1 errors or a failed import · 2 no Godot · 124 gate run cap · 125 gate runaway guard |
 | `studio-vitest [--dir D] [-t P] [ARG…]` | vitest through the gate from the node dir (`--dir`, else `node_dir`, else `.` with a `package.json`). Existing files as arguments run with 2 workers (short lane); a directory or no argument runs the suite with `node_workers` (default: half the physical cores, at least 2) | 0 pass · 1 fail · 2 no node dir or bad `node_workers` · 124 gate run cap · 125 gate runaway guard |
@@ -351,6 +351,23 @@ stories as parallel lanes of dependency chains:
   every other run; 0 turns it off. While it is on the output passes through a
   relay (perl) byte for byte, stdout and stderr apart. A probe that is quiet on
   purpose prints a heartbeat line or passes `--idle 0`.
+- **Queue time, operator messages, one process per call** (#145). Each
+  top-level gated call keeps `.studio/gate.calls/<pid>`: `<queued|holding>
+  <queued since> <holding since|-> <lane> <who> <unit>`; `studio-gate --calls
+  [--unit <tag>]` lists them (`queued <m>m`, or `holding <m>m (<lane>), queued
+  <q>m before`), and a unit's gate wait in `status` and its row counts a call
+  queued now from its start. Only holding time is bounded (the run cap): a
+  call that queued long and then ran is no timeout. In a unit of a live run, a
+  gate watches the story's inbox every `STUDIO_GATE_MSG_POLL_SECONDS` (5): a
+  new `say --unit` message ends the call, waiting or running (TERM, KILL after
+  10 s), with `gate: <who> stopped for an operator message (say --unit, id
+  <n>) — not a gate failure: read it`, rc and exit 121, never retried; the
+  message reaches the unit with the call's result. Claude Code runs each Bash
+  call in its own process group, so a unit's gate counts the gated processes
+  its call's group started (`.studio/gate.calls/pg.<pgid>`) and from the
+  second on warns `gate: this Bash call has started <n> gated processes — …`
+  (`STUDIO_GATE_CALL_WARN`, default 1; 0 = off): one gated process per call,
+  with a done-list and a commit per step.
 - **MTLCompilerService** (#139). A windowed run counts the RSS of every
   `MTLCompilerService` (Metal's shader compiler, outside the gated tree) that
   started while its command ran toward the runaway guard's memory cap, and

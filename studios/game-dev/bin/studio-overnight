@@ -1984,12 +1984,26 @@ elapsed_since() {
 # lane and machine slot) plus, while one of its
 # gates waits for a machine slot now, that wait so far (.studio/gate.slotwait/;
 # an entry whose pid is dead, a SIGKILLed gate's, or reused by a process that is
-# not a studio-gate, is no wait now: studio-gate's live_gate rule).
+# not a studio-gate, is no wait now: studio-gate's live_gate rule). #145: a
+# gate of TAG queued now (.studio/gate.calls/<pid>, `queued <since> …`) counts
+# its whole wait so far, the project queue included; its slotwait entry is
+# then not counted again.
 gate_wait_of() {
   _gw_r="$(awk -v u="$1" '(NF == 8 || NF == 9) && $8 == u && $5 ~ /^[0-9]+$/ { s += $5 } END { print s + 0 }' "$STATE_ROOT/.studio/gate.times" 2>/dev/null)"
-  _gw_n="$(date +%s)"
+  _gw_n="$(date +%s)"; _gw_q=" "
+  for _gw_f in "$STATE_ROOT"/.studio/gate.calls/[0-9]*; do
+    [ -f "$_gw_f" ] || continue
+    gate_pid_live "${_gw_f##*/}" || continue
+    _gw_s=""; _gw_t=""; _gw_x=""; _gw_l=""; _gw_w=""; _gw_u=""
+    read -r _gw_s _gw_t _gw_x _gw_l _gw_w _gw_u 2>/dev/null < "$_gw_f" || :
+    [ "$_gw_s" = queued ] && [ "$_gw_u" = "$1" ] || continue
+    case "$_gw_t" in ''|*[!0-9]*) continue ;; esac
+    _gw_q="$_gw_q${_gw_f##*/} "
+    [ "$_gw_t" -gt "$_gw_n" ] || _gw_r=$((${_gw_r:-0} + _gw_n - _gw_t))
+  done
   for _gw_f in "$STATE_ROOT"/.studio/gate.slotwait/*; do
     [ -f "$_gw_f" ] || continue
+    case "$_gw_q" in *" ${_gw_f##*/} "*) continue ;; esac
     gate_pid_live "${_gw_f##*/}" || continue
     _gw_t=""; _gw_w=""; _gw_u=""; read -r _gw_t _gw_w _gw_u 2>/dev/null < "$_gw_f" || :
     [ "$_gw_u" = "$1" ] || continue

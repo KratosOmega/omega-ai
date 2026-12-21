@@ -208,6 +208,30 @@ is `STUDIO_STORY`:
   10 min is stopped (exit 123, `gate: … printed nothing for 600 s —
   stopped (idle)`): a probe that is quiet that long on purpose prints a
   heartbeat line (one `print` a minute is enough).
+- **One gated process per Bash call** (#145). A probe or sweep that runs
+  several gated processes (cases, drivers, chunks of rows) is never one
+  script call that loops over them: a unit cut at wrap-up, or a call that
+  queued behind other stories, loses every step in it. Run each step as its
+  own foreground call, `studio-gate [--windowed] godot -- <one process>` with
+  `timeout: $BASH_MAX_TIMEOUT_MS`, keep a done-list file in the worktree (the
+  steps done, one per line, read before each step so a done one is skipped),
+  and commit the done-list and the step's results after each step. In a unit
+  the gate prints `gate: this Bash call has started <n> gated processes — …`
+  from a call's second gated process: split that call.
+- **Queue time is not run time** (#145). A gated call waits in the gate's
+  queue first (`gate: waiting (3rd in queue) for …`), then holds the gate
+  and runs. Only the holding time is bounded: the gate's run cap stops a
+  command that holds the gate too long (exit 124). A call that waited long,
+  then ran, is no timeout, whatever its wall time; never end one, and never
+  write `gate timed out` for one, because of how long it has taken. `studio-gate
+  --calls --unit "$STUDIO_UNIT_TAG"` shows each of this unit's gated calls,
+  `queued <m>m` or `holding <m>m (<lane>), queued <q>m before`.
+- **An operator message ends a gated call** (#145). A `say --unit` message
+  sent while a gated call waits or runs ends it within a few seconds: exit
+  121, `gate: <who> stopped for an operator message (say --unit, id <n>) — not
+  a gate failure: read it`. The message arrives with the call's result. It
+  is no Stop and no red gate: read it and do what it says; when it does not
+  touch the step, run the step again.
 - **Subagents run in the foreground too.** Dispatch every subagent (the
   implementer, the reviewer, a fixer) with `run_in_background: false` and
   take its report in the same turn; for parallel work, put several
@@ -454,7 +478,7 @@ The hook's `WRAP-UP` notice reaches subagents too: `tests/probes/deadline_notice
 Every implementer and fixer brief also carries: "commit each fix that passes its owning tests as it lands; never batch fixes to the end of the task; never push: the orchestrator pushes; run one test file with
 `studio-test --file <test file>`; never build a Godot or GUT command by
 hand; run a Godot script or import as `studio-gate godot -- <command>`, a windowed timing or pixel series as `studio-gate --windowed godot -- <command>`, never a wait for low load; a gate-routed command
-that exits 124 is `Stop: gate timed out`, never run again; a targeted vitest runs as
+that exits 124 is `Stop: gate timed out`, never run again; one that exits 121 was ended for an operator message: report it to the orchestrator and stop, never a Stop; one gated process per call, with a done-list and a commit per step, never a script that loops over several; a targeted vitest runs as
 `studio-vitest <file>…`, tsc as `studio-tsc` — each changes into the node dir and runs under the gate;
 never a `cd <node dir> &&` chain, never `sh -c` inside the gate; the whole suite runs only when `Verify:` includes `suite`".
 

@@ -264,7 +264,9 @@
 # STUDIO_GATE_MINUTES stopped the run (twice, when it was retried), or when a
 # nested gate stopped before it started to break a lane-nesting deadlock (#132)
 # · 125 when the runaway guard killed the command's tree · 123 when the idle
-# watchdog (#139) stopped it.
+# watchdog (#139) stopped it · 121 when an operator's `say --unit` message
+# ended the call, waiting or running (#145, below the --calls verb).
+# studio-gate --calls [--unit <tag>] — the live gated calls: queued or holding (#145).
 # With no .studio/ project there is nothing to protect: the command just runs.
 
 # Byte collation: under a UTF-8 locale macOS sh matches [a-z] by collation (A-Y too).
@@ -290,6 +292,33 @@ if [ "${1:-}" = --key ]; then
   fi
   shift 2
   gate_cmd_key "$(gate_wt)" "$@"
+  exit 0
+fi
+
+# studio-gate --calls [--unit <tag>] (#145): the live gated calls of this
+# project, one line each from .studio/gate.calls/<pid>: `pid <p> · <who> · unit
+# <tag|-> · queued <m>m` while it waits, `… · holding <m>m (<lane>), queued <q>m
+# before` while its command runs. A call's long-call bound is its holding time
+# (the run cap); its queue time is the queue's (#140). Reads only; exit 0.
+if [ "${1:-}" = --calls ]; then
+  _cu=""; [ "${2:-}" != --unit ] || _cu="${3:-}"
+  _cr="$(sh "$SELF_DIR/studio-state" root 2>/dev/null)" || _cr=""
+  [ -n "$_cr" ] || exit 0
+  _cn="$(date +%s)"
+  for _cf in "$_cr"/.studio/gate.calls/[0-9]*; do
+    [ -f "$_cf" ] || continue
+    kill -0 "${_cf##*/}" 2>/dev/null || continue
+    _cs=""; _cq=""; _ch=""; _cl=""; _cw=""; _ct=""
+    read -r _cs _cq _ch _cl _cw _ct < "$_cf" 2>/dev/null || :
+    [ -z "$_cu" ] || [ "$_ct" = "$_cu" ] || continue
+    case "$_cq" in ''|*[!0-9]*) continue ;; esac
+    if [ "$_cs" = holding ] && [ "$_ch" != - ]; then
+      printf 'pid %s · %s · unit %s · holding %sm (%s), queued %sm before\n' "${_cf##*/}" "$_cw" "$_ct" \
+        $(( (_cn - _ch) / 60 )) "$_cl" $(( (_ch - _cq) / 60 ))
+    else
+      printf 'pid %s · %s · unit %s · queued %sm\n' "${_cf##*/}" "$_cw" "$_ct" $(( (_cn - _cq) / 60 ))
+    fi
+  done
   exit 0
 fi
 
@@ -1130,10 +1159,14 @@ lane_release() {
 release() {
   [ -z "${SAMPLER:-}" ] || kill "$SAMPLER" 2>/dev/null
   [ -z "${IDLER:-}" ] || kill "$IDLER" 2>/dev/null
+  [ -z "${SGC_MW:-}" ] || kill "$SGC_MW" 2>/dev/null
   [ -z "${IDLE_DIR:-}" ] || rm -rf "$IDLE_DIR"
   [ -z "${RUNAWAY_F:-}" ] || rm -f "$RUNAWAY_F" "$TREE_DONE"
   lane_release; rm -f "$QUEUE/$$" "$DEMOTE" "$ROOT/.studio/gate.times.$$" "$WANTW/$$" "$SLOTWAIT/$$" "$RUNMARK" "$WAITERS/$$" "$LWAIT/$$"
   if [ -n "$REG" ]; then rm -f "$REG/$$"; rmdir "$REG" 2>/dev/null; fi
+  # #145: the call's state file and the message flag.
+  [ -z "${SGC_DIR:-}" ] || rm -f "$SGC_DIR/$$" "$SGC_DIR/.$$.tmp"
+  [ -z "${SGC_MF:-}" ] || rm -f "$SGC_MF" "$SGC_MF.tmp"
 }
 
 # ---- Lane-nesting cycles (#132) -------------------------------------------
@@ -1271,6 +1304,91 @@ if [ -n "$TAG" ]; then
   done
 fi
 
+# ---- the call's state, the operator's --unit message, one gated process per call (#145) ----
+# SGC_TOP: a gate its caller started directly (no gate above it: a gate inside a
+# gated command, nested or in another project, is part of its parent's call).
+SGC_TOP=0; [ -n "${STUDIO_GATE_HELD:-}${STUDIO_GATE_MACH_HELD:-}" ] || SGC_TOP=1
+SGC_DIR="$ROOT/.studio/gate.calls"
+# call_state STATE SINCE [LANE] — a top-level gate's .studio/gate.calls/<pid>,
+# one line `<queued|holding> <queued since> <holding since|-> <lane|-> <who>
+# <unit tag|->`, rewritten whole (temp file, then mv) at each change and
+# removed on exit (release). SINCE is the current wait's start (queued) or the
+# command's start (holding; the queued since stays the wait's).
+SGC_Q=""
+call_state() {
+  [ "$SGC_TOP" = 1 ] || return 0
+  if [ "$1" = queued ]; then SGC_Q="$2"; _cs_h=-; else _cs_h="$2"; fi
+  { mkdir -p "$SGC_DIR" && printf '%s %s %s %s %s %s\n' "$1" "${SGC_Q:-$2}" "$_cs_h" "${3:--}" "$WHO_T" "${TAG:--}" > "$SGC_DIR/.$$.tmp" \
+      && mv -f "$SGC_DIR/.$$.tmp" "$SGC_DIR/$$"; } 2>/dev/null
+}
+# The operator's --unit message: a message reaches a unit at its next tool call
+# (the operator-inbox hook), so a unit blocked in a long gated call would not
+# see it until the call ends. A top-level gate in a unit of a live run
+# (STUDIO_UNIT_TAG and STUDIO_RUN_DIR set) watches the story's inbox, the hook's
+# own: <run dir>/inbox/<STUDIO_STORY> in a manifest run (rows.tsv), inbox/- in
+# a single-plan one. A unit-scope message that was not pending when the gate
+# started ends the call within one poll (STUDIO_GATE_MSG_POLL_SECONDS, default
+# 5): a queued gate stops waiting; a running command is stopped as the run cap
+# stops one (TERM to its group, KILL after 10 s; rc 121 in gate.times). Either
+# way one line, `gate: <who> stopped for an operator message (say --unit, id
+# <n>) — not a gate failure: read it`, and exit 121, never retried or demoted.
+SGC_IB=""; SGC_SEEN=" "; SGC_MSTOP=0; SGC_MID=""; SGC_MNEXT=0
+SGC_MF="$ROOT/.studio/gate.msg.$$"
+case "${STUDIO_GATE_MSG_POLL_SECONDS:-}" in ''|*[!0-9]*) SGC_MPOLL=5 ;; *) SGC_MPOLL="$STUDIO_GATE_MSG_POLL_SECONDS" ;; esac
+[ "$SGC_MPOLL" -ge 1 ] 2>/dev/null || SGC_MPOLL=1
+# msg_new — 0 with SGC_MID set when a unit-scope message not in SGC_SEEN is
+# pending; a message of another scope is added to SGC_SEEN (never read again).
+msg_new() {
+  [ -n "$SGC_IB" ] || return 1
+  for _mf in "$SGC_IB"/[0-9]*.msg; do
+    [ -f "$_mf" ] || continue
+    case "$SGC_SEEN" in *" ${_mf##*/} "*) continue ;; esac
+    if [ "$(LC_ALL=C sed -n '1,/^--$/s/^scope: //p' "$_mf" 2>/dev/null | head -n 1)" = unit ]; then
+      SGC_MID="${_mf##*/}"; SGC_MID="${SGC_MID%.msg}"; return 0
+    fi
+    SGC_SEEN="$SGC_SEEN${_mf##*/} "
+  done
+  return 1
+}
+if [ "$SGC_TOP" = 1 ] && [ -n "$TAG" ] && [ -n "${STUDIO_RUN_DIR:-}" ] && [ -d "$STUDIO_RUN_DIR" ]; then
+  if [ -f "$STUDIO_RUN_DIR/rows.tsv" ]; then _ms="${STUDIO_STORY:-}"; else _ms=-; fi
+  case "$_ms" in ''|.|..|*/*) ;;
+    *) SGC_IB="$STUDIO_RUN_DIR/inbox/$_ms"
+       for _mf in "$SGC_IB"/[0-9]*.msg; do [ -f "$_mf" ] && SGC_SEEN="$SGC_SEEN${_mf##*/} "; done ;;
+  esac
+fi
+msg_line() { printf 'gate: %s stopped for an operator message (say --unit, id %s) — not a gate failure: read it\n' "$WHO" "${SGC_MID:-?}" >&2; }
+# msg_poll — in the wait: every SGC_MPOLL s, a new unit message ends the gate.
+msg_poll() {
+  [ -n "$SGC_IB" ] || return 0
+  _mp_n="$(date +%s)"; [ "$_mp_n" -ge "$SGC_MNEXT" ] || return 0
+  SGC_MNEXT=$((_mp_n + SGC_MPOLL))
+  if msg_new; then msg_line; exit 121; fi
+}
+# One gated process per call: Claude Code starts each Bash call in a process
+# group of its own, so in a unit a top-level gate counts the gates its caller's
+# group has started (.studio/gate.calls/pg.<pgid>, one line per gate; a file
+# whose group is gone is dropped). Past STUDIO_GATE_CALL_WARN (default 1; 0 =
+# off) it warns, once per gate: a call that runs several gated processes loses
+# all of them when the unit ends at wrap-up; one call per process, with a
+# done-list and a commit per step, loses nothing. A warning only: the gate runs.
+if [ "$SGC_TOP" = 1 ] && [ -n "$TAG" ]; then
+  _pg="$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')"
+  case "${STUDIO_GATE_CALL_WARN:-}" in ''|*[!0-9]*) _pk=1 ;; *) _pk="$STUDIO_GATE_CALL_WARN" ;; esac
+  for _pf in "$SGC_DIR"/pg.*; do
+    [ -f "$_pf" ] || continue
+    kill -0 "-${_pf##*/pg.}" 2>/dev/null || rm -f "$_pf"
+  done
+  case "$_pg" in ''|*[!0-9]*) ;;
+    *) if mkdir -p "$SGC_DIR" 2>/dev/null && printf '%s\n' "$$" >> "$SGC_DIR/pg.$_pg" 2>/dev/null; then
+         _pn="$(grep -c . "$SGC_DIR/pg.$_pg" 2>/dev/null)"
+         if [ "$_pk" -gt 0 ] && [ "${_pn:-0}" -gt "$_pk" ]; then
+           printf 'gate: this Bash call has started %s gated processes — run one gated process per call, with a done-list and a commit per step (execute §0): a call cut at wrap-up loses every step it holds\n' "$_pn" >&2
+         fi
+       fi ;;
+  esac
+fi
+
 # What a forwarded signal goes to: the child's process group ("-<pgid>") when
 # it leads one, else (dash with no tty refuses `set -m`) the child and its
 # descendants from one ps snapshot. `kill -SIG -<n>` (no `--`) is the form
@@ -1296,7 +1414,7 @@ targets_alive() {
 # to LATE_SIG: the command's status and its row are kept, and no re-run starts.
 on_signal() {
   if [ "$RUNNING" = 1 ]; then
-    SIGSTATUS="$1"; [ "$1" = 124 ] || [ "$1" = 123 ] || EXT_SIG="$1"
+    SIGSTATUS="$1"; [ "$1" = 124 ] || [ "$1" = 123 ] || [ "$1" = 121 ] || EXT_SIG="$1"
     _c="${CHILD:-$!}"
     if [ -z "$TARGETS" ] && [ -n "$_c" ]; then TARGETS="$(targets "$_c")"; fi
     if [ -n "$TARGETS" ]; then kill -TERM $TARGETS 2>/dev/null; fi
@@ -1352,7 +1470,7 @@ fi
 # The slot's cap in seconds (§7 Caps): min(this, the run cap) binds a slot run.
 case "${STUDIO_GATE_SHORT_SECONDS:-300}" in ''|*[!0-9]*) SHORT_SECS=300 ;; *) SHORT_SECS="$(decimal "${STUDIO_GATE_SHORT_SECONDS:-300}")" ;; esac
 ATT_SECS=""; ATT_SHORT=0; SHORT_CAPPED=0
-on_cap() { if [ "$RUNNING" = 1 ] && [ "$IDLE_STOP" = 0 ] && alive "$CHILD"; then if [ "$ATT_SHORT" = 1 ]; then SHORT_CAPPED=1; else CAPPED=1; fi; on_signal 124; fi; }
+on_cap() { if [ "$RUNNING" = 1 ] && [ "$IDLE_STOP" = 0 ] && [ "$SGC_MSTOP" = 0 ] && alive "$CHILD"; then if [ "$ATT_SHORT" = 1 ]; then SHORT_CAPPED=1; else CAPPED=1; fi; on_signal 124; fi; }
 
 # ---- runaway guard (the tree cap) ----
 # While the command runs, a sampler (a subshell of this gate, outside the
@@ -1573,7 +1691,35 @@ idle_watch() {
   ) > /dev/null 2>&1 &
   IDLER=$!
 }
-on_idle() { if [ "$RUNNING" = 1 ] && [ -z "$SIGSTATUS" ] && alive "$CHILD"; then IDLE_STOP=1; on_signal 123; fi; }
+# USR2 is also the message watcher's (#145): its flag file (SGC_MF) tells them apart.
+on_idle() {
+  if [ "$RUNNING" = 1 ] && [ -z "$SIGSTATUS" ] && alive "$CHILD"; then
+    if [ -f "$SGC_MF" ]; then SGC_MSTOP=1; SGC_MID="$(cat "$SGC_MF" 2>/dev/null)"; on_signal 121
+    else IDLE_STOP=1; on_signal 123; fi
+  fi
+}
+# msg_watch — after the launch, with an inbox to watch: a watcher (like the
+# idle one: it exits once the gate is gone) that polls every SGC_MPOLL s; on a
+# new unit message it writes its id to SGC_MF, sends this gate USR2 (TERM to the
+# command), and 10 s later KILLs what is left.
+SGC_MW=""
+msg_watch() {
+  SGC_MW=""
+  [ -n "$SGC_IB" ] || return 0
+  ( _me=""
+    sleep 1 & _k=$!; _me="$(ps -o ppid= -p "$_k" 2>/dev/null | tr -d ' ')"; wait "$_k"
+    gate_here || exit 0
+    until msg_new; do
+      _w=0; while [ "$_w" -lt "$SGC_MPOLL" ]; do sleep 1; gate_here || exit 0; _w=$((_w + 1)); done
+    done
+    printf '%s\n' "$SGC_MID" > "$SGC_MF.tmp" && mv -f "$SGC_MF.tmp" "$SGC_MF"
+    kill -USR2 $$ 2>/dev/null || exit 0
+    _end=$(( $(date +%s) + 10 ))
+    while [ "$(date +%s)" -lt "$_end" ]; do sleep 1; gate_here || exit 0; done
+    kill -KILL $(targets "$CHILD") 2>/dev/null
+  ) > /dev/null 2>&1 &
+  SGC_MW=$!
+}
 trap on_idle USR2
 # idle_finish — after the command ended: the watcher goes; the relays get ~2 s
 # to reach EOF (then the output is all out before the gate's own lines) and are
@@ -1721,6 +1867,8 @@ run_once() {
   fi
   tree_guard_start
   idle_watch
+  msg_watch
+  call_state holding "$T0" "$(row_lane)"
   [ -z "$REG" ] || printf '%s\n' "$CHILD" > "$REG/$$"
   while :; do
     wait "$CHILD"
@@ -1728,6 +1876,7 @@ run_once() {
     alive "$CHILD" || break
   done
   if [ -n "$TIMER" ]; then kill "$TIMER" 2>/dev/null; TIMER=""; fi
+  if [ -n "$SGC_MW" ]; then kill "$SGC_MW" 2>/dev/null; wait "$SGC_MW" 2>/dev/null; SGC_MW=""; fi
   tree_guard_stop
   if [ -n "$TARGETS" ]; then
     # Hold the lane until the targets are gone: KILL stragglers after ~10 s
@@ -1852,6 +2001,7 @@ row_lane() {
 # mutex owner) the line is printed anyway, naming the main lock's holder.
 while :; do
   T_REQ="$(date +%s)"; waited=0; SAID=0; EVALD=0; SW_SINCE=""; SW_N=0; SW_SAID=0; MX_STUCK=0; SW_REG=0
+  call_state queued "$T_REQ"
   # A new wait (the first, the retry, the demoted re-run): a new ticket.
   Q_SEQ=""; Q_PASSED=0; Q_POS=1
   [ -z "$LOAD_WAIT" ] || load_wait
@@ -1875,6 +2025,7 @@ while :; do
         [ -z "$REASON" ] || SAID=1
       fi
       [ "$_ta" != 1 ] || cycle_poll
+      msg_poll
       waited=$((waited + 1)); sleep "$GATE_POLL"
     done
     lw_clear
@@ -1887,6 +2038,7 @@ while :; do
     # (#140). Shareable machine waiters are not FIFO.
     if mach_enter; then q_drop; break; fi
     lane_release
+    msg_poll
     sleep "$GATE_POLL"
   done
   WAIT_S=$(( $(date +%s) - T_REQ ))
@@ -1901,6 +2053,7 @@ while :; do
   gate_times_append "$ROOT/.studio/gate.times" "$(date +%s)" "$WHO" "$HOLD_S" "$ROW_RC" "$WAIT_S" \
     "$(row_lane)" "$([ "$LANE" = short ] && echo short || echo "$CLS")" "${TAG:--}" ${CMD_KEY:+"$CMD_KEY"}
   [ "$IDLE_STOP" = 0 ] || idle_line
+  [ "$SGC_MSTOP" = 0 ] || msg_line
   if [ "$CAPPED" = 1 ] && cap_decide; then
     lane_release; RETRIED=1; CLS=exclusive; MODE=main; POST=0
     # A signal while the decision printed or the lane was released ends the gate here.
