@@ -158,7 +158,11 @@ stories as parallel lanes of dependency chains:
   story's worktree, where the PR branch is checked out, so a merge script that
   checks `HEAD` sees the PR head; the script is that worktree's copy only when
   it matches the start checkout's, and a story that changed it stops at
-  landing. Sessions never merge in either mode: inside a unit the
+  landing. A finish that ended done with no PR (`shipped <branch>`) is not a
+  failed landing: the runner opens the draft PR itself (title the spec's
+  heading, body the story's ledger) and lands it; a `gh pr view` that fails is
+  tried 3 times, and only a `gh pr list --head <branch> --state all` that
+  succeeds empty reads as no PR (#143). Sessions never merge in either mode: inside a unit the
   `godot-guard.sh` hook refuses a run of the merge script (naming it in
   `git add`, a commit message or a ledger line is fine).
 - A story's finish runs its full gate once per session. A red gate is not the
@@ -496,8 +500,11 @@ stories as parallel lanes of dependency chains:
   `overnight.hold_minutes` above 0 (default 480), a story that hits a stop
   rule after isolation holds instead of ending: reply with `say` then
   `resume`, or `stop` it; with no reply it ends at the deadline. A hold fixes
-  what a session can be told (a missing decision, a wrong approach); a red
-  landing, a run budget or a dead runner still end at once. Tools read
+  what a session can be told (a missing decision, a wrong approach); a run
+  budget or a dead runner still end at once. A landing that fails (a merge
+  command that timed out, a PR the runner could not open or read, a second
+  conflict after its repair) holds too (#143): `held landing failed (…)`, its
+  dependents waiting rather than skipped, and `resume` lands it again. Tools read
   `events.jsonl` in the run dir; the contract is
   `docs/game-dev/overnight-events.md`.
 - `report.md` in the run's reports directory is written on every ending. Its

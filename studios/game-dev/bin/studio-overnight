@@ -446,8 +446,9 @@ Talking to a live run (<story> is - in a single-plan run; every verb takes
                      stopped <rule's why>); its chain is skipped
   A stop rule after isolation holds the story for hold_minutes instead of
   ending it; say + resume, or stop, ends the hold, else the deadline does.
-  A hold fixes what a session can be told; a red landing, the run budget,
-  a whole-run stop or a dead runner still end at once.
+  A hold fixes what a session can be told; a failed landing holds too
+  (held landing failed (…), #143: its dependents wait; resume lands it again);
+  the run budget, a whole-run stop or a dead runner still end at once.
   Exit: 0 done (stdout), 1 refused (one stderr line), 2 usage. Bare stop (no
   --run) keeps today's output: stdout, exit 0 or 1.
   Events: <run dir>/events.jsonl, schema v1 (docs/game-dev/overnight-events.md).
