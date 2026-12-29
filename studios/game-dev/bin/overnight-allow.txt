@@ -27,6 +27,12 @@ Bash(studio-tsc:*)
 Bash(sdd-run:*)
 Bash(studio-docs-sync:*)
 Bash(studio-deadline:*)
+# Project scripts, by exact command (no wildcard, so no other argument, pipe or
+# redirect matches). A run's own story writes these two, so their content is not
+# covered by the note above: they are here by the operator's decision. phoenix,
+# HyacinthCN/phoenix#2470: the release pack audit (D7) and the importer proof (D1).
+Bash(studio-gate godot -- python3 tools/export_audit.py --boot)
+Bash(studio-gate godot -- bash tools/importer/prove_identical.sh)
 Bash(studio-gate --windowed godot -- /Applications/Godot.app/Contents/MacOS/Godot *)
 Bash(studio-gate --windowed godot -- /Applications/Godot_mono.app/Contents/MacOS/Godot *)
 Bash(studio-gate --windowed godot -- Godot *)
